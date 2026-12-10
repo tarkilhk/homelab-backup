@@ -30,10 +30,8 @@ from app.models import Run, Target, TargetRun
 from app.plugins.vaultwarden import VaultWardenPlugin
 from app.services.restores import RestoreService
 
-IMAGE = (
-    "vaultwarden/server@sha256:" "e9efdf001bf0d68c21f2cbfb8e1d9b5961a7ca9c85e0a7e58bf51a13b997d744"
-)
-VERSION = "1.37.1"
+IMAGE = "vaultwarden/server:1.37.5"
+VERSION = "1.37.5"
 CLI_VERSION = "2025.12.0"
 DRILL_LABEL = "asia.hollinger.homelab-backup.vaultwarden-drill"
 RESTORE_LABEL = "asia.hollinger.homelab-backup.restore-destination"

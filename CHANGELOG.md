@@ -5,6 +5,17 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-11
+
+### Fixed
+
+- Accept pinned official `vaultwarden/server` SemVer tags and digest references
+  dynamically by verifying OCI version/revision labels, live `/api/version`,
+  and official `RepoDigests`, spawning backup/restore helpers from the verified
+  container's own local image ID, recording observed version/digest/revision/
+  migration metadata in manifests and sidecars, and still enforcing exact
+  version, digest, revision, and migration equality during isolated restores.
+
 ## [0.4.0] - 2026-08-22
 
 ### Changed

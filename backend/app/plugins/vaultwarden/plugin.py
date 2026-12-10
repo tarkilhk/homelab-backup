@@ -33,10 +33,16 @@ from app.core.plugins.base import BackupContext, BackupPlugin, RestoreContext
 BACKUP_BASE_PATH = "/backups"
 DEFAULT_DATA_PATH = "/data"
 DOCKER_SOCKET_PATH = "/var/run/docker.sock"
-EXPECTED_VERSION = "1.37.1"
-EXPECTED_IMAGE_DIGEST = "sha256:e9efdf001bf0d68c21f2cbfb8e1d9b5961a7ca9c85e0a7e58bf51a13b997d744"
-EXPECTED_IMAGE = f"vaultwarden/server@{EXPECTED_IMAGE_DIGEST}"
-EXPECTED_SOURCE_REVISION = "2629bcbe1380c894e3a7f52cafcac3988edb8fbb"
+OFFICIAL_IMAGE_REFERENCE = re.compile(
+    r"^(?:docker\.io/)?vaultwarden/server"
+    r"(?::(?P<tag>\d+\.\d+\.\d+)(?:@(?P<tag_digest>sha256:[0-9a-f]{64}))?"
+    r"|@(?P<digest>sha256:[0-9a-f]{64}))$"
+)
+OFFICIAL_REPO_DIGEST = re.compile(r"^(?:docker\.io/)?vaultwarden/server@(sha256:[0-9a-f]{64})$")
+SEMVER_VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+IMAGE_DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+SOURCE_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+MIGRATION_VERSION_PATTERN = re.compile(r"^[0-9]{14}$")
 STORAGE_OVERRIDE_KEYS = {
     "ATTACHMENTS_FOLDER",
     "DATABASE_URL",
@@ -52,7 +58,6 @@ MAX_MEMBER_BYTES = 4 * 1024**3
 MAX_MEMBER_COUNT = 1_000_000
 MAX_PATH_DEPTH = 4
 MAX_EXPANSION_RATIO = 1000
-EXPECTED_MIGRATION = "20260505120000"
 ISOLATED_RESTORE_ENV = "HOMELAB_BACKUP_ALLOW_ISOLATED_RESTORE"
 ISOLATED_RESTORE_CONTAINERS_ENV = "HOMELAB_BACKUP_ISOLATED_RESTORE_ALLOWED_CONTAINERS"
 RESTORE_DESTINATION_LABEL = "asia.hollinger.homelab-backup.restore-destination"
@@ -79,7 +84,19 @@ _CONTAINER_LOCKS_GUARD = threading.Lock()
 
 
 @dataclass(frozen=True)
+class _ContainerIdentity:
+    container_id: str
+    image_id: str
+    image_digest: str
+    version: str
+    source_revision: str
+
+
+@dataclass(frozen=True)
 class _ArtifactEvidence:
+    application_version: str
+    image_digest: str
+    source_revision: str
     migration: str
     attachment_count: int
     file_send_count: int
@@ -88,13 +105,14 @@ class _ArtifactEvidence:
 
 
 class VaultWardenPlugin(BackupPlugin):
-    """Back up and restore the exact Vaultwarden 1.37.1 default-data boundary.
+    """Back up and restore an official Vaultwarden default-data boundary.
 
     Backups briefly stop the source, combine its native SQLite snapshot with
     attachments, Sends, RSA material, and optional configuration, then restart
     and prove readiness before publication. Restores are restricted to fresh,
-    labeled, explicitly allowlisted local containers and retain rollback state
-    until exact restored-state and readiness checks pass.
+    labeled, explicitly allowlisted local containers matching the artifact's
+    exact version, digest, and source revision, and retain rollback state until
+    exact restored-state and readiness checks pass.
     """
 
     restore_capability = "automatic"
@@ -181,17 +199,17 @@ class VaultWardenPlugin(BackupPlugin):
         container_lock: threading.Lock | None = None
 
         async with self._docker_client() as client:
-            initial = await self._exact_preflight(client, container)
-            container_id = self._validate_exact_container(initial)
+            initial, identity = await self._exact_preflight(client, container)
+            container_id = identity.container_id
             container_lock = self._acquire_container_lock(container_id)
             try:
-                repeated = await self._exact_preflight(client, container)
-                if self._validate_exact_container(repeated) != container_id:
+                _, repeated_identity = await self._exact_preflight(client, container)
+                if repeated_identity != identity:
                     raise RuntimeError("Vaultwarden container identity changed before backup")
                 await self._stop_container(client, container)
                 source_stopped = True
                 await self._confirm_stopped(client, container, container_id)
-                helper_id = await self._create_backup_helper(client, container)
+                helper_id = await self._create_backup_helper(client, container, identity.image_id)
                 await self._start_container(client, helper_id)
                 await self._wait_for_backup_helper(client, helper_id)
 
@@ -240,13 +258,15 @@ class VaultWardenPlugin(BackupPlugin):
                         backup_root=BACKUP_BASE_PATH,
                     ) as artifact:
                         evidence = await self._create_and_validate_artifact(
-                            staging, artifact.temporary_path
+                            staging,
+                            artifact.temporary_path,
+                            identity,
                         )
                         artifact.sidecar_metadata.update(
                             {
-                                "application_version": EXPECTED_VERSION,
-                                "image_digest": EXPECTED_IMAGE_DIGEST,
-                                "source_revision": EXPECTED_SOURCE_REVISION,
+                                "application_version": evidence.application_version,
+                                "image_digest": evidence.image_digest,
+                                "source_revision": evidence.source_revision,
                                 "source_container_id": container_id,
                                 "database_migration": evidence.migration,
                                 "attachment_count": evidence.attachment_count,
@@ -257,7 +277,13 @@ class VaultWardenPlugin(BackupPlugin):
                         await self._remove_helper(client, helper_id, strict=True)
                         helper_id = None
                         await self._start_container(client, container)
-                        await self._wait_for_exact_preflight(client, container)
+                        _, restarted_identity = await self._wait_for_exact_preflight(
+                            client, container
+                        )
+                        if restarted_identity != identity:
+                            raise RuntimeError(
+                                "Vaultwarden container identity changed during backup"
+                            )
                         source_stopped = False
                     artifact_path = str(artifact.final_path)
             finally:
@@ -329,15 +355,24 @@ class VaultWardenPlugin(BackupPlugin):
             )
             try:
                 async with self._docker_client() as client:
-                    initial = await self._exact_preflight(client, container)
+                    initial, destination_identity = await self._exact_preflight(client, container)
                     source_container_id = metadata["artifact_sidecar"]["source_container_id"]
-                    self._validate_restore_destination(initial, source_container_id)
-                    await self._assert_fresh_destination(client, container)
-                    destination_id = self._validate_exact_container(initial)
+                    self._validate_restore_destination(
+                        initial,
+                        destination_identity,
+                        source_container_id,
+                        expected_evidence,
+                    )
+                    await self._assert_fresh_destination(
+                        client,
+                        container,
+                        expected_migration=expected_evidence.migration,
+                    )
+                    destination_id = destination_identity.container_id
                     operation_lock = self._acquire_container_lock(destination_id)
                     try:
-                        repeated = await self._exact_preflight(client, container)
-                        if self._validate_exact_container(repeated) != destination_id:
+                        repeated, repeated_identity = await self._exact_preflight(client, container)
+                        if repeated_identity != destination_identity:
                             raise RuntimeError(
                                 "Vaultwarden destination identity changed before restore"
                             )
@@ -345,6 +380,7 @@ class VaultWardenPlugin(BackupPlugin):
                         final = await self._perform_restore_with_rollback(
                             client,
                             container,
+                            destination_identity,
                             artifact_fd,
                             expected_evidence,
                             workspace,
@@ -375,11 +411,23 @@ class VaultWardenPlugin(BackupPlugin):
 
     async def get_status(self, context: BackupContext) -> Dict[str, Any]:
         """Return exact checked Vaultwarden identity and health."""
-        await self.test(context.config)
+        if not await self.validate_config(context.config):
+            raise ValueError(
+                "Invalid Vaultwarden configuration: container_name and "
+                "allow_service_stop=true are required"
+            )
+        container = str(context.config["container_name"])
+        try:
+            async with self._docker_client() as client:
+                _, identity = await self._exact_preflight(client, container)
+        except (ValueError, FileNotFoundError, RuntimeError):
+            raise
+        except httpx.RequestError as exc:
+            raise ConnectionError("Failed to connect to the local Docker Engine") from exc
         return {
             "status": "ok",
-            "version": EXPECTED_VERSION,
-            "image_digest": EXPECTED_IMAGE_DIGEST,
+            "version": identity.version,
+            "image_digest": identity.image_digest,
         }
 
     def _acquire_container_lock(self, container_id: str) -> threading.Lock:
@@ -442,6 +490,16 @@ class VaultWardenPlugin(BackupPlugin):
         finally:
             parent.close()
         evidence = _ArtifactEvidence(**payload)
+        sidecar = metadata.get("artifact_sidecar")
+        if isinstance(sidecar, dict):
+            for sidecar_key, observed_value in (
+                ("application_version", evidence.application_version),
+                ("image_digest", evidence.image_digest),
+                ("source_revision", evidence.source_revision),
+                ("database_migration", evidence.migration),
+            ):
+                if sidecar_key in sidecar and sidecar[sidecar_key] != observed_value:
+                    raise RuntimeError("Vaultwarden artifact manifest does not match sidecar")
         trusted_fd = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW)
         trusted_state = os.fstat(trusted_fd)
         if not stat.S_ISREG(trusted_state.st_mode) or trusted_state.st_size != expected_size:
@@ -453,6 +511,7 @@ class VaultWardenPlugin(BackupPlugin):
         self,
         client: httpx.AsyncClient,
         container: str,
+        destination_identity: _ContainerIdentity,
         artifact_fd: int,
         expected_evidence: _ArtifactEvidence,
         workspace: Path,
@@ -461,30 +520,35 @@ class VaultWardenPlugin(BackupPlugin):
         await self._stop_container(client, container)
         destination_running = False
         details = await self._inspect_container(client, container)
-        destination_id = self._validate_stopped_exact_container(details)
+        self._validate_stopped_exact_container(details, destination_identity)
         rollback_artifact = await self._capture_container_artifact(
             client,
             container,
             DEFAULT_DATA_PATH,
             workspace / "rollback",
+            destination_identity,
         )
         helper_id: str | None = None
         mutation_started = False
         try:
-            helper_id = await self._create_restore_helper(client, container)
+            helper_id = await self._create_restore_helper(
+                client, container, destination_identity.image_id
+            )
             await self._start_container(client, helper_id)
             await self._upload_restore_archive(client, helper_id, artifact_fd)
             mutation_started = True
             await self._apply_restore_archive(client, helper_id, DEFAULT_DATA_PATH)
-            restored_evidence = await self._verify_container_state(client, container)
+            restored_evidence = await self._verify_container_state(
+                client, container, destination_identity, expected_evidence.migration
+            )
             if restored_evidence != expected_evidence:
                 raise RuntimeError("Vaultwarden restored state does not match the artifact")
             await self._remove_helper(client, helper_id, strict=True)
             helper_id = None
             await self._start_container(client, container)
             destination_running = True
-            final = await self._wait_for_exact_preflight(client, container)
-            if self._validate_exact_container(final) != destination_id:
+            final, final_identity = await self._wait_for_exact_preflight(client, container)
+            if final_identity != destination_identity:
                 raise RuntimeError("Vaultwarden destination identity changed during restore")
             after_started_at = (final.get("State") or {}).get("StartedAt")
             if (
@@ -506,7 +570,9 @@ class VaultWardenPlugin(BackupPlugin):
                             await self._stop_container(client, container)
                             destination_running = False
                         if helper_id is None:
-                            helper_id = await self._create_restore_helper(client, container)
+                            helper_id = await self._create_restore_helper(
+                                client, container, destination_identity.image_id
+                            )
                             await self._start_container(client, helper_id)
                         await self._upload_restore_archive(client, helper_id, rollback_artifact)
                         await self._apply_restore_archive(client, helper_id, DEFAULT_DATA_PATH)
@@ -516,7 +582,11 @@ class VaultWardenPlugin(BackupPlugin):
                         await self._start_container(client, container)
                         destination_running = True
                         await self._wait_for_exact_preflight(client, container)
-                        await self._assert_fresh_destination(client, container)
+                        await self._assert_fresh_destination(
+                            client,
+                            container,
+                            expected_migration=expected_evidence.migration,
+                        )
                     except BaseException as rollback_error:
                         if destination_running:
                             try:
@@ -559,7 +629,9 @@ class VaultWardenPlugin(BackupPlugin):
                 if cancellation_seen:
                     raise asyncio.CancelledError
 
-    def _validate_stopped_exact_container(self, details: Dict[str, Any]) -> str:
+    def _validate_stopped_exact_container(
+        self, details: Dict[str, Any], expected_identity: _ContainerIdentity
+    ) -> str:
         state = details.get("State")
         if not isinstance(state, dict) or state.get("Running") is not False:
             raise RuntimeError("Vaultwarden destination did not stop")
@@ -568,14 +640,26 @@ class VaultWardenPlugin(BackupPlugin):
             "Running": True,
             "Health": {"Status": "healthy"},
         }
-        return self._validate_exact_container(adjusted)
+        container_id, image_id, _, _, version, revision = self._validate_container_metadata(
+            adjusted
+        )
+        if (
+            container_id != expected_identity.container_id
+            or image_id != expected_identity.image_id
+            or version != expected_identity.version
+            or revision != expected_identity.source_revision
+        ):
+            raise RuntimeError("Vaultwarden destination identity changed while stopping")
+        return container_id
 
-    async def _create_restore_helper(self, client: httpx.AsyncClient, container: str) -> str:
+    async def _create_restore_helper(
+        self, client: httpx.AsyncClient, container: str, image_id: str
+    ) -> str:
         response = await client.post(
             "/containers/create",
             params={"name": f"homelab-backup-vaultwarden-restore-{uuid.uuid4().hex}"},
             json={
-                "Image": EXPECTED_IMAGE,
+                "Image": image_id,
                 "User": "0:0",
                 "Entrypoint": ["/usr/bin/sleep"],
                 "Cmd": ["infinity"],
@@ -600,7 +684,11 @@ class VaultWardenPlugin(BackupPlugin):
         return helper_id
 
     async def _verify_container_state(
-        self, client: httpx.AsyncClient, container: str
+        self,
+        client: httpx.AsyncClient,
+        container: str,
+        identity: _ContainerIdentity,
+        expected_migration: str,
     ) -> _ArtifactEvidence:
         with tempfile.TemporaryDirectory(prefix="vaultwarden-restored-state-") as directory:
             for component in ARTIFACT_COMPONENTS:
@@ -611,19 +699,40 @@ class VaultWardenPlugin(BackupPlugin):
                     directory,
                     required=component in {"db.sqlite3", "rsa_key.pem"},
                 )
-            return self._validate_staging(Path(directory))
+            return self._validate_staging(
+                Path(directory),
+                application_version=identity.version,
+                image_digest=identity.image_digest,
+                source_revision=identity.source_revision,
+                expected_migration=expected_migration,
+            )
 
     def _validate_restore_destination(
-        self, details: Dict[str, Any], source_container_id: str
+        self,
+        details: Dict[str, Any],
+        destination_identity: _ContainerIdentity,
+        source_container_id: str,
+        expected_evidence: _ArtifactEvidence,
     ) -> None:
-        destination_id = self._validate_exact_container(details)
-        if destination_id == source_container_id:
+        if destination_identity.container_id == source_container_id:
             raise ValueError("Vaultwarden source and destination must be distinct")
         labels = (details.get("Config") or {}).get("Labels")
         if not isinstance(labels, dict) or labels.get(RESTORE_DESTINATION_LABEL) != "true":
             raise ValueError("Vaultwarden destination is not labeled for isolated restore")
+        if destination_identity.version != expected_evidence.application_version:
+            raise RuntimeError("Vaultwarden destination version does not match artifact")
+        if destination_identity.image_digest != expected_evidence.image_digest:
+            raise RuntimeError("Vaultwarden destination image digest does not match artifact")
+        if destination_identity.source_revision != expected_evidence.source_revision:
+            raise RuntimeError("Vaultwarden destination source revision does not match artifact")
 
-    async def _assert_fresh_destination(self, client: httpx.AsyncClient, container: str) -> None:
+    async def _assert_fresh_destination(
+        self,
+        client: httpx.AsyncClient,
+        container: str,
+        *,
+        expected_migration: str | None = None,
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="vaultwarden-freshness-") as directory:
             await self._fetch_archive(
                 client,
@@ -633,7 +742,7 @@ class VaultWardenPlugin(BackupPlugin):
                 required=True,
             )
             database = Path(directory) / "db.sqlite3"
-            self._database_expectations(database)
+            self._database_expectations(database, expected_migration=expected_migration)
             self._assert_fresh_database(database)
 
     def _assert_fresh_database(self, database: Path) -> None:
@@ -680,7 +789,9 @@ class VaultWardenPlugin(BackupPlugin):
         if not isinstance(state, dict) or state.get("Running") is not False:
             raise RuntimeError("Docker did not confirm that Vaultwarden stopped")
 
-    async def _create_backup_helper(self, client: httpx.AsyncClient, container: str) -> str:
+    async def _create_backup_helper(
+        self, client: httpx.AsyncClient, container: str, image_id: str
+    ) -> str:
         attribution_script = """
 set -eu
 find /data -maxdepth 1 -type f -name 'db_????????_??????.sqlite3' -printf '%f\n' \
@@ -701,7 +812,7 @@ printf '%s\n' "$generated" > /tmp/generated-name
             "/containers/create",
             params={"name": f"homelab-backup-vaultwarden-{uuid.uuid4().hex}"},
             json={
-                "Image": EXPECTED_IMAGE,
+                "Image": image_id,
                 "User": "0:0",
                 "WorkingDir": "/",
                 "Entrypoint": ["/bin/sh"],
@@ -810,13 +921,23 @@ printf '%s\n' "$generated" > /tmp/generated-name
             raise asyncio.CancelledError
 
     async def _create_and_validate_artifact(
-        self, staging: Path, artifact: Path
+        self,
+        staging: Path,
+        artifact: Path,
+        identity: _ContainerIdentity,
     ) -> _ArtifactEvidence:
         context = multiprocessing.get_context("spawn")
         parent, child = context.Pipe(duplex=False)
         process = context.Process(
             target=_artifact_worker_entry,
-            args=(child, str(staging), str(artifact)),
+            args=(
+                child,
+                str(staging),
+                str(artifact),
+                identity.version,
+                identity.image_digest,
+                identity.source_revision,
+            ),
             name="vaultwarden-artifact",
             daemon=True,
         )
@@ -886,23 +1007,44 @@ printf '%s\n' "$generated" > /tmp/generated-name
         if process.is_alive():
             raise RuntimeError("Vaultwarden artifact worker could not be stopped")
 
-    def _validate_exact_container(self, details: Dict[str, Any]) -> str:
+    def _validate_container_metadata(
+        self, details: Dict[str, Any]
+    ) -> tuple[str, str, str | None, str | None, str, str]:
         container_id = details.get("Id")
         if not isinstance(container_id, str) or not container_id:
             raise RuntimeError("Vaultwarden container identity is missing")
 
+        image_id = details.get("Image")
+        if not isinstance(image_id, str) or IMAGE_DIGEST_PATTERN.fullmatch(image_id) is None:
+            raise RuntimeError("Vaultwarden container local image ID is missing")
+
         config = details.get("Config")
         if not isinstance(config, dict):
             raise RuntimeError("Vaultwarden container configuration is missing")
-        if config.get("Image") != EXPECTED_IMAGE:
-            raise RuntimeError("Vaultwarden container image is not the exact approved digest")
+        image_ref = config.get("Image")
+        if not isinstance(image_ref, str):
+            raise RuntimeError(
+                "Vaultwarden container image must be a pinned official vaultwarden/server release"
+            )
+        ref_match = OFFICIAL_IMAGE_REFERENCE.fullmatch(image_ref)
+        if ref_match is None:
+            raise RuntimeError(
+                "Vaultwarden container image must be a pinned official vaultwarden/server release"
+            )
+        pinned_tag = ref_match.group("tag")
+        pinned_digest = ref_match.group("tag_digest") or ref_match.group("digest")
+
         labels = config.get("Labels")
         if not isinstance(labels, dict):
             raise RuntimeError("Vaultwarden image provenance labels are missing")
-        if labels.get("org.opencontainers.image.version") != EXPECTED_VERSION:
-            raise RuntimeError("Vaultwarden image version is not exact 1.37.1")
-        if labels.get("org.opencontainers.image.revision") != EXPECTED_SOURCE_REVISION:
-            raise RuntimeError("Vaultwarden image source revision is not approved")
+        version = labels.get("org.opencontainers.image.version")
+        if not isinstance(version, str) or SEMVER_VERSION_PATTERN.fullmatch(version) is None:
+            raise RuntimeError("Vaultwarden image version label is not a valid SemVer release")
+        if pinned_tag is not None and version != pinned_tag:
+            raise RuntimeError("Vaultwarden image version label does not match its pinned tag")
+        revision = labels.get("org.opencontainers.image.revision")
+        if not isinstance(revision, str) or SOURCE_REVISION_PATTERN.fullmatch(revision) is None:
+            raise RuntimeError("Vaultwarden image source revision label is invalid")
 
         environment = config.get("Env")
         if not isinstance(environment, list) or not all(
@@ -940,11 +1082,60 @@ printf '%s\n' "$generated" > /tmp/generated-name
         health = state.get("Health")
         if not isinstance(health, dict) or health.get("Status") != "healthy":
             raise RuntimeError("Vaultwarden container is not healthy")
-        return container_id
+        return container_id, image_id, pinned_tag, pinned_digest, version, revision
 
-    async def _exact_preflight(self, client: httpx.AsyncClient, container: str) -> Dict[str, Any]:
+    async def _inspect_image(self, client: httpx.AsyncClient, image_id: str) -> Dict[str, Any]:
+        response = await client.get(f"/images/{image_id}/json")
+        if response.status_code // 100 != 2:
+            raise RuntimeError(
+                f"Docker failed to inspect Vaultwarden image with status {response.status_code}"
+            )
+        details = response.json()
+        if not isinstance(details, dict):
+            raise RuntimeError("Docker returned invalid Vaultwarden image details")
+        return details
+
+    async def _resolve_container_identity(
+        self, client: httpx.AsyncClient, details: Dict[str, Any]
+    ) -> _ContainerIdentity:
+        container_id, image_id, _, pinned_digest, version, revision = (
+            self._validate_container_metadata(details)
+        )
+        image_details = await self._inspect_image(client, image_id)
+        repo_digests = image_details.get("RepoDigests")
+        if not isinstance(repo_digests, list):
+            raise RuntimeError("Vaultwarden image is missing official repository digest metadata")
+        official_digests: list[str] = []
+        for entry in repo_digests:
+            if not isinstance(entry, str):
+                continue
+            digest_match = OFFICIAL_REPO_DIGEST.fullmatch(entry)
+            if digest_match is not None:
+                official_digests.append(digest_match.group(1))
+        if not official_digests:
+            raise RuntimeError(
+                "Vaultwarden container image is not an official digest-verified "
+                "vaultwarden/server image"
+            )
+        if pinned_digest is not None:
+            if pinned_digest not in official_digests:
+                raise RuntimeError("Vaultwarden image digest does not match its pinned reference")
+            resolved_digest = pinned_digest
+        else:
+            resolved_digest = sorted(official_digests)[0]
+        return _ContainerIdentity(
+            container_id=container_id,
+            image_id=image_id,
+            image_digest=resolved_digest,
+            version=version,
+            source_revision=revision,
+        )
+
+    async def _exact_preflight(
+        self, client: httpx.AsyncClient, container: str
+    ) -> tuple[Dict[str, Any], _ContainerIdentity]:
         details = await self._inspect_container(client, container)
-        self._validate_exact_container(details)
+        identity = await self._resolve_container_identity(client, details)
         database_exists, _ = await self._path_exists(
             client, container, f"{DEFAULT_DATA_PATH}/db.sqlite3"
         )
@@ -958,14 +1149,14 @@ printf '%s\n' "$generated" > /tmp/generated-name
                 "/bin/sh",
                 "-c",
                 'test "$(curl -fsS '
-                'http://127.0.0.1:${ROCKET_PORT:-80}/api/version)" = \'"1.37.1"\'',
+                f'http://127.0.0.1:${{ROCKET_PORT:-80}}/api/version)" = \'"{identity.version}"\'',
             ],
         )
-        return details
+        return details, identity
 
     async def _wait_for_exact_preflight(
         self, client: httpx.AsyncClient, container: str
-    ) -> Dict[str, Any]:
+    ) -> tuple[Dict[str, Any], _ContainerIdentity]:
         deadline = asyncio.get_running_loop().time() + CONTAINER_COMMAND_TIMEOUT_SECONDS
         while True:
             try:
@@ -1094,6 +1285,7 @@ printf '%s\n' "$generated" > /tmp/generated-name
         container: str,
         data_path: str,
         staging_dir: Path,
+        identity: _ContainerIdentity,
     ) -> Path:
         staging_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
         for component in ARTIFACT_COMPONENTS:
@@ -1108,11 +1300,24 @@ printf '%s\n' "$generated" > /tmp/generated-name
         self._database_expectations(database)
         self._assert_fresh_database(database)
         artifact = staging_dir / "rollback.tar.gz"
-        self._write_exact_artifact(staging_dir, artifact)
-        self._verify_artifact(str(artifact))
+        self._write_exact_artifact(
+            staging_dir,
+            artifact,
+            application_version=identity.version,
+            image_digest=identity.image_digest,
+            source_revision=identity.source_revision,
+        )
+        self._verify_artifact(
+            str(artifact),
+            expected_version=identity.version,
+            expected_image_digest=identity.image_digest,
+            expected_source_revision=identity.source_revision,
+        )
         return artifact
 
-    def _database_expectations(self, database_path: Path) -> tuple[str, dict[str, int], int, int]:
+    def _database_expectations(
+        self, database_path: Path, *, expected_migration: str | None = None
+    ) -> tuple[str, dict[str, int], int, int]:
         """Validate the native snapshot and derive its authoritative file map."""
         try:
             with sqlite3.connect(f"file:{database_path}?mode=ro", uri=True) as connection:
@@ -1134,8 +1339,15 @@ printf '%s\n' "$generated" > /tmp/generated-name
                     "SELECT version FROM __diesel_schema_migrations "
                     "ORDER BY version DESC LIMIT 1"
                 ).fetchone()
-                if migration_row != (EXPECTED_MIGRATION,):
-                    raise RuntimeError("Vaultwarden SQLite migration is not exact")
+                if (
+                    migration_row is None
+                    or not isinstance(migration_row[0], str)
+                    or MIGRATION_VERSION_PATTERN.fullmatch(migration_row[0]) is None
+                ):
+                    raise RuntimeError("Vaultwarden SQLite migration metadata is invalid")
+                migration = migration_row[0]
+                if expected_migration is not None and migration != expected_migration:
+                    raise RuntimeError("Vaultwarden SQLite migration does not match artifact")
 
                 expected_files: dict[str, int] = {}
                 attachments = connection.execute(
@@ -1189,9 +1401,17 @@ printf '%s\n' "$generated" > /tmp/generated-name
                     expected_files[path] = file_size
         except sqlite3.Error as exc:
             raise RuntimeError("Vaultwarden generated an unreadable SQLite backup") from exc
-        return EXPECTED_MIGRATION, expected_files, len(attachments), len(file_sends)
+        return migration, expected_files, len(attachments), len(file_sends)
 
-    def _validate_staging(self, source_dir: Path) -> _ArtifactEvidence:
+    def _validate_staging(
+        self,
+        source_dir: Path,
+        *,
+        application_version: str,
+        image_digest: str,
+        source_revision: str,
+        expected_migration: str | None = None,
+    ) -> _ArtifactEvidence:
         database = source_dir / "db.sqlite3"
         rsa_key_path = source_dir / "rsa_key.pem"
         for required in (database, rsa_key_path):
@@ -1199,7 +1419,7 @@ printf '%s\n' "$generated" > /tmp/generated-name
                 raise RuntimeError(f"Vaultwarden artifact missing {required.name}")
 
         migration, expected_files, attachment_count, file_send_count = self._database_expectations(
-            database
+            database, expected_migration=expected_migration
         )
         observed_files: dict[str, int] = {}
         for root_name in ("attachments", "sends"):
@@ -1243,6 +1463,9 @@ printf '%s\n' "$generated" > /tmp/generated-name
         except (TypeError, ValueError) as exc:
             raise RuntimeError("Vaultwarden RSA private key is invalid") from exc
         return _ArtifactEvidence(
+            application_version=application_version,
+            image_digest=image_digest,
+            source_revision=source_revision,
             migration=migration,
             attachment_count=attachment_count,
             file_send_count=file_send_count,
@@ -1283,8 +1506,21 @@ printf '%s\n' "$generated" > /tmp/generated-name
         payload = json.dumps(identities, ensure_ascii=True, separators=(",", ":")).encode("ascii")
         return hashlib.sha256(payload).hexdigest()
 
-    def _write_exact_artifact(self, source_dir: Path, artifact: Path) -> None:
-        evidence = self._validate_staging(source_dir)
+    def _write_exact_artifact(
+        self,
+        source_dir: Path,
+        artifact: Path,
+        *,
+        application_version: str,
+        image_digest: str,
+        source_revision: str,
+    ) -> None:
+        evidence = self._validate_staging(
+            source_dir,
+            application_version=application_version,
+            image_digest=image_digest,
+            source_revision=source_revision,
+        )
         files = [source_dir / "db.sqlite3", source_dir / "rsa_key.pem"]
         config_path = source_dir / "config.json"
         if config_path.is_file():
@@ -1313,9 +1549,9 @@ printf '%s\n' "$generated" > /tmp/generated-name
         manifest = {
             "format_version": 2,
             "application": "vaultwarden",
-            "application_version": EXPECTED_VERSION,
-            "image_digest": EXPECTED_IMAGE_DIGEST,
-            "source_revision": EXPECTED_SOURCE_REVISION,
+            "application_version": evidence.application_version,
+            "image_digest": evidence.image_digest,
+            "source_revision": evidence.source_revision,
             "database_migration": evidence.migration,
             "components": sorted({path.relative_to(source_dir).parts[0] for path in files}),
             "files": inventory,
@@ -1447,7 +1683,14 @@ printf '%s\n' "$generated" > /tmp/generated-name
                 members.append(member)
             tar.extractall(path=dest_dir, members=members, filter="data")
 
-    def _verify_artifact(self, artifact_path: str) -> _ArtifactEvidence:
+    def _verify_artifact(
+        self,
+        artifact_path: str,
+        *,
+        expected_version: str | None = None,
+        expected_image_digest: str | None = None,
+        expected_source_revision: str | None = None,
+    ) -> _ArtifactEvidence:
         artifact = Path(artifact_path)
         if not artifact.is_file() or artifact.is_symlink():
             raise RuntimeError("vaultwarden backup did not produce artifact")
@@ -1528,15 +1771,32 @@ printf '%s\n' "$generated" > /tmp/generated-name
                 "files",
                 "rsa_public_key_sha256",
             }
+            manifest_version = manifest.get("application_version")
+            manifest_digest = manifest.get("image_digest")
+            manifest_revision = manifest.get("source_revision")
+            manifest_migration = manifest.get("database_migration")
             if set(manifest) != expected_keys or (
                 manifest.get("format_version") != 2
                 or manifest.get("application") != "vaultwarden"
-                or manifest.get("application_version") != EXPECTED_VERSION
-                or manifest.get("image_digest") != EXPECTED_IMAGE_DIGEST
-                or manifest.get("source_revision") != EXPECTED_SOURCE_REVISION
-                or manifest.get("database_migration") != EXPECTED_MIGRATION
+                or not isinstance(manifest_version, str)
+                or SEMVER_VERSION_PATTERN.fullmatch(manifest_version) is None
+                or not isinstance(manifest_digest, str)
+                or IMAGE_DIGEST_PATTERN.fullmatch(manifest_digest) is None
+                or not isinstance(manifest_revision, str)
+                or SOURCE_REVISION_PATTERN.fullmatch(manifest_revision) is None
+                or not isinstance(manifest_migration, str)
+                or MIGRATION_VERSION_PATTERN.fullmatch(manifest_migration) is None
             ):
                 raise RuntimeError("Vaultwarden artifact manifest is invalid")
+            if (
+                (expected_version is not None and manifest_version != expected_version)
+                or (expected_image_digest is not None and manifest_digest != expected_image_digest)
+                or (
+                    expected_source_revision is not None
+                    and manifest_revision != expected_source_revision
+                )
+            ):
+                raise RuntimeError("Vaultwarden artifact manifest does not match expected image")
             raw_inventory = manifest.get("files")
             if not isinstance(raw_inventory, list):
                 raise RuntimeError("Vaultwarden artifact inventory is invalid")
@@ -1571,7 +1831,13 @@ printf '%s\n' "$generated" > /tmp/generated-name
                         size += len(chunk)
                 if size != expected_size or digest.hexdigest() != expected_digest:
                     raise RuntimeError("Vaultwarden artifact file identity is invalid")
-            evidence = self._validate_staging(destination)
+            evidence = self._validate_staging(
+                destination,
+                application_version=manifest_version,
+                image_digest=manifest_digest,
+                source_revision=manifest_revision,
+                expected_migration=manifest_migration,
+            )
             manifest_identities = tuple(
                 sorted((name, size, digest) for name, (size, digest) in inventory.items())
             )
@@ -1610,16 +1876,37 @@ printf '%s\n' "$generated" > /tmp/generated-name
             raise RuntimeError("Vaultwarden artifact compression ratio is unsafe")
 
 
-def _artifact_worker_entry(connection: Connection, staging: str, artifact: str) -> None:
+def _artifact_worker_entry(
+    connection: Connection,
+    staging: str,
+    artifact: str,
+    application_version: str,
+    image_digest: str,
+    source_revision: str,
+) -> None:
     """Create and validate one private artifact in a killable worker process."""
     try:
         plugin = VaultWardenPlugin("vaultwarden")
-        plugin._write_exact_artifact(Path(staging), Path(artifact))
-        evidence = plugin._verify_artifact(artifact)
+        plugin._write_exact_artifact(
+            Path(staging),
+            Path(artifact),
+            application_version=application_version,
+            image_digest=image_digest,
+            source_revision=source_revision,
+        )
+        evidence = plugin._verify_artifact(
+            artifact,
+            expected_version=application_version,
+            expected_image_digest=image_digest,
+            expected_source_revision=source_revision,
+        )
         connection.send(
             {
                 "ok": True,
                 "evidence": {
+                    "application_version": evidence.application_version,
+                    "image_digest": evidence.image_digest,
+                    "source_revision": evidence.source_revision,
                     "migration": evidence.migration,
                     "attachment_count": evidence.attachment_count,
                     "file_send_count": evidence.file_send_count,
@@ -1679,6 +1966,9 @@ def _restore_validation_worker_entry(
             {
                 "ok": True,
                 "evidence": {
+                    "application_version": evidence.application_version,
+                    "image_digest": evidence.image_digest,
+                    "source_revision": evidence.source_revision,
                     "migration": evidence.migration,
                     "attachment_count": evidence.attachment_count,
                     "file_send_count": evidence.file_send_count,

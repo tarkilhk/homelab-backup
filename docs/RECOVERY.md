@@ -46,7 +46,7 @@ files, partial files, and artifacts with missing or inconsistent sidecars.
 | Readarr | Automatic | Uploads an exact validated Readarr 0.4.18.2805 control-plane archive, restarts the isolated destination, and proves a different ready process. Books and download working data remain external. |
 | SFTPGo | Partial | Creates a validated SFTPGo 2.7.5 provider database only in a fresh sentinel-marked offline directory; application boot verification remains separate. |
 | Sonarr | Automatic | Uploads an exact validated 4.0.19.2979-ls320 control-plane archive only to an authorized fresh local destination, then proves restored content through two distinct restart cycles. Episodes and download data remain external. |
-| Vaultwarden | Automatic | Restores the exact validated 1.37.1 default-`/data` component artifact only to a fresh labeled and allowlisted local container, proves SQLite/files and exact Docker health, and rolls back before restart on failure. |
+| Vaultwarden | Automatic | Restores a validated official Vaultwarden default-`/data` component artifact only to a fresh labeled and allowlisted local container matching the artifact's exact version, digest, revision, and migration, proves SQLite/files and exact Docker health, and rolls back before restart on failure. |
 
 The backend rejects automated restore requests for manual-only plugins. Copying an
 artifact into another directory is not reported as a successful restore.
@@ -271,17 +271,20 @@ Backup.
 
 ## Plugin-specific cautions
 
-- Vaultwarden backup is pinned to exact 1.37.1 and requires
-  `container_name` plus `allow_service_stop=true`. It briefly stops the source,
-  runs the native SQLite snapshot from an exact-image networkless helper,
-  captures the default `/data` database, attachments, Sends, RSA key, and
-  optional configuration while static, then restarts and proves exact health
-  before publication.
+- Vaultwarden backup requires an official pinned `vaultwarden/server` SemVer or
+  digest reference (`:latest` and unofficial images are rejected), verified
+  `RepoDigests`, matching OCI version/revision labels and live `/api/version`,
+  `container_name`, and `allow_service_stop=true`. It briefly stops the source,
+  runs the native SQLite snapshot from a networkless helper using the verified
+  container's local image ID, captures the default `/data` database,
+  attachments, Sends, RSA key, and optional configuration while static, then
+  restarts and proves exact health before publication.
 - Vaultwarden restore requires the explicit isolated-restore flag, exact local
   container allowlist, restore-destination label, distinct source identity, and
-  a fresh exact-image destination with one writable `/data` mount. Arbitrary
+  a fresh destination container with one writable `/data` mount matching the
+  artifact's exact recorded version, digest, revision, and migration. Arbitrary
   paths, alternate storage layouts, and `health_url` fallbacks are rejected.
-  File Sends are currently unused and were zero in the exact drill; their
+  File Sends are currently unused and were zero in the baseline drill; their
   client-level recovery must be revalidated before relying on that feature.
 - Production release `v0.4.0` runs the approved stop-based Vaultwarden backup
   daily at 04:00 Asia/Singapore. Target/job `1` and backup Run/TargetRun

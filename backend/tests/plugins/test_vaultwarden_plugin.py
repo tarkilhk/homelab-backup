@@ -22,26 +22,36 @@ from app.core.plugins.sidecar import read_backup_sidecar, write_backup_sidecar
 from app.main import app
 from app.models import Run, Target, TargetRun
 from app.plugins.vaultwarden import VaultWardenPlugin
+from app.plugins.vaultwarden.plugin import _ContainerIdentity
 from app.services.restores import RestoreService
 
-VAULTWARDEN_DIGEST = "sha256:e9efdf001bf0d68c21f2cbfb8e1d9b5961a7ca9c85e0a7e58bf51a13b997d744"
-VAULTWARDEN_IMAGE = f"vaultwarden/server@{VAULTWARDEN_DIGEST}"
-VAULTWARDEN_REVISION = "2629bcbe1380c894e3a7f52cafcac3988edb8fbb"
+VAULTWARDEN_VERSION = "1.37.5"
+VAULTWARDEN_DIGEST = "sha256:f8863ab2519364bfc657144006682a830784e0bb501606d5e34516ee76b60b5c"
+VAULTWARDEN_IMAGE_ID = "sha256:" + "a" * 64
+VAULTWARDEN_IMAGE = f"vaultwarden/server:{VAULTWARDEN_VERSION}"
+VAULTWARDEN_REVISION = "6ed6921cc2b0e03b4d74189574d2a5e71c512e97"
+VAULTWARDEN_MIGRATION = "20261007120000"
 
 
-def exact_container_details() -> dict[str, object]:
+def exact_container_details(
+    *,
+    image_ref: str = VAULTWARDEN_IMAGE,
+    image_id: str = VAULTWARDEN_IMAGE_ID,
+    version: str = VAULTWARDEN_VERSION,
+    revision: str = VAULTWARDEN_REVISION,
+) -> dict[str, object]:
     return {
         "Id": "source-id",
         "Config": {
-            "Image": VAULTWARDEN_IMAGE,
+            "Image": image_ref,
             "Env": ["ROCKET_PORT=80", "SIGNUPS_ALLOWED=false"],
             "Healthcheck": {"Test": ["CMD", "/healthcheck.sh"]},
             "Labels": {
-                "org.opencontainers.image.version": "1.37.1",
-                "org.opencontainers.image.revision": VAULTWARDEN_REVISION,
+                "org.opencontainers.image.version": version,
+                "org.opencontainers.image.revision": revision,
             },
         },
-        "Image": "sha256:local-image-id",
+        "Image": image_id,
         "Mounts": [
             {
                 "Destination": "/data",
@@ -52,6 +62,34 @@ def exact_container_details() -> dict[str, object]:
         ],
         "State": {"Running": True, "Health": {"Status": "healthy"}},
     }
+
+
+def exact_image_details(
+    *,
+    image_id: str = VAULTWARDEN_IMAGE_ID,
+    digest: str = VAULTWARDEN_DIGEST,
+) -> dict[str, object]:
+    return {
+        "Id": image_id,
+        "RepoDigests": [f"vaultwarden/server@{digest}"],
+    }
+
+
+def exact_container_identity(
+    *,
+    container_id: str = "source-id",
+    image_id: str = VAULTWARDEN_IMAGE_ID,
+    digest: str = VAULTWARDEN_DIGEST,
+    version: str = VAULTWARDEN_VERSION,
+    revision: str = VAULTWARDEN_REVISION,
+) -> _ContainerIdentity:
+    return _ContainerIdentity(
+        container_id=container_id,
+        image_id=image_id,
+        image_digest=digest,
+        version=version,
+        source_revision=revision,
+    )
 
 
 def make_tar_bytes(files: Dict[str, bytes]) -> bytes:
@@ -82,6 +120,7 @@ def make_exact_sqlite_bytes(
     attachment: bytes = b"attachment-phase-a",
     send: bytes = b"send-phase-a",
     include_state: bool = True,
+    migration: str = VAULTWARDEN_MIGRATION,
 ) -> bytes:
     database = tmp_path / f"vaultwarden-{len(list(tmp_path.iterdir()))}.sqlite3"
     with sqlite3.connect(database) as connection:
@@ -118,7 +157,7 @@ def make_exact_sqlite_bytes(
         )
         connection.execute(
             "INSERT INTO __diesel_schema_migrations(version) VALUES (?)",
-            ("20260505120000",),
+            (migration,),
         )
         if include_state:
             connection.execute("INSERT INTO users(uuid) VALUES ('user-1')")
@@ -159,21 +198,35 @@ def make_rsa_private_key() -> bytes:
     )
 
 
-def make_exact_artifact(tmp_path: Path, *, phase: str = "a") -> Path:
+def make_exact_artifact(
+    tmp_path: Path,
+    *,
+    phase: str = "a",
+    version: str = VAULTWARDEN_VERSION,
+    digest: str = VAULTWARDEN_DIGEST,
+    revision: str = VAULTWARDEN_REVISION,
+    migration: str = VAULTWARDEN_MIGRATION,
+) -> Path:
     attachment = f"attachment-{phase}".encode()
     send = f"send-{phase}".encode()
     staging = tmp_path / f"staging-{phase}"
     (staging / "attachments" / "cipher-1").mkdir(parents=True)
     (staging / "sends" / "send-1").mkdir(parents=True)
     (staging / "db.sqlite3").write_bytes(
-        make_exact_sqlite_bytes(tmp_path, attachment=attachment, send=send)
+        make_exact_sqlite_bytes(tmp_path, attachment=attachment, send=send, migration=migration)
     )
     (staging / "attachments" / "cipher-1" / "attachment-1").write_bytes(attachment)
     (staging / "sends" / "send-1" / "file-1").write_bytes(send)
     (staging / "config.json").write_text(json.dumps({"phase": phase}), encoding="utf-8")
     (staging / "rsa_key.pem").write_bytes(make_rsa_private_key())
     artifact = tmp_path / f"vaultwarden-{phase}.tar.gz"
-    VaultWardenPlugin("vaultwarden")._write_exact_artifact(staging, artifact)
+    VaultWardenPlugin("vaultwarden")._write_exact_artifact(
+        staging,
+        artifact,
+        application_version=version,
+        image_digest=digest,
+        source_revision=revision,
+    )
     return artifact
 
 
@@ -250,6 +303,8 @@ async def test_test_and_status_prove_exact_image_layout_and_readiness(
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/containers/vaultwarden/json":
             return httpx.Response(200, json=exact_container_details())
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
         if request.method == "HEAD" and request.url.path == "/containers/vaultwarden/archive":
             assert request.url.params["path"] == "/data/db.sqlite3"
             return httpx.Response(200)
@@ -284,7 +339,7 @@ async def test_test_and_status_prove_exact_image_layout_and_readiness(
 
     assert status == {
         "status": "ok",
-        "version": "1.37.1",
+        "version": VAULTWARDEN_VERSION,
         "image_digest": VAULTWARDEN_DIGEST,
     }
     health_command = [
@@ -299,9 +354,48 @@ async def test_test_and_status_prove_exact_image_layout_and_readiness(
         "120",
         "/bin/sh",
         "-c",
-        'test "$(curl -fsS http://127.0.0.1:${ROCKET_PORT:-80}/api/version)" = \'"1.37.1"\'',
+        f'test "$(curl -fsS http://127.0.0.1:${{ROCKET_PORT:-80}}/api/version)" = \'"{VAULTWARDEN_VERSION}"\'',
     ]
     assert commands == [health_command, version_command, health_command, version_command]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_ref",
+    [
+        f"vaultwarden/server:{VAULTWARDEN_VERSION}",
+        f"docker.io/vaultwarden/server:{VAULTWARDEN_VERSION}",
+        f"vaultwarden/server@{VAULTWARDEN_DIGEST}",
+        f"vaultwarden/server:{VAULTWARDEN_VERSION}@{VAULTWARDEN_DIGEST}",
+    ],
+)
+async def test_accepts_official_semver_and_digest_pinned_image_references(
+    monkeypatch: pytest.MonkeyPatch, image_ref: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/containers/vaultwarden/json":
+            return httpx.Response(200, json=exact_container_details(image_ref=image_ref))
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
+        if request.method == "HEAD" and request.url.path == "/containers/vaultwarden/archive":
+            return httpx.Response(200)
+        if request.method == "POST" and request.url.path == "/containers/vaultwarden/exec":
+            return httpx.Response(201, json={"Id": "exec-1"})
+        if request.method == "POST" and request.url.path.startswith("/exec/"):
+            return httpx.Response(200)
+        if request.method == "GET" and request.url.path.startswith("/exec/"):
+            return httpx.Response(200, json={"Running": False, "ExitCode": 0})
+        raise AssertionError(f"unexpected Docker request: {request.method} {request.url}")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        VaultWardenPlugin,
+        "_docker_client",
+        lambda self: make_client(transport),  # type: ignore[misc]
+    )
+    assert await VaultWardenPlugin("vaultwarden").test(
+        {"container_name": "vaultwarden", "allow_service_stop": True}
+    )
 
 
 @pytest.mark.asyncio
@@ -310,19 +404,22 @@ async def test_restart_readiness_waits_for_health_starting(
 ) -> None:
     plugin = VaultWardenPlugin("vaultwarden")
     attempts = 0
+    expected_result = (exact_container_details(), exact_container_identity())
 
-    async def preflight(client: object, container: str) -> dict[str, object]:
+    async def preflight(
+        client: object, container: str
+    ) -> tuple[dict[str, object], _ContainerIdentity]:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise RuntimeError("Vaultwarden container is not healthy")
-        return exact_container_details()
+        return expected_result
 
     monkeypatch.setattr(plugin, "_exact_preflight", preflight)
 
     result = await plugin._wait_for_exact_preflight(object(), "vaultwarden")  # type: ignore[arg-type]
 
-    assert result == exact_container_details()
+    assert result == expected_result
     assert attempts == 2
 
 
@@ -330,7 +427,24 @@ async def test_restart_readiness_waits_for_health_starting(
 @pytest.mark.parametrize(
     ("mutator", "message"),
     [
-        (lambda value: value["Config"].update({"Image": "vaultwarden/server:latest"}), "digest"),
+        (
+            lambda value: value["Config"].update({"Image": "vaultwarden/server:latest"}),
+            "pinned official",
+        ),
+        (
+            lambda value: value["Config"].update({"Image": "vaultwarden/server:1.37.5-alpine"}),
+            "pinned official",
+        ),
+        (
+            lambda value: value["Config"].update({"Image": "evil/vaultwarden:1.37.5"}),
+            "pinned official",
+        ),
+        (
+            lambda value: value["Config"]["Labels"].update(
+                {"org.opencontainers.image.version": "1.37.1"}
+            ),
+            "does not match its pinned tag",
+        ),
         (
             lambda value: value["Config"]["Env"].append("DATA_FOLDER=/elsewhere"),
             "storage layout",
@@ -367,6 +481,48 @@ async def test_test_rejects_inexact_runtime_before_exec(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("image_ref", "repo_digests", "message"),
+    [
+        (VAULTWARDEN_IMAGE, [], "official digest-verified"),
+        (
+            VAULTWARDEN_IMAGE,
+            [f"unofficial/vaultwarden@{VAULTWARDEN_DIGEST}"],
+            "official digest-verified",
+        ),
+        (
+            f"vaultwarden/server@sha256:{'b' * 64}",
+            [f"vaultwarden/server@{VAULTWARDEN_DIGEST}"],
+            "does not match its pinned reference",
+        ),
+    ],
+)
+async def test_test_rejects_unverified_repo_digests(
+    monkeypatch: pytest.MonkeyPatch,
+    image_ref: str,
+    repo_digests: list[str],
+    message: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/containers/vaultwarden/json":
+            return httpx.Response(200, json=exact_container_details(image_ref=image_ref))
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(
+                200, json={"Id": VAULTWARDEN_IMAGE_ID, "RepoDigests": repo_digests}
+            )
+        raise AssertionError(f"unexpected request after digest failure: {request.method}")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        VaultWardenPlugin, "_docker_client", lambda self: make_client(transport)  # type: ignore[misc]
+    )
+    with pytest.raises(RuntimeError, match=message):
+        await VaultWardenPlugin("vaultwarden").test(
+            {"container_name": "vaultwarden", "allow_service_stop": True}
+        )
+
+
+@pytest.mark.asyncio
 async def test_public_api_exposes_schema_and_secret_safe_connectivity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -376,6 +532,8 @@ async def test_public_api_exposes_schema_and_secret_safe_connectivity(
         nonlocal exec_counter
         if request.method == "GET" and request.url.path == "/containers/vaultwarden/json":
             return httpx.Response(200, json=exact_container_details())
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
         if request.method == "HEAD" and request.url.path == "/containers/vaultwarden/archive":
             return httpx.Response(200)
         if request.method == "POST" and request.url.path == "/containers/vaultwarden/exec":
@@ -442,6 +600,8 @@ async def test_backup_stops_source_captures_complete_state_and_restarts_before_p
                 "Health": {"Status": "healthy" if running else "none"},
             }
             return httpx.Response(200, json=details)
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
         if request.method == "HEAD" and request.url.path == "/containers/vaultwarden/archive":
             return httpx.Response(200 if request.url.params["path"] == "/data/db.sqlite3" else 404)
         if request.method == "POST" and request.url.path == "/containers/vaultwarden/exec":
@@ -517,10 +677,10 @@ async def test_backup_stops_source_captures_complete_state_and_restarts_before_p
         manifest = json.loads(manifest_member.read())
     assert manifest["format_version"] == 2
     assert manifest["application"] == "vaultwarden"
-    assert manifest["application_version"] == "1.37.1"
+    assert manifest["application_version"] == VAULTWARDEN_VERSION
     assert manifest["image_digest"] == VAULTWARDEN_DIGEST
     assert manifest["source_revision"] == VAULTWARDEN_REVISION
-    assert manifest["database_migration"] == "20260505120000"
+    assert manifest["database_migration"] == VAULTWARDEN_MIGRATION
     inventory = {entry["path"]: entry for entry in manifest["files"]}
     assert inventory["attachments/cipher-1/attachment-1"] == {
         "path": "attachments/cipher-1/attachment-1",
@@ -528,7 +688,7 @@ async def test_backup_stops_source_captures_complete_state_and_restarts_before_p
         "sha256": hashlib.sha256(attachment).hexdigest(),
     }
     assert inventory["sends/send-1/file-1"]["sha256"] == hashlib.sha256(send).hexdigest()
-    assert helper_config["Image"] == VAULTWARDEN_IMAGE
+    assert helper_config["Image"] == VAULTWARDEN_IMAGE_ID
     assert helper_config["WorkingDir"] == "/"
     assert helper_config["NetworkDisabled"] is True
     assert helper_config["Volumes"] == {"/tmp": {}}
@@ -553,7 +713,7 @@ async def test_backup_stops_source_captures_complete_state_and_restarts_before_p
     assert stat.S_IMODE(Path(f"{artifact_path}.meta.json").stat().st_mode) == 0o600
     assert sidecar["artifact_bytes"] == Path(artifact_path).stat().st_size
     assert sidecar["sha256"] == hashlib.sha256(Path(artifact_path).read_bytes()).hexdigest()
-    assert sidecar["application_version"] == "1.37.1"
+    assert sidecar["application_version"] == VAULTWARDEN_VERSION
     assert sidecar["source_container_id"] == "source-id"
     assert sidecar["attachment_count"] == 1
     assert sidecar["file_send_count"] == 1
@@ -609,6 +769,8 @@ async def test_restore_refuses_nonfresh_destination_before_mutation(
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path == "/containers/vaultwarden-restore/json":
             return httpx.Response(200, json=details)
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
         if (
             request.method == "HEAD"
             and request.url.path == "/containers/vaultwarden-restore/archive"
@@ -708,6 +870,8 @@ async def test_restore_applies_verified_artifact_to_fresh_exact_destination(
         path = request.url.path
         if request.method == "GET" and path == "/containers/vaultwarden-restore/json":
             return httpx.Response(200, json=container_details())
+        if request.method == "GET" and path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
         if request.method == "HEAD" and path == "/containers/vaultwarden-restore/archive":
             return httpx.Response(200 if request.url.params["path"] == "/data/db.sqlite3" else 404)
         if request.method == "GET" and path == "/containers/vaultwarden-restore/archive":
@@ -782,7 +946,7 @@ async def test_restore_applies_verified_artifact_to_fresh_exact_destination(
     assert result["artifact_path"] == str(artifact)
     assert files["attachments/cipher-1/attachment-1"] == b"attachment-restore"
     assert files["sends/send-1/file-1"] == b"send-restore"
-    assert helper_config["Image"] == VAULTWARDEN_IMAGE
+    assert helper_config["Image"] == VAULTWARDEN_IMAGE_ID
     assert helper_config["NetworkDisabled"] is True
     assert helper_config["HostConfig"] == {
         "VolumesFrom": ["vaultwarden-restore:rw"],
@@ -794,7 +958,74 @@ async def test_restore_applies_verified_artifact_to_fresh_exact_destination(
     }
 
 
-@pytest.mark.parametrize("mutation", ["payload", "manifest", "symlink"])
+@pytest.mark.asyncio
+async def test_restore_rejects_cross_version_destination_before_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    artifact = make_exact_artifact(
+        tmp_path,
+        phase="old",
+        version="1.37.1",
+        digest="sha256:e9efdf001bf0d68c21f2cbfb8e1d9b5961a7ca9c85e0a7e58bf51a13b997d744",
+        revision="2629bcbe1380c894e3a7f52cafcac3988edb8fbb",
+        migration="20260505120000",
+    )
+    details = exact_container_details()
+    details["Id"] = "destination-id"
+    config = details["Config"]
+    assert isinstance(config, dict)
+    labels = config["Labels"]
+    assert isinstance(labels, dict)
+    labels["asia.hollinger.homelab-backup.restore-destination"] = "true"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/containers/vaultwarden-restore/json":
+            return httpx.Response(200, json=details)
+        if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
+            return httpx.Response(200, json=exact_image_details())
+        if (
+            request.method == "HEAD"
+            and request.url.path == "/containers/vaultwarden-restore/archive"
+        ):
+            return httpx.Response(200)
+        if request.method == "POST" and request.url.path == "/containers/vaultwarden-restore/exec":
+            return httpx.Response(201, json={"Id": "exec-mismatch"})
+        if request.method == "POST" and request.url.path == "/exec/exec-mismatch/start":
+            return httpx.Response(200)
+        if request.method == "GET" and request.url.path == "/exec/exec-mismatch/json":
+            return httpx.Response(200, json={"Running": False, "ExitCode": 0})
+        raise AssertionError(f"unexpected Docker mutation: {request.method} {request.url.path}")
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        VaultWardenPlugin, "_docker_client", lambda self: make_client(transport)  # type: ignore[misc]
+    )
+    monkeypatch.setenv("HOMELAB_BACKUP_ALLOW_ISOLATED_RESTORE", "1")
+    monkeypatch.setenv("HOMELAB_BACKUP_ISOLATED_RESTORE_ALLOWED_CONTAINERS", "vaultwarden-restore")
+    with pytest.raises(RuntimeError, match="destination version does not match artifact"):
+        await VaultWardenPlugin("vaultwarden").restore(
+            RestoreContext(
+                job_id="restore-mismatch",
+                source_target_id="source-target",
+                destination_target_id="destination-target",
+                config={
+                    "container_name": "vaultwarden-restore",
+                    "allow_service_stop": True,
+                },
+                artifact_path=str(artifact),
+                metadata={
+                    "artifact_bytes": artifact.stat().st_size,
+                    "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+                    "artifact_sidecar": {"source_container_id": "source-id"},
+                    "source_database_identity": {"container_name": "vaultwarden-source"},
+                },
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation", ["payload", "manifest_version", "manifest_migration", "symlink"]
+)
 def test_strict_artifact_validation_rejects_tampering(tmp_path: Path, mutation: str) -> None:
     artifact = make_exact_artifact(tmp_path)
     tampered = tmp_path / f"tampered-{mutation}.tar.gz"
@@ -806,9 +1037,14 @@ def test_strict_artifact_validation_rejects_tampering(tmp_path: Path, mutation: 
             if mutation == "payload" and member.name == "sends/send-1/file-1":
                 content = b"same-size-wrong"
                 member.size = len(content)
-            if mutation == "manifest" and member.name == "backup-manifest.json":
+            if mutation == "manifest_version" and member.name == "backup-manifest.json":
                 manifest = json.loads(content)
-                manifest["application_version"] = "1.37.0"
+                manifest["application_version"] = "latest"
+                content = json.dumps(manifest).encode()
+                member.size = len(content)
+            if mutation == "manifest_migration" and member.name == "backup-manifest.json":
+                manifest = json.loads(content)
+                manifest["database_migration"] = "20200101000000"
                 content = json.dumps(manifest).encode()
                 member.size = len(content)
             target.addfile(member, io.BytesIO(content))
@@ -837,9 +1073,11 @@ async def test_backup_helper_failure_restarts_source_and_publishes_nothing(
 
     plugin = VaultWardenPlugin("vaultwarden")
 
-    async def preflight(client: object, container: str) -> dict[str, object]:
+    async def preflight(
+        client: object, container: str
+    ) -> tuple[dict[str, object], _ContainerIdentity]:
         events.append("preflight")
-        return exact_container_details()
+        return exact_container_details(), exact_container_identity()
 
     async def stop(client: object, container: str) -> None:
         events.append("stop")
@@ -847,7 +1085,7 @@ async def test_backup_helper_failure_restarts_source_and_publishes_nothing(
     async def confirm(client: object, container: str, identity: str) -> None:
         events.append("stopped")
 
-    async def create(client: object, container: str) -> str:
+    async def create(client: object, container: str, image_id: str) -> str:
         events.append("create")
         return "helper"
 
@@ -943,7 +1181,7 @@ async def test_post_mutation_restore_failure_rolls_back_and_restarts(
         events.append("capture")
         return rollback
 
-    async def create(client: object, container: str) -> str:
+    async def create(client: object, container: str, image_id: str) -> str:
         events.append("create")
         return "helper"
 
@@ -956,7 +1194,9 @@ async def test_post_mutation_restore_failure_rolls_back_and_restarts(
     async def apply(client: object, helper: str, data_path: str) -> None:
         events.append("apply")
 
-    async def verify_state(client: object, container: str) -> object:
+    async def verify_state(
+        client: object, container: str, identity: _ContainerIdentity, migration: str
+    ) -> object:
         raise RuntimeError("synthetic restored-state mismatch")
 
     async def verify_database(client: object, container: str, data_path: str) -> None:
@@ -965,11 +1205,15 @@ async def test_post_mutation_restore_failure_rolls_back_and_restarts(
     async def remove(client: object, helper: str, *, strict: bool) -> None:
         events.append("remove")
 
-    async def preflight(client: object, container: str) -> dict[str, object]:
+    async def preflight(
+        client: object, container: str
+    ) -> tuple[dict[str, object], _ContainerIdentity]:
         events.append("preflight")
-        return exact_container_details()
+        return exact_container_details(), exact_container_identity(container_id="destination-id")
 
-    async def fresh(client: object, container: str) -> None:
+    async def fresh(
+        client: object, container: str, *, expected_migration: str | None = None
+    ) -> None:
         events.append("fresh")
 
     monkeypatch.setattr(plugin, "_stop_container", stop)
@@ -990,6 +1234,7 @@ async def test_post_mutation_restore_failure_rolls_back_and_restarts(
             await plugin._perform_restore_with_rollback(
                 object(),  # type: ignore[arg-type]
                 "vaultwarden-restore",
+                exact_container_identity(container_id="destination-id"),
                 artifact_fd,
                 expected,
                 tmp_path / "workspace",
