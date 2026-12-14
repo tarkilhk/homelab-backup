@@ -5,6 +5,7 @@ from app.core.plugins.servarr import ServarrPlugin
 
 class RadarrPlugin(ServarrPlugin):
     app_name = "Radarr"
+    source_majors = (6, 7)
     api_prefix = "/api/v3"
     database_members = ("radarr.db",)
     expected_version = "6.3.0.10514"

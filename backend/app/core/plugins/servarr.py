@@ -17,6 +17,7 @@ import threading
 import time
 import zipfile
 from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version as installed_package_version
@@ -391,6 +392,7 @@ def _restore_process_worker(
     validation_root: Path,
     validation_identity: tuple[int, int],
     connection: Connection,
+    expected_identity: tuple[str, str, int] | None = None,
 ) -> None:
     validation_fd: int | None = None
     artifact_fd: int | None = None
@@ -400,6 +402,8 @@ def _restore_process_worker(
         plugin = get_plugin(plugin_name)
         if not isinstance(plugin, ServarrPlugin):
             raise RuntimeError("Servarr restore worker received an incompatible plugin")
+        if expected_identity is not None:
+            plugin = plugin._bind_native_identity(*expected_identity)
         validation_fd = _open_owned_directory(validation_root, validation_identity)
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
@@ -466,6 +470,8 @@ def _start_restore_process(
     expected_sha256: str,
     validation_root: Path,
     validation_identity: tuple[int, int],
+    *,
+    expected_identity: tuple[str, str, int] | None = None,
 ) -> tuple[BaseProcess, Connection]:
     context = multiprocessing.get_context("spawn")
     receiving, sending = context.Pipe(duplex=False)
@@ -479,6 +485,7 @@ def _start_restore_process(
             validation_root,
             validation_identity,
             sending,
+            expected_identity,
         ),
         name="servarr-restore",
         daemon=True,
@@ -595,6 +602,8 @@ class ServarrPlugin(BackupPlugin):
     expected_version: str | None = None
     expected_package_version: str | None = None
     expected_migration: int | None = None
+    # Default identity is also the legacy restore contract for pre-sidecar fixtures.
+    source_majors: tuple[int, ...] = ()
     expected_database_type = "sqlite"
     require_start_time = False
     require_distinct_trigger_second = False
@@ -802,6 +811,61 @@ class ServarrPlugin(BackupPlugin):
             raise ValueError(f"{self.app_name} config must include base_url and api_key")
         return base_url, {"X-Api-Key": api_key}
 
+    def _bind_native_identity(
+        self, version: object, package: object, migration: object
+    ) -> ServarrPlugin:
+        """Bind one operation without changing the shared plugin or other workers."""
+        if (
+            not isinstance(version, str)
+            or not re.fullmatch(r"[1-9][0-9]{0,2}(?:\.(?:0|[1-9][0-9]{0,8})){3}", version)
+            or int(version.split(".")[0]) not in self.source_majors
+        ):
+            raise RuntimeError(f"{self.app_name} version is incompatible")
+        if not isinstance(package, str) or not re.fullmatch(
+            re.escape(version) + r"-ls[1-9][0-9]{0,8}", package
+        ):
+            raise RuntimeError(f"{self.app_name} package version is incompatible")
+        if type(migration) is not int or not 0 < migration <= 2**31 - 1:
+            raise RuntimeError(f"{self.app_name} database migration is incompatible")
+        bound = copy(self)
+        bound.expected_version = version
+        bound.expected_package_version = package
+        bound.expected_migration = migration
+        return bound
+
+    def _source_contract(self, data: object) -> ServarrPlugin:
+        if not self.source_majors or not isinstance(data, dict):
+            return self
+        return self._bind_native_identity(
+            data.get("version"), data.get("packageVersion"), data.get("migrationVersion")
+        )
+
+    def _restore_contract(self, metadata: dict[str, Any]) -> ServarrPlugin:
+        if not self.source_majors or "artifact_sidecar" not in metadata:
+            return self
+        sidecar = metadata["artifact_sidecar"]
+        if not isinstance(sidecar, dict):
+            raise RuntimeError(f"{self.app_name} invalid restore sidecar")
+        fields = {
+            "application",
+            "application_version",
+            "package_version",
+            "database_backend",
+            "database_migration",
+        }
+        if fields.isdisjoint(sidecar):
+            return self  # Legacy artifact: retain exact historical checks, never infer from destination.
+        if (
+            sidecar.get("application") != self.app_name
+            or sidecar.get("database_backend") != self.expected_database_type
+        ):
+            raise RuntimeError(f"{self.app_name} invalid restore sidecar")
+        return self._bind_native_identity(
+            sidecar.get("application_version"),
+            sidecar.get("package_version"),
+            sidecar.get("database_migration"),
+        )
+
     def _validate_status(self, data: object) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise RuntimeError(f"{self.app_name} status response is invalid")
@@ -864,7 +928,7 @@ class ServarrPlugin(BackupPlugin):
                     data = response.json()
                 except ValueError as exc:
                     raise RuntimeError(f"{self.app_name} status response is invalid") from exc
-                self._validate_status(data)
+                self._source_contract(data)._validate_status(data)
                 backups = await self._list_backups(
                     client,
                     f"{base_url}{self.api_prefix}/system/backup",
@@ -915,12 +979,12 @@ class ServarrPlugin(BackupPlugin):
                 raise RuntimeError(f"{self.app_name} backup list response is invalid")
         return data
 
-    async def _require_exact_status(
+    async def _require_source_contract(
         self,
         client: httpx.AsyncClient,
         base_url: str,
         headers: dict[str, str],
-    ) -> dict[str, Any]:
+    ) -> ServarrPlugin:
         response = await client.get(
             f"{base_url}{self.api_prefix}/system/status",
             headers=headers,
@@ -931,7 +995,9 @@ class ServarrPlugin(BackupPlugin):
             payload = response.json()
         except ValueError as exc:
             raise RuntimeError(f"{self.app_name} status response is invalid") from exc
-        return self._validate_status(payload)
+        contract = self._source_contract(payload)
+        contract._validate_status(payload)
+        return contract
 
     @staticmethod
     def _backup_time(item: dict[str, Any]) -> datetime | None:
@@ -1370,6 +1436,18 @@ class ServarrPlugin(BackupPlugin):
         )
         process: BaseProcess | None = None
         try:
+            expected_identity: tuple[str, str, int] | None = None
+            if (
+                self.source_majors
+                and self.expected_version is not None
+                and self.expected_package_version is not None
+                and self.expected_migration is not None
+            ):
+                expected_identity = (
+                    self.expected_version,
+                    self.expected_package_version,
+                    self.expected_migration,
+                )
             process, connection = _start_restore_process(
                 self.name,
                 artifact,
@@ -1377,6 +1455,7 @@ class ServarrPlugin(BackupPlugin):
                 expected_sha256,
                 validation_root,
                 validation_identity,
+                expected_identity=expected_identity,
             )
             payload = await _await_worker(
                 process,
@@ -1594,8 +1673,9 @@ class ServarrPlugin(BackupPlugin):
         lock_key = f"{self.app_name.lower()}:{_canonical_origin(base_url)}"
         async with _hold_lock(_backup_lock(lock_key)):
             async with httpx.AsyncClient(timeout=30.0) as client:
+                contract = self
                 if self.expected_version is not None:
-                    await self._require_exact_status(client, base_url, headers)
+                    contract = await self._require_source_contract(client, base_url, headers)
                 baseline = await self._list_backups(client, list_url, headers)
                 if backup_directory is not None:
                     self._validate_manual_backup_entries(backup_directory, baseline)
@@ -1683,7 +1763,7 @@ class ServarrPlugin(BackupPlugin):
                             backup_item,
                         )
                         worker_evidence = _BackupWorkerEvidence(
-                            plugin=self,
+                            plugin=contract,
                             source=_file_evidence(source_path.lstat()),
                             limits=_current_archive_limits(),
                         )
@@ -1765,7 +1845,7 @@ class ServarrPlugin(BackupPlugin):
                                 async for chunk in download.aiter_bytes():
                                     artifact_file.write(chunk)
                     if backup_directory is None:
-                        self._validate_archive(artifact.temporary_path)
+                        contract._validate_archive(artifact.temporary_path)
                     if backup_directory is not None:
                         if validated_structure is None:
                             raise RuntimeError(
@@ -1774,9 +1854,9 @@ class ServarrPlugin(BackupPlugin):
                         artifact.sidecar_metadata.update(
                             {
                                 "application": self.app_name,
-                                "application_version": self.expected_version,
+                                "application_version": contract.expected_version,
                                 "database_backend": self.expected_database_type,
-                                "database_migration": self.expected_migration,
+                                "database_migration": contract.expected_migration,
                                 "command_id": command_id,
                                 "source_backup_id": backup_item["id"],
                                 "source_backup_type": backup_item["type"],
@@ -1788,9 +1868,9 @@ class ServarrPlugin(BackupPlugin):
                                 "validation": "strict-native-v1",
                             }
                         )
-                        if self.expected_package_version is not None:
+                        if contract.expected_package_version is not None:
                             artifact.sidecar_metadata["package_version"] = (
-                                self.expected_package_version
+                                contract.expected_package_version
                             )
                 artifact_path = str(artifact.final_path)
                 if backup_directory is not None:
@@ -1853,7 +1933,8 @@ class ServarrPlugin(BackupPlugin):
             )
         lock_key = f"{self.app_name.lower()}:{_canonical_origin(base_url)}"
         async with _hold_lock(_backup_lock(lock_key)):
-            return await self._restore_without_lock(context, base_url, headers)
+            contract = self._restore_contract(context.metadata or {})
+            return await contract._restore_without_lock(context, base_url, headers)
 
     async def _restore_without_lock(
         self,

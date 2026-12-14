@@ -1208,6 +1208,8 @@ async def test_restore_worker_timeout_kills_reaps_and_cleans_private_validation(
         _expected_sha256: str,
         validation_root: Path,
         _validation_identity: tuple[int, int],
+        *,
+        expected_identity: tuple[str, str, int] | None = None,
     ) -> tuple[object, object]:
         (validation_root / "database.sqlite").write_bytes(b"private SQLite residue")
         validation_roots.append(validation_root)
@@ -1285,6 +1287,8 @@ async def test_restore_worker_repeated_cancellation_waits_for_reap_and_cleanup(
         _expected_sha256: str,
         validation_root: Path,
         _validation_identity: tuple[int, int],
+        *,
+        expected_identity: tuple[str, str, int] | None = None,
     ) -> tuple[object, object]:
         (validation_root / "database.sqlite").write_bytes(b"private SQLite residue")
         validation_roots.append(validation_root)
@@ -1441,9 +1445,25 @@ async def test_restore_bounds_fresh_resource_response_before_mutation(
     assert all(request.method == "GET" for request in requests)
 
 
+@pytest.mark.parametrize("bad_version", ["8.0.0.1", "7.01.2.3", "7.1", "7.1.0.1-preview"])
+def test_radarr_refuses_unknown_or_ambiguous_native_versions(bad_version: str) -> None:
+    plugin = get_plugin("radarr")
+    assert isinstance(plugin, servarr_module.ServarrPlugin)
+    with pytest.raises(RuntimeError, match="version"):
+        plugin._source_contract(
+            {
+                "version": bad_version,
+                "packageVersion": f"{bad_version}-ls329",
+                "migrationVersion": 250,
+            }
+        )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("updated", [False, True])
 @pytest.mark.parametrize("contract", IDENTITY_CONTRACTS)
 async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native_copy(
+    updated: bool,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1456,6 +1476,13 @@ async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native
     version = contract.version
     package_version = contract.package_version
     migration = contract.migration
+    if updated:
+        version, package_version = {
+            "radarr": ("7.0.3.10918", "7.0.3.10918-ls329"),
+            "sonarr": ("4.0.20.3014", "4.0.20.3014-ls329"),
+            "lidarr": ("3.1.6.5079", "3.1.6.5079-ls51"),
+        }[plugin_key]
+        migration += 1  # Synthetic newer schema marker.
     base_url = contract.base_url
     plugin = get_plugin(plugin_key)
     assert isinstance(plugin, servarr_module.ServarrPlugin)
@@ -1546,6 +1573,28 @@ async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native
     assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
     sidecar_data = json.loads(sidecar.read_text(encoding="utf-8"))
     assert sidecar_data["package_version"] == package_version
+    assert sidecar_data["application_version"] == version
+    assert sidecar_data["database_migration"] == migration
+    assert plugin.expected_version == contract.version
+    bound = plugin._restore_contract({"artifact_sidecar": sidecar_data})
+    assert bound._validate_archive(artifact) is not None
+    if updated:
+        with pytest.raises(RuntimeError, match="INFO"):
+            plugin._validate_archive(artifact)
+        with pytest.raises(RuntimeError, match="migration"):
+            plugin._restore_contract(
+                {"artifact_sidecar": {**sidecar_data, "database_migration": contract.migration}}
+            )._validate_archive(artifact)
+        with pytest.raises(RuntimeError, match="version"):
+            bound._validate_status(
+                {
+                    "appName": app_name,
+                    "version": contract.version,
+                    "packageVersion": contract.package_version,
+                    "databaseType": "sqlite",
+                    "migrationVersion": contract.migration,
+                }
+            )
     assert sidecar_data["archive_members"] == sorted(["INFO", "config.xml", f"{plugin_key}.db"])
     assert sidecar_data["archive_member_count"] == 3
     assert set(sidecar_data["database_tables"]) >= plugin.required_native_tables
@@ -1875,3 +1924,139 @@ def test_restore_service_stages_verified_artifact_and_records_successful_audit(
     assert artifact.stat().st_ino == artifact_inode
     assert hashlib.sha256(artifact.read_bytes()).hexdigest() == artifact_sha256
     assert not list(artifact_directory.glob(".homelab-backup-restore-*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contract", IDENTITY_CONTRACTS)
+@pytest.mark.parametrize(
+    "scenario",
+    ("match", "legacy-archive-mismatch", "destination-mismatch"),
+)
+async def test_restore_binds_worker_and_destination_to_updated_sidecar_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    contract: _IdentityContract,
+    scenario: str,
+) -> None:
+    plugin_key = contract.plugin_key
+    app_name = contract.app_name
+    api_prefix = contract.api_prefix
+    updated_version, updated_package = {
+        "radarr": ("7.0.3.10918", "7.0.3.10918-ls329"),
+        "sonarr": ("4.0.20.3014", "4.0.20.3014-ls329"),
+        "lidarr": ("3.1.6.5079", "3.1.6.5079-ls51"),
+    }[plugin_key]
+    updated_migration = contract.migration + 1
+    plugin = get_plugin(plugin_key)
+    assert isinstance(plugin, servarr_module.ServarrPlugin)
+    destination_url = contract.base_url.replace(".local", "-restore.local")
+    restored_label = f"restored-{plugin_key}-updated"
+    archive_version = contract.version if scenario == "legacy-archive-mismatch" else updated_version
+    archive_migration = (
+        contract.migration if scenario == "legacy-archive-mismatch" else updated_migration
+    )
+    artifact = tmp_path / f"{plugin_key}-updated-backup.zip"
+    artifact.write_bytes(
+        _native_archive(
+            tmp_path,
+            plugin_key=plugin_key,
+            version=archive_version,
+            migration=archive_migration,
+            tag_labels=(restored_label,),
+        )
+    )
+    monkeypatch.setenv("HOMELAB_BACKUP_ALLOW_ISOLATED_RESTORE", "1")
+    monkeypatch.setenv(
+        "HOMELAB_BACKUP_ISOLATED_RESTORE_ALLOWED_ORIGINS",
+        destination_url,
+    )
+    monkeypatch.setattr(plugin, "restore_poll_interval_seconds", 0.0)
+    requests: list[tuple[str, str]] = []
+    status_calls = 0
+    restart_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal restart_calls, status_calls
+        requests.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == f"{api_prefix}/system/status":
+            status_calls += 1
+            reported_version = (
+                contract.version if scenario == "destination-mismatch" else updated_version
+            )
+            reported_package = (
+                contract.package_version if scenario == "destination-mismatch" else updated_package
+            )
+            reported_migration = (
+                contract.migration if scenario == "destination-mismatch" else updated_migration
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "appName": app_name,
+                    "version": reported_version,
+                    "packageVersion": reported_package,
+                    "databaseType": "sqlite",
+                    "migrationVersion": reported_migration,
+                    "startTime": f"2026-08-16T00:0{status_calls - 1}:00Z",
+                },
+            )
+        if request.method == "GET" and request.url.path.startswith(f"{api_prefix}/"):
+            if request.url.path == f"{api_prefix}/tag" and status_calls > 1:
+                return httpx.Response(200, json=[{"id": 1, "label": restored_label}])
+            return httpx.Response(200, json=[])
+        if request.method == "POST" and request.url.path == (
+            f"{api_prefix}/system/backup/restore/upload"
+        ):
+            return httpx.Response(200, json={"restartRequired": True})
+        if request.method == "POST" and request.url.path == f"{api_prefix}/system/restart":
+            restart_calls += 1
+            return httpx.Response(200, json={"restarting": True})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    _install_transport(monkeypatch, handler)
+    context = RestoreContext(
+        job_id=f"job-updated-restore-{scenario}",
+        source_target_id=f"source-{plugin_key}",
+        destination_target_id=f"destination-{plugin_key}",
+        config={
+            "base_url": destination_url,
+            "api_key": "destination-synthetic-key",
+            "backup_directory": {
+                "radarr": "/sources/radarr/backups",
+                "sonarr": "/sources/sonarr/backups",
+                "lidarr": "/sources/lidarr/backups",
+            }[plugin_key],
+        },
+        artifact_path=str(artifact),
+        metadata={
+            "artifact_bytes": artifact.stat().st_size,
+            "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+            "artifact_sidecar": {
+                "application": app_name,
+                "application_version": updated_version,
+                "package_version": updated_package,
+                "database_backend": "sqlite",
+                "database_migration": updated_migration,
+            },
+        },
+    )
+
+    if scenario == "legacy-archive-mismatch":
+        with pytest.raises(RuntimeError, match="INFO"):
+            await plugin.restore(context)
+        assert requests == []
+        assert plugin.expected_version == contract.version
+        return
+
+    if scenario == "destination-mismatch":
+        with pytest.raises(RuntimeError, match="version"):
+            await plugin.restore(context)
+        assert requests == [("GET", f"{api_prefix}/system/status")]
+        assert plugin.expected_version == contract.version
+        return
+
+    result = await plugin.restore(context)
+    assert result["status"] == "success"
+    assert status_calls == 3
+    assert restart_calls == 2
+    assert plugin.expected_version == contract.version

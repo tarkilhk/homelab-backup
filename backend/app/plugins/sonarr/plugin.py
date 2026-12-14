@@ -5,6 +5,7 @@ from app.core.plugins.servarr import ServarrPlugin
 
 class SonarrPlugin(ServarrPlugin):
     app_name = "Sonarr"
+    source_majors = (4,)
     api_prefix = "/api/v3"
     database_members = ("sonarr.db",)
     expected_version = "4.0.19.2979"
