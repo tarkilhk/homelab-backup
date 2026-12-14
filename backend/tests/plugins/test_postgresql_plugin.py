@@ -1031,6 +1031,27 @@ def test_archive_catalog_rejects_prefix_extension_and_accepts_exact_owner_bounda
     )
 
     postgresql_core._validate_archive_toc(exact, identity)
+    postgresql_core._validate_archive_toc(
+        exact.replace(
+            b"; Dumped by pg_dump version: 16.14",
+            b"; Dumped by pg_dump version: 16.13 (Debian 16.13-1)",
+        ),
+        identity,
+    )
+    for invalid in (
+        exact.replace(b"database version: 16.14", b"database version: 16.140"),
+        exact + b"\n; Dumped by pg_dump version: 16.1",
+    ):
+        with pytest.raises(RuntimeError, match="version"):
+            postgresql_core._validate_archive_toc(invalid, identity)
+    with pytest.raises(RuntimeError, match="PostgreSQL 16"):
+        postgresql_core._validate_archive_toc(
+            exact.replace(
+                b"; Dumped by pg_dump version: 16.14",
+                b"; Dumped by pg_dump version: 15.10",
+            ),
+            identity,
+        )
 
     with pytest.raises(RuntimeError, match="source catalog"):
         postgresql_core._validate_archive_toc(

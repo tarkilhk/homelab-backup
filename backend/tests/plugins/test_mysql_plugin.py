@@ -373,7 +373,8 @@ async def test_mysql_public_test_uses_private_auth_and_exact_source_probe(
 @pytest.mark.parametrize(
     ("payload_update", "grants", "error"),
     (
-        ({"server_version": "8.4.1"}, None, "server identity"),
+        ({"server_version": "8.0.40"}, None, "server identity"),
+        ({"server_version": "9.0.0"}, None, "server identity"),
         (
             {
                 "tables": [
@@ -420,6 +421,22 @@ async def test_mysql_public_test_rejects_unsafe_source_identity(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     with pytest.raises((ConnectionError, RuntimeError), match=error):
         await MySQLPlugin(name="mysql").test(_source_config())
+
+
+@pytest.mark.asyncio
+async def test_mysql_public_test_accepts_mysql_84_patch_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any Oracle MySQL 8.4.x LTS patch release must be accepted on backup/probe."""
+    payload = {**_safe_identity_payload(), "server_version": "8.4.11"}
+
+    async def fake_exec(*args: str, **_kwargs: object) -> ProbeProcess:
+        if args[0] == mysql_core.MYSQLSH:
+            return ProbeProcess(stdout=b"mysqlsh Ver 8.4.5 for Linux on x86_64 - for MySQL 8.4.5\n")
+        return ProbeProcess(stdout=_probe_output(payload))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    assert await MySQLPlugin(name="mysql").test(_source_config()) is True
 
 
 @pytest.mark.asyncio
@@ -504,11 +521,29 @@ async def test_backup_rejects_missing_required_config():
         )
 
 
+DUMP_HEADER = b"-- MySQL dump 10.13\n--\n-- Server version\t8.4.11\n\n"
+
+
+@pytest.fixture
+def source_probe(monkeypatch):
+    async def probe(target):
+        assert target.mode == "source"
+        return MySQLIdentity.from_payload(
+            {**_safe_identity_payload(), "server_version": "8.4.11"},
+            target=target,
+            grants=_source_grants(),
+            shell_version="8.4.0",
+        )
+
+    monkeypatch.setattr("app.plugins.mysql.plugin.probe_mysql", probe)
+
+
 @pytest.mark.asyncio
-async def test_backup_writes_artifact(tmp_path, monkeypatch):
+async def test_backup_writes_artifact(tmp_path, monkeypatch, source_probe):
     async def fake_exec(*args, **kwargs):
         # Updated to match new direct command approach (same as PostgreSQL)
         assert args[0] == "mysqldump"
+        assert "--ssl-mode=REQUIRED" in args
         assert "-h" in args and "mysql-source.internal" in args
         assert "-u" in args and "backup_reader" in args
         assert "application_production" in args
@@ -528,7 +563,10 @@ async def test_backup_writes_artifact(tmp_path, monkeypatch):
         assert "env" in kwargs
         assert "MYSQL_PWD" in kwargs["env"]
         assert kwargs["env"]["MYSQL_PWD"] == "synthetic-password"
-        return DummyProcess(returncode=0, stdout_stream=DummyStream(b"dump data"))
+        return DummyProcess(
+            returncode=0,
+            stdout_stream=DummyStream(DUMP_HEADER[:25], DUMP_HEADER[25:], b"dump data"),
+        )
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr("app.plugins.mysql.plugin.BACKUP_BASE_PATH", str(tmp_path))
@@ -544,17 +582,20 @@ async def test_backup_writes_artifact(tmp_path, monkeypatch):
     assert artifact_path and os.path.isabs(artifact_path)
     assert os.path.exists(artifact_path)
     with open(artifact_path, "rb") as fh:
-        assert fh.read() == b"dump data"
+        assert fh.read() == DUMP_HEADER + b"dump data"
+    sidecar = json.loads(Path(f"{artifact_path}.meta.json").read_text())
+    assert sidecar["mysql_server_version"] == "8.4.11"
+    assert sidecar["mysql_shell_version"] == "8.4.0"
 
 
 @pytest.mark.asyncio
-async def test_backup_streams_large_dump_to_pending_artifact(tmp_path, monkeypatch):
+async def test_backup_streams_large_dump_to_pending_artifact(tmp_path, monkeypatch, source_probe):
     chunk = b"x" * (1024 * 1024)
 
     async def fake_exec(*args, **kwargs):
         assert kwargs["stdout"] == asyncio.subprocess.PIPE
         assert kwargs["stderr"] != asyncio.subprocess.PIPE
-        return DummyProcess(returncode=0, stdout_stream=DummyStream(*([chunk] * 9)))
+        return DummyProcess(returncode=0, stdout_stream=DummyStream(DUMP_HEADER, *([chunk] * 9)))
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr("app.plugins.mysql.plugin.BACKUP_BASE_PATH", str(tmp_path))
@@ -569,14 +610,32 @@ async def test_backup_streams_large_dump_to_pending_artifact(tmp_path, monkeypat
     )
 
     artifact = Path(result["artifact_path"])
-    assert artifact.stat().st_size == 9 * 1024 * 1024
+    assert artifact.stat().st_size == len(DUMP_HEADER) + 9 * 1024 * 1024
     assert Path(f"{artifact}.meta.json").is_file()
 
 
 @pytest.mark.asyncio
-async def test_restore_streams_sql_file_to_mysql(tmp_path, monkeypatch):
+async def test_dump_disagreeing_with_probe_is_not_published(tmp_path, monkeypatch, source_probe):
+    async def fake_exec(*args, **kwargs):
+        return DummyProcess(stdout_stream=DummyStream(DUMP_HEADER.replace(b"8.4.11", b"8.4.12")))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("app.plugins.mysql.plugin.BACKUP_BASE_PATH", str(tmp_path))
+    with pytest.raises(ValueError, match="source probe"):
+        await MySQLPlugin(name="mysql").backup(
+            BackupContext(job_id="1", target_id="1", config=_source_config(), metadata={})
+        )
+    assert not list(tmp_path.rglob("*.sql"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("versioned", [True, False])
+async def test_restore_streams_sql_file_to_mysql(tmp_path, monkeypatch, versioned):
     artifact = tmp_path / "mysql-dump.sql"
-    artifact.write_bytes(b"CREATE TABLE proof (id INT); INSERT INTO proof VALUES (42);")
+    artifact.write_bytes(
+        (DUMP_HEADER if versioned else b"")
+        + b"CREATE TABLE proof (id INT); INSERT INTO proof VALUES (42);"
+    )
 
     calls = 0
 
@@ -589,7 +648,7 @@ async def test_restore_streams_sql_file_to_mysql(tmp_path, monkeypatch):
             assert "information_schema.routines" in args[-1]
             assert "information_schema.triggers" in args[-1]
             assert "information_schema.events" in args[-1]
-            return DummyProcess(returncode=0, stdout=b"0\n")
+            return DummyProcess(returncode=0, stdout=b"8.4.11\tMySQL Community Server - GPL\t0\n")
         if args[0] == "mysqlcheck":
             return DummyProcess(returncode=0)
         assert kwargs["stdin"].read() == artifact.read_bytes()
@@ -605,6 +664,7 @@ async def test_restore_streams_sql_file_to_mysql(tmp_path, monkeypatch):
             destination_target_id="2",
             config=_restore_config(),
             artifact_path=str(artifact),
+            metadata={"artifact_sidecar": {"mysql_server_version": "8.4.11"}} if versioned else {},
         )
     )
 
@@ -614,12 +674,35 @@ async def test_restore_streams_sql_file_to_mysql(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_restore_rejects_patch_mismatch_before_import(tmp_path, monkeypatch):
+    artifact = tmp_path / "dump.sql"
+    artifact.write_bytes(b"SELECT 1;")
+
+    async def fake_exec(*args, **kwargs):
+        assert "-e" in args
+        return DummyProcess(returncode=0, stdout=b"8.4.0\tMySQL Community Server - GPL\t0\n")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    with pytest.raises(ValueError, match="recorded source version"):
+        await MySQLPlugin(name="mysql").restore(
+            RestoreContext(
+                job_id="2",
+                source_target_id="1",
+                destination_target_id="2",
+                config=_restore_config(),
+                artifact_path=str(artifact),
+                metadata={"artifact_sidecar": {"mysql_server_version": "8.4.11"}},
+            )
+        )
+
+
+@pytest.mark.asyncio
 async def test_restore_refuses_nonempty_destination(tmp_path, monkeypatch):
     artifact = tmp_path / "mysql-dump.sql"
     artifact.write_bytes(b"CREATE TABLE proof (id INT);")
 
     async def fake_exec(*args, **kwargs):
-        return DummyProcess(returncode=0, stdout=b"3\n")
+        return DummyProcess(returncode=0, stdout=b"8.4.0\tMySQL Community Server - GPL\t3\n")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
