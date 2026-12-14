@@ -1441,9 +1441,25 @@ async def test_restore_bounds_fresh_resource_response_before_mutation(
     assert all(request.method == "GET" for request in requests)
 
 
+@pytest.mark.parametrize("bad_version", ["8.0.0.1", "7.01.2.3", "7.1", "7.1.0.1-preview"])
+def test_radarr_refuses_unknown_or_ambiguous_native_versions(bad_version: str) -> None:
+    plugin = get_plugin("radarr")
+    assert isinstance(plugin, servarr_module.ServarrPlugin)
+    with pytest.raises(RuntimeError, match="version"):
+        plugin._source_contract(
+            {
+                "version": bad_version,
+                "packageVersion": f"{bad_version}-ls329",
+                "migrationVersion": 250,
+            }
+        )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("updated", [False, True])
 @pytest.mark.parametrize("contract", IDENTITY_CONTRACTS)
 async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native_copy(
+    updated: bool,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1456,6 +1472,13 @@ async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native
     version = contract.version
     package_version = contract.package_version
     migration = contract.migration
+    if updated:
+        version, package_version = {
+            "radarr": ("7.0.3.10918", "7.0.3.10918-ls329"),
+            "sonarr": ("4.0.20.3014", "4.0.20.3014-ls329"),
+            "lidarr": ("3.1.6.5079", "3.1.6.5079-ls51"),
+        }[plugin_key]
+        migration += 1  # Synthetic newer schema marker.
     base_url = contract.base_url
     plugin = get_plugin(plugin_key)
     assert isinstance(plugin, servarr_module.ServarrPlugin)
@@ -1546,6 +1569,28 @@ async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native
     assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
     sidecar_data = json.loads(sidecar.read_text(encoding="utf-8"))
     assert sidecar_data["package_version"] == package_version
+    assert sidecar_data["application_version"] == version
+    assert sidecar_data["database_migration"] == migration
+    assert plugin.expected_version == contract.version
+    bound = plugin._restore_contract({"artifact_sidecar": sidecar_data})
+    assert bound._validate_archive(artifact) is not None
+    if updated:
+        with pytest.raises(RuntimeError, match="INFO"):
+            plugin._validate_archive(artifact)
+        with pytest.raises(RuntimeError, match="migration"):
+            plugin._restore_contract(
+                {"artifact_sidecar": {**sidecar_data, "database_migration": contract.migration}}
+            )._validate_archive(artifact)
+        with pytest.raises(RuntimeError, match="version"):
+            bound._validate_status(
+                {
+                    "appName": app_name,
+                    "version": contract.version,
+                    "packageVersion": contract.package_version,
+                    "databaseType": "sqlite",
+                    "migrationVersion": contract.migration,
+                }
+            )
     assert sidecar_data["archive_members"] == sorted(["INFO", "config.xml", f"{plugin_key}.db"])
     assert sidecar_data["archive_member_count"] == 3
     assert set(sidecar_data["database_tables"]) >= plugin.required_native_tables
