@@ -392,6 +392,7 @@ def _restore_process_worker(
     validation_root: Path,
     validation_identity: tuple[int, int],
     connection: Connection,
+    expected_identity: tuple[str, str, int] | None = None,
 ) -> None:
     validation_fd: int | None = None
     artifact_fd: int | None = None
@@ -401,6 +402,8 @@ def _restore_process_worker(
         plugin = get_plugin(plugin_name)
         if not isinstance(plugin, ServarrPlugin):
             raise RuntimeError("Servarr restore worker received an incompatible plugin")
+        if expected_identity is not None:
+            plugin = plugin._bind_native_identity(*expected_identity)
         validation_fd = _open_owned_directory(validation_root, validation_identity)
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
@@ -467,6 +470,8 @@ def _start_restore_process(
     expected_sha256: str,
     validation_root: Path,
     validation_identity: tuple[int, int],
+    *,
+    expected_identity: tuple[str, str, int] | None = None,
 ) -> tuple[BaseProcess, Connection]:
     context = multiprocessing.get_context("spawn")
     receiving, sending = context.Pipe(duplex=False)
@@ -480,6 +485,7 @@ def _start_restore_process(
             validation_root,
             validation_identity,
             sending,
+            expected_identity,
         ),
         name="servarr-restore",
         daemon=True,
@@ -1430,6 +1436,18 @@ class ServarrPlugin(BackupPlugin):
         )
         process: BaseProcess | None = None
         try:
+            expected_identity: tuple[str, str, int] | None = None
+            if (
+                self.source_majors
+                and self.expected_version is not None
+                and self.expected_package_version is not None
+                and self.expected_migration is not None
+            ):
+                expected_identity = (
+                    self.expected_version,
+                    self.expected_package_version,
+                    self.expected_migration,
+                )
             process, connection = _start_restore_process(
                 self.name,
                 artifact,
@@ -1437,6 +1455,7 @@ class ServarrPlugin(BackupPlugin):
                 expected_sha256,
                 validation_root,
                 validation_identity,
+                expected_identity=expected_identity,
             )
             payload = await _await_worker(
                 process,
@@ -1826,7 +1845,7 @@ class ServarrPlugin(BackupPlugin):
                                 async for chunk in download.aiter_bytes():
                                     artifact_file.write(chunk)
                     if backup_directory is None:
-                        self._validate_archive(artifact.temporary_path)
+                        contract._validate_archive(artifact.temporary_path)
                     if backup_directory is not None:
                         if validated_structure is None:
                             raise RuntimeError(
