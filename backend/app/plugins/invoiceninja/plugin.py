@@ -140,6 +140,7 @@ class _InvoiceMarker:
 
 @dataclass(frozen=True)
 class _RestoreMarkers:
+    application_version: str
     company_name: str
     clients: tuple[_ClientMarker, ...]
     invoices: tuple[_InvoiceMarker, ...]
@@ -628,6 +629,9 @@ def _require_bound_validation_evidence(
     return member_count, sha256
 
 
+_APP_VERSION_PATTERN = re.compile(r"5\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+
+
 def _restore_markers(path: Path) -> _RestoreMarkers:
     try:
         with zipfile.ZipFile(path) as archive:
@@ -724,6 +728,7 @@ def _restore_markers(path: Path) -> _RestoreMarkers:
             )
         )
     return _RestoreMarkers(
+        application_version=payload["app_version"],
         company_name=company_name,
         clients=tuple(client_markers),
         invoices=tuple(invoice_markers),
@@ -936,7 +941,6 @@ class InvoiceNinjaPlugin(BackupPlugin):
     """
 
     restore_capability = "partial"
-    _EXPECTED_APP_VERSION = "5.13.31"
 
     def __init__(self, name: str, version: str = "0.2.1") -> None:
         super().__init__(name=name, version=version)
@@ -1020,7 +1024,8 @@ class InvoiceNinjaPlugin(BackupPlugin):
             raise RuntimeError("Invoice Ninja export contains invalid backup.json") from exc
         if not isinstance(parsed, dict) or set(parsed) != _BACKUP_JSON_FIELDS:
             raise RuntimeError("Invoice Ninja export contains invalid backup.json")
-        if parsed.get("app_version") != self._EXPECTED_APP_VERSION:
+        app_version = parsed.get("app_version")
+        if not isinstance(app_version, str) or _APP_VERSION_PATTERN.fullmatch(app_version) is None:
             raise RuntimeError("Invoice Ninja export has the wrong application version")
         if not isinstance(parsed.get("storage_url"), str) or not isinstance(
             parsed.get("company"), dict
@@ -1097,7 +1102,9 @@ class InvoiceNinjaPlugin(BackupPlugin):
             return False
         return True
 
-    async def _probe(self, config: Dict[str, Any]) -> tuple[str, str]:
+    async def _probe(
+        self, config: Dict[str, Any], *, expected_version: str | None = None
+    ) -> tuple[str, str, str]:
         base_url = config["base_url"]
         url = f"{base_url}/api/v1/ping"
         headers = {
@@ -1122,8 +1129,14 @@ class InvoiceNinjaPlugin(BackupPlugin):
                 response.status_code,
             )
             raise RuntimeError(f"Invoice Ninja API returned status {response.status_code}")
-        if response.headers.get("X-APP-VERSION") != self._EXPECTED_APP_VERSION:
-            raise RuntimeError(f"Invoice Ninja must report version {self._EXPECTED_APP_VERSION}")
+        reported_version = response.headers.get("X-APP-VERSION")
+        if (
+            not isinstance(reported_version, str)
+            or _APP_VERSION_PATTERN.fullmatch(reported_version) is None
+        ):
+            raise RuntimeError("Invoice Ninja must report a supported 5.x version")
+        if expected_version is not None and reported_version != expected_version:
+            raise RuntimeError(f"Invoice Ninja must report version {expected_version}")
         try:
             payload = response.json()
         except ValueError:
@@ -1134,7 +1147,7 @@ class InvoiceNinjaPlugin(BackupPlugin):
             value = payload.get(field)
             if not isinstance(value, str) or not value:
                 raise RuntimeError("Invoice Ninja ping returned an invalid response")
-        return payload["company_name"], payload["user_name"]
+        return payload["company_name"], payload["user_name"], reported_version
 
     async def test(self, config: Dict[str, Any]) -> bool:
         """Ping the Invoice Ninja API to verify credentials."""
@@ -1194,7 +1207,7 @@ class InvoiceNinjaPlugin(BackupPlugin):
                 raise RuntimeError("Invoice Ninja backup deadline expired")
             try:
                 async with asyncio.timeout(remaining):
-                    await self._probe(cfg)
+                    _company_name, _user_name, observed_version = await self._probe(cfg)
             except TimeoutError:
                 raise RuntimeError("Invoice Ninja backup deadline expired") from None
             async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
@@ -1266,9 +1279,17 @@ class InvoiceNinjaPlugin(BackupPlugin):
                                     artifact.publication_fd,
                                 )
                             )
+                            markers = validation_evidence.get("markers")
+                            if (
+                                not isinstance(markers, _RestoreMarkers)
+                                or markers.application_version != observed_version
+                            ):
+                                raise RuntimeError(
+                                    "Invoice Ninja export has the wrong application version"
+                                )
                             artifact.sidecar_metadata.update(
                                 {
-                                    "application_version": self._EXPECTED_APP_VERSION,
+                                    "application_version": observed_version,
                                     "archive_member_count": member_count,
                                     "validation": "passed",
                                 }
@@ -1335,7 +1356,9 @@ class InvoiceNinjaPlugin(BackupPlugin):
                 raise RuntimeError("Invoice Ninja restored marker deadline expired")
             try:
                 async with asyncio.timeout(remaining):
-                    company_name, _user_name = await self._probe(config)
+                    company_name, _user_name, _version = await self._probe(
+                        config, expected_version=markers.application_version
+                    )
                     clients = await _all_resource_rows(
                         client,
                         base_url=base_url,
@@ -1460,8 +1483,17 @@ class InvoiceNinjaPlugin(BackupPlugin):
                 if remaining <= 0:
                     raise RuntimeError("Invoice Ninja restore deadline expired")
                 try:
+                    restore_version = markers.application_version
+                    sidecar = (context.metadata or {}).get("artifact_sidecar", {})
+                    if (
+                        not isinstance(sidecar, dict)
+                        or sidecar.get("application_version", "5.13.31") != restore_version
+                    ):
+                        raise RuntimeError(
+                            "Invoice Ninja version disagrees with recorded sidecar metadata"
+                        )
                     async with asyncio.timeout(remaining):
-                        await self._probe(cfg)
+                        await self._probe(cfg, expected_version=restore_version)
                         try:
                             async with httpx.AsyncClient(
                                 timeout=60.0,
