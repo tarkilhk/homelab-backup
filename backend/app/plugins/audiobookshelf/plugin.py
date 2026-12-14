@@ -1,4 +1,4 @@
-"""Audiobookshelf 2.36.0 control-plane backup and isolated restore."""
+"""Audiobookshelf 2.x control-plane backup and isolated restore."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -32,8 +33,7 @@ from app.core.plugins.base import BackupContext, BackupPlugin, RestoreContext
 BACKUP_BASE_PATH = "/backups"
 CONFIG_RESTORE_SENTINEL = ".audiobookshelf-config-restore-destination"
 METADATA_RESTORE_SENTINEL = ".audiobookshelf-metadata-restore-destination"
-RESTORE_SENTINEL_CONTENT = "audiobookshelf-v2.36.0-isolated-restore-v1\n"
-SERVER_VERSION = "2.36.0"
+_SERVER_VERSION_PATTERN = re.compile(r"2\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})")
 
 BACKUP_TIMEOUT_SECONDS = 180.0
 VALIDATION_TIMEOUT_SECONDS = 60.0
@@ -503,7 +503,7 @@ def _reference_manifest(connection: sqlite3.Connection) -> frozenset[str]:
     return frozenset(references)
 
 
-def _validate_database(path: Path) -> frozenset[str]:
+def _validate_database(path: Path) -> tuple[str, frozenset[str]]:
     with _open_database_read_only(path) as connection:
         quick_check = connection.execute("PRAGMA quick_check").fetchall()
         if quick_check != [("ok",)]:
@@ -522,24 +522,28 @@ def _validate_database(path: Path) -> frozenset[str]:
         if not required_tables.issubset(observed_tables) or not observed_tables.issubset(
             allowed_tables
         ):
-            raise ValueError("Audiobookshelf database schema is not exact 2.36.0")
+            raise ValueError("Audiobookshelf database schema is incompatible")
         for table, required_columns in _REQUIRED_SCHEMA.items():
             columns = _table_columns(connection, table)
             if columns != required_columns:
-                raise ValueError("Audiobookshelf database schema is not exact 2.36.0")
+                raise ValueError("Audiobookshelf database schema is incompatible")
         for table, required_columns in _OPTIONAL_UPGRADE_SCHEMA.items():
             if table in observed_tables and _table_columns(connection, table) != required_columns:
-                raise ValueError("Audiobookshelf database schema is not exact 2.36.0")
+                raise ValueError("Audiobookshelf database schema is incompatible")
         versions = dict(connection.execute("SELECT key, value FROM migrationsMeta"))
+        observed_version = versions.get("version")
+        max_version = versions.get("maxVersion")
         if (
-            versions.get("version") != SERVER_VERSION
-            or versions.get("maxVersion") != SERVER_VERSION
+            not isinstance(observed_version, str)
+            or not isinstance(max_version, str)
+            or observed_version != max_version
+            or _SERVER_VERSION_PATTERN.fullmatch(observed_version) is None
         ):
-            raise ValueError(f"Audiobookshelf database must be exact {SERVER_VERSION}")
+            raise ValueError("Audiobookshelf database version must be a consistent 2.x release")
         root_count = connection.execute("SELECT COUNT(*) FROM users WHERE type = 'root'").fetchone()
         if root_count is None or int(root_count[0]) < 1:
             raise ValueError("Audiobookshelf database does not contain a root user")
-        return _reference_manifest(connection)
+        return observed_version, _reference_manifest(connection)
 
 
 def _snapshot_database(source: Path, destination: Path) -> None:
@@ -691,6 +695,8 @@ def _write_private_archive(
     destination: Path,
     database: Path,
     metadata_root: Path,
+    *,
+    server_version: str,
 ) -> None:
     archived_files = [(database, "absdatabase.sqlite"), *_archive_files(metadata_root)]
     manifest_files = {
@@ -707,7 +713,7 @@ def _write_private_archive(
                 archive.write(database, "absdatabase.sqlite")
                 details = json.dumps(
                     {
-                        "serverVersion": SERVER_VERSION,
+                        "serverVersion": server_version,
                         "formatVersion": 1,
                         "producer": "homelab-backup",
                         "roots": ["metadata-items", "metadata-authors"],
@@ -734,7 +740,7 @@ def _build_archive(
     metadata_path: Path,
     destination: Path,
     workspace: Path,
-) -> None:
+) -> str:
     source_database = config_path / "absdatabase.sqlite"
     last_error: Exception | None = None
     for attempt in range(_MAX_STABLE_ATTEMPTS):
@@ -745,7 +751,7 @@ def _build_archive(
         staged_metadata = attempt_root / "metadata"
         try:
             _snapshot_database(source_database, first_database)
-            references = _validate_database(first_database)
+            server_version, references = _validate_database(first_database)
             before = {
                 "metadata-items": _metadata_files(metadata_path / "items"),
                 "metadata-authors": _metadata_files(metadata_path / "authors"),
@@ -757,13 +763,26 @@ def _build_archive(
                 "metadata-authors": _metadata_files(metadata_path / "authors"),
             }
             _snapshot_database(source_database, second_database)
-            second_references = _validate_database(second_database)
-            if before != after or references != second_references:
+            second_version, second_references = _validate_database(second_database)
+            if (
+                before != after
+                or references != second_references
+                or server_version != second_version
+            ):
                 raise RuntimeError("Audiobookshelf source changed during backup")
             _validate_staged_metadata(staged_metadata, references)
-            _write_private_archive(destination, first_database, staged_metadata)
-            _validate_archive(destination, attempt_root / "archive-validation")
-            return
+            _write_private_archive(
+                destination,
+                first_database,
+                staged_metadata,
+                server_version=server_version,
+            )
+            if (
+                _validate_archive(destination, attempt_root / "archive-validation")
+                != server_version
+            ):
+                raise ValueError("Audiobookshelf backup version changed")
+            return server_version
         except RuntimeError as exc:
             last_error = exc
             shutil.rmtree(attempt_root, ignore_errors=True)
@@ -782,7 +801,7 @@ def _safe_member_name(name: str) -> PurePosixPath:
     return path
 
 
-def _inspect_archive(artifact: Path) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo]]:
+def _inspect_archive(artifact: Path) -> tuple[zipfile.ZipFile, list[zipfile.ZipInfo], str]:
     try:
         archive = zipfile.ZipFile(artifact)
         members = archive.infolist()
@@ -834,7 +853,12 @@ def _inspect_archive(artifact: Path) -> tuple[zipfile.ZipFile, list[zipfile.ZipI
     except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         archive.close()
         raise ValueError("Audiobookshelf archive details are invalid") from exc
-    if details.get("serverVersion") != SERVER_VERSION or details.get("formatVersion") != 1:
+    archive_version = details.get("serverVersion")
+    if (
+        not isinstance(archive_version, str)
+        or _SERVER_VERSION_PATTERN.fullmatch(archive_version) is None
+        or details.get("formatVersion") != 1
+    ):
         archive.close()
         raise ValueError("Audiobookshelf archive version is incompatible")
     if details.get("roots") != ["metadata-items", "metadata-authors"]:
@@ -861,11 +885,11 @@ def _inspect_archive(artifact: Path) -> tuple[zipfile.ZipFile, list[zipfile.ZipI
         }:
             archive.close()
             raise ValueError("Audiobookshelf archive manifest does not match its payload")
-    return archive, members
+    return archive, members, archive_version
 
 
-def _extract_archive(artifact: Path, destination: Path) -> None:
-    archive, members = _inspect_archive(artifact)
+def _extract_archive(artifact: Path, destination: Path) -> str:
+    archive, members, archive_version = _inspect_archive(artifact)
     try:
         for member in members:
             relative = _safe_member_name(member.filename)
@@ -879,15 +903,19 @@ def _extract_archive(artifact: Path, destination: Path) -> None:
                 shutil.copyfileobj(input_file, output_file, 1024 * 1024)
                 output_file.flush()
                 os.fsync(output_file.fileno())
+        return archive_version
     finally:
         archive.close()
 
 
-def _validate_archive(artifact: Path, root: Path) -> None:
+def _validate_archive(artifact: Path, root: Path) -> str:
     root.mkdir(mode=0o700)
-    _extract_archive(artifact, root)
-    references = _validate_database(root / "absdatabase.sqlite")
+    archive_version = _extract_archive(artifact, root)
+    db_version, references = _validate_database(root / "absdatabase.sqlite")
+    if archive_version != db_version:
+        raise ValueError("Audiobookshelf archive version does not match database version")
     _validate_staged_metadata(root, references)
+    return db_version
 
 
 def _validate_source(config_path: Path, metadata_path: Path) -> None:
@@ -944,6 +972,7 @@ def _open_restore_destination(
     path: Path,
     *,
     sentinel_name: str,
+    server_version: str,
     artifact: Path,
 ) -> OpenRestoreDestination:
     _validate_restore_root_path(path, artifact)
@@ -963,10 +992,11 @@ def _open_restore_destination(
             sentinel_flags |= os.O_NOFOLLOW
         sentinel_fd = os.open(sentinel_name, sentinel_flags, dir_fd=file_descriptor)
         try:
-            marker = os.read(sentinel_fd, len(RESTORE_SENTINEL_CONTENT.encode("utf-8")) + 1)
+            expected = f"audiobookshelf-v{server_version}-isolated-restore-v1\n".encode()
+            marker = os.read(sentinel_fd, len(expected) + 1)
         finally:
             os.close(sentinel_fd)
-        if marker != RESTORE_SENTINEL_CONTENT.encode("utf-8"):
+        if marker != expected:
             raise ValueError("Audiobookshelf restore destination sentinel is invalid")
         stable_root = _stable_fd_path(file_descriptor).resolve(strict=True)
         _validate_restore_root_path(stable_root, artifact)
@@ -1221,8 +1251,10 @@ def _stage_restore_archive(
 ) -> None:
     extracted = workspace / "extracted"
     extracted.mkdir(mode=0o700)
-    _extract_archive(artifact, extracted)
-    references = _validate_database(extracted / "absdatabase.sqlite")
+    archive_version = _extract_archive(artifact, extracted)
+    db_version, references = _validate_database(extracted / "absdatabase.sqlite")
+    if archive_version != db_version:
+        raise ValueError("Audiobookshelf archive version does not match database version")
     _validate_staged_metadata(extracted, references)
     shutil.copyfile(extracted / "absdatabase.sqlite", staged_database)
     with staged_database.open("rb") as database_file:
@@ -1235,7 +1267,9 @@ def _stage_restore_archive(
     staged_view.mkdir(mode=0o700)
     os.symlink(staged_items, staged_view / "metadata-items")
     os.symlink(staged_authors, staged_view / "metadata-authors")
-    staged_references = _validate_database(staged_database)
+    staged_version, staged_references = _validate_database(staged_database)
+    if staged_version != db_version:
+        raise ValueError("Audiobookshelf staged version mismatch")
     _validate_staged_metadata(staged_view, staged_references)
 
 
@@ -1273,6 +1307,7 @@ def _publish_restore(
     metadata: OpenRestoreDestination,
     staging: RestoreStaging,
     validation_root: Path,
+    server_version: str,
 ) -> None:
     _require_destination_still_named(config)
     _require_destination_still_named(metadata)
@@ -1296,9 +1331,11 @@ def _publish_restore(
         or _status_identity(authors_status) != staging.authors_identity
     ):
         raise ValueError("Audiobookshelf restore publication changed unexpectedly")
-    final_references = _validate_database(
+    final_version, final_references = _validate_database(
         _stable_fd_path(config.file_descriptor, "absdatabase.sqlite")
     )
+    if final_version != server_version:
+        raise ValueError("Audiobookshelf restored version mismatch")
     final_view = validation_root / "final-view"
     final_view.mkdir(mode=0o700)
     os.symlink(
@@ -1381,17 +1418,18 @@ def _worker_entry(
         if delay_seconds:
             time.sleep(delay_seconds)
         paths = tuple(Path(value) for value in arguments)
+        result_payload = ""
         if operation == "validate":
             _validate_source(paths[0], paths[1])
         elif operation == "validate-restore":
-            _validate_archive(paths[0], paths[1])
+            result_payload = _validate_archive(paths[0], paths[1])
         elif operation == "backup":
-            _build_archive(paths[0], paths[1], paths[2], paths[3])
+            result_payload = _build_archive(paths[0], paths[1], paths[2], paths[3])
         elif operation == "restore":
             _stage_restore_archive(paths[0], paths[1], paths[2], paths[3], paths[4])
         else:
             raise RuntimeError("Unsupported Audiobookshelf worker operation")
-        connection.send(("ok", "", ""))
+        connection.send(("ok", "", result_payload))
     except BaseException as exc:
         if isinstance(exc, PermissionError):
             message = "Audiobookshelf operation lacks required filesystem permissions"
@@ -1443,7 +1481,7 @@ async def _await_worker(
     *,
     operation: str,
     timeout_seconds: float,
-) -> None:
+) -> str:
     started = time.monotonic()
     operation_label = "validation" if operation in {"validate", "validate-restore"} else operation
     try:
@@ -1468,6 +1506,12 @@ async def _await_worker(
             raise exception_type(message)
         if process.exitcode != 0:
             raise RuntimeError(f"Audiobookshelf {operation_label} worker failed")
+        if not isinstance(message, str) or (
+            operation in {"backup", "validate-restore"}
+            and _SERVER_VERSION_PATTERN.fullmatch(message) is None
+        ):
+            raise RuntimeError("Audiobookshelf worker returned invalid version evidence")
+        return message
     except asyncio.CancelledError:
         _stop_process(process)
         raise
@@ -1479,9 +1523,9 @@ async def _run_worker(
     operation: str,
     *paths: Path,
     timeout_seconds: float,
-) -> None:
+) -> str:
     process, connection = _start_worker(operation, *paths)
-    await _await_worker(
+    return await _await_worker(
         process,
         connection,
         operation=operation,
@@ -1490,7 +1534,7 @@ async def _run_worker(
 
 
 class AudiobookshelfPlugin(BackupPlugin):
-    """Back up Audiobookshelf 2.36.0 state without application credentials."""
+    """Back up Audiobookshelf 2.x state without application credentials."""
 
     restore_capability = "partial"
 
@@ -1545,7 +1589,7 @@ class AudiobookshelfPlugin(BackupPlugin):
             )
             os.chmod(workspace, 0o700)
             try:
-                await _run_worker(
+                observed_version = await _run_worker(
                     "backup",
                     config_path,
                     metadata_path,
@@ -1553,6 +1597,7 @@ class AudiobookshelfPlugin(BackupPlugin):
                     workspace,
                     timeout_seconds=BACKUP_TIMEOUT_SECONDS,
                 )
+                artifact.sidecar_metadata["server_version"] = observed_version
             finally:
                 _remove_private_workspace(workspace)
             if stat.S_IMODE(artifact.temporary_path.stat().st_mode) != 0o600:
@@ -1578,20 +1623,30 @@ class AudiobookshelfPlugin(BackupPlugin):
             os.chmod(workspace, 0o700)
             staged_artifact = workspace / "artifact.audiobookshelf"
             _copy_restore_artifact(artifact, staged_artifact)
-            await _run_worker(
+            archive_version = await _run_worker(
                 "validate-restore",
                 staged_artifact,
                 workspace / "validated",
                 timeout_seconds=RESTORE_TIMEOUT_SECONDS,
             )
+            sidecar = (context.metadata or {}).get("artifact_sidecar", {})
+            if (
+                not isinstance(sidecar, dict)
+                or sidecar.get("server_version", "2.36.0") != archive_version
+            ):
+                raise ValueError(
+                    "Audiobookshelf restore archive version does not match recorded sidecar metadata"
+                )
             config_destination = _open_restore_destination(
                 config_path,
                 sentinel_name=CONFIG_RESTORE_SENTINEL,
+                server_version=archive_version,
                 artifact=artifact,
             )
             metadata_destination = _open_restore_destination(
                 metadata_path,
                 sentinel_name=METADATA_RESTORE_SENTINEL,
+                server_version=archive_version,
                 artifact=artifact,
             )
             _require_distinct_restore_destinations(config_destination, metadata_destination)
@@ -1625,6 +1680,7 @@ class AudiobookshelfPlugin(BackupPlugin):
                 metadata_destination,
                 staging,
                 validation_root,
+                archive_version,
             )
             _remove_private_workspace(validation_root)
             validation_root = None
@@ -1671,7 +1727,7 @@ class AudiobookshelfPlugin(BackupPlugin):
         return {
             "status": "partial",
             "message": (
-                "Audiobookshelf 2.36.0 control-plane state was restored into isolated "
+                f"Audiobookshelf {archive_version} control-plane state was restored into isolated "
                 "directories; exact-image startup and external media remain manual drill steps"
             ),
             "config_path": str(config_path),

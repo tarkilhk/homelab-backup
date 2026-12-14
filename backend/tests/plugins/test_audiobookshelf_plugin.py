@@ -566,7 +566,7 @@ async def test_source_symlink_is_refused(tmp_path: Path) -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("version", "root", "message"),
-    [("2.35.0", True, "2.36.0"), (VERSION, False, "root user")],
+    [("1.9.0", True, "2.x"), ("3.0.0", True, "2.x"), (VERSION, False, "root user")],
 )
 async def test_wrong_database_contract_is_refused(
     tmp_path: Path, version: str, root: bool, message: str
@@ -604,6 +604,35 @@ async def test_exact_schema_rejects_missing_or_extra_structure(
 
 
 @pytest.mark.anyio
+async def test_newer_2x_release_records_observed_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, metadata = _source(tmp_path, version="2.38.0")
+    restore_config, restore_metadata = _restore_destinations(tmp_path)
+    backup_root = tmp_path / "backups"
+    monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
+    plugin = get_plugin("audiobookshelf")
+    assert await plugin.test(_config(config, metadata)) is True
+    result = await plugin.backup(_backup_context(config, metadata, backup_root))
+    artifact = Path(result["artifact_path"])
+    with zipfile.ZipFile(artifact) as archive:
+        assert json.loads(archive.read("details"))["serverVersion"] == "2.38.0"
+    sidecar = read_backup_sidecar(str(artifact))
+    assert sidecar is not None
+    assert sidecar["server_version"] == "2.38.0"
+    ctx = _restore_context(artifact, restore_config, restore_metadata)
+    ctx.metadata = {"artifact_sidecar": {"server_version": VERSION}}
+    with pytest.raises(ValueError, match="recorded sidecar metadata"):
+        await plugin.restore(ctx)
+    ctx.metadata = {"artifact_sidecar": sidecar}
+    with pytest.raises(ValueError, match="sentinel"):
+        await plugin.restore(ctx)
+    for root, name in ((restore_config, CONFIG_SENTINEL), (restore_metadata, METADATA_SENTINEL)):
+        (root / name).write_text(SENTINEL_CONTENT.replace(VERSION, "2.38.0"), encoding="utf-8")
+    await plugin.restore(ctx)
+
+
+@pytest.mark.anyio
 async def test_backup_is_private_native_shape_and_has_sidecar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -632,6 +661,7 @@ async def test_backup_is_private_native_shape_and_has_sidecar(
     sidecar = read_backup_sidecar(str(artifact))
     assert sidecar is not None
     assert sidecar["plugin_name"] == "audiobookshelf"
+    assert sidecar["server_version"] == VERSION
     assert sidecar["artifact_path"] == str(artifact)
     assert len(hashlib.sha256(artifact.read_bytes()).hexdigest()) == 64
 

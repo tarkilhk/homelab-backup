@@ -29,6 +29,7 @@ files, partial files, and artifacts with missing or inconsistent sidecars.
 
 | Plugin | Capability | Meaning |
 | --- | --- | --- |
+| Audiobookshelf | Partial (isolated only) | Use the exact `server_version` in the sidecar and `details.serverVersion` in the archive. Older unversioned sidecars are 2.36.0 only. Both destination sentinels must contain `audiobookshelf-v<VERSION>-isolated-restore-v1` followed by a newline. Validate boot separately; media is external. |
 | Bazarr | Partial | Creates validated Bazarr 1.5.6 SQLite and YAML state only in a fresh sentinel-marked local directory. Media, subtitle files, Sonarr, Radarr, and exact-image boot verification remain separate recovery prerequisites. |
 | Cal.com | Partial | Restores one exact Cal.com 6.2.0 PostgreSQL 16 archive transactionally into an explicitly authorized fresh sentinel database and verifies migration, catalog, and control-plane marker equality. The original encryption/deployment configuration, external providers, and application lifecycle remain operator prerequisites. |
 | Gitea | Automatic | Restores a validated native dump into an explicitly labeled isolated Gitea 1.27.1 container, verifies application state, and rolls back on failure. |
