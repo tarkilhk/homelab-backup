@@ -982,7 +982,7 @@ def _write_negative_archive(source: Path, destination: Path, case: str) -> None:
                     continue
                 payload = source_archive.read(member)
                 if case == "wrong-version" and member.filename == "backup.json":
-                    backup["app_version"] = "5.13.30"
+                    backup["app_version"] = "4.9.9"
                     payload = json.dumps(backup, separators=(",", ":")).encode()
                 destination_archive.writestr(member, payload)
     destination.chmod(0o600)

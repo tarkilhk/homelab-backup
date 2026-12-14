@@ -5,6 +5,26 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-14
+
+### Fixed
+
+- Accept compatible Oracle MySQL 8.4.x server/Shell patch releases and
+  PostgreSQL 16.x `pg_dump` patch differences while recording observed MySQL
+  versions in sidecars and preserving strict source/restore checks (#15).
+- Accept consistent Audiobookshelf 2.x database versions while retaining strict
+  schema, integrity, root-user, and metadata checks, recording observed
+  `server_version` in archive details and sidecars, and binding isolated
+  restore sentinels and validation to that exact version (#16).
+- Accept Invoice Ninja 5.x releases when live API and `backup.json` versions
+  match, record observed `application_version` in sidecars, and enforce exact
+  version matching on isolated restores (#17).
+- Bind native Lidarr 3.x, Sonarr 4.x, and Radarr 6.x/7.x backups and restore
+  workers to per-operation observed application, LinuxServer package, and
+  SQLite migration identity while preserving legacy exact fallbacks (#18).
+- Update Invoice Ninja drill negative-version fixture to a non-5.x version so
+  `_assert_exact_archive_negatives` matches the 5.x export validator.
+
 ## [0.4.1] - 2026-12-11
 
 ### Fixed
