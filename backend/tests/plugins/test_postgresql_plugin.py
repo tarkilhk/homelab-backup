@@ -584,15 +584,21 @@ async def test_postgresql_source_probe_rejects_unsafe_catalog_or_privileges(
         ),
         ({"unsupported_database_objects": ["server:unsafe_server"]}, "unsupported"),
         ({"security_definer_routines": ["public.unsafe()"]}, "definer"),
-        ({"database_temporary": True}, "temporary"),
-        ({"dangerous_role_memberships": ["pg_signal_backend"]}, "outside"),
-        ({"dangerous_role_memberships": ["pg_read_all_data"]}, "outside"),
-        ({"unrelated_database_privileges": ["postgres"]}, "outside"),
+        ({"dangerous_role_memberships": ["pg_signal_backend"]}, "unsafe role"),
+        ({"dangerous_role_memberships": ["pg_write_all_data"]}, "unsafe role"),
+        ({"unrelated_database_privileges": ["other_db"]}, "cross-database"),
     )
     for replacement, error_pattern in unsafe_cases:
         current_identity = {**safe_identity, **replacement}
         with pytest.raises(RuntimeError, match=error_pattern):
             await plugin.test(config)
+    # Shared read-only backup roles (e.g., member of pg_read_all_data) may inherit
+    # default PUBLIC TEMPORARY without write or cross-database CREATE/ownership rights.
+    current_identity = {**safe_identity, "database_temporary": True}
+    assert await plugin.test(config) is True
+    assert "'pg_read_all_data'" in postgresql_core._IDENTITY_SQL
+    assert "pg_get_userbyid(d.datdba) = current_user" in postgresql_core._IDENTITY_SQL
+    assert "has_database_privilege(d.oid, 'CONNECT')" not in postgresql_core._IDENTITY_SQL
     assert secret not in repr(current_identity)
 
 

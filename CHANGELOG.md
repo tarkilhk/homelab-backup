@@ -5,6 +5,15 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-14
+
+### Changed
+
+- Allow a single shared read-only PostgreSQL backup role (including PostgreSQL's
+  built-in `pg_read_all_data` role) across multiple databases on a shared
+  cluster while retaining all superuser, DDL, persistent write, security-definer,
+  and unsafe role-membership guards.
+
 ## [0.4.2] - 2026-12-14
 
 ### Fixed

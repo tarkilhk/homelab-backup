@@ -513,7 +513,7 @@ SELECT json_build_object(
   'dangerous_role_memberships', (
     SELECT COALESCE(json_agg(r.rolname ORDER BY r.rolname), '[]'::json)
     FROM pg_roles AS r
-    WHERE r.rolname NOT IN (current_user, 'pg_database_owner')
+    WHERE r.rolname NOT IN (current_user, 'pg_database_owner', 'pg_read_all_data')
       AND pg_has_role(current_user, r.oid, 'MEMBER')
   ),
   'unrelated_database_privileges', (
@@ -522,9 +522,8 @@ SELECT json_build_object(
     WHERE d.datallowconn
       AND d.datname <> current_database()
       AND (
-        has_database_privilege(d.oid, 'CONNECT')
-        OR has_database_privilege(d.oid, 'CREATE')
-        OR has_database_privilege(d.oid, 'TEMPORARY')
+        has_database_privilege(d.oid, 'CREATE')
+        OR pg_get_userbyid(d.datdba) = current_user
       )
   ),
   'database_create', has_database_privilege(current_database(), 'CREATE'),
@@ -1025,8 +1024,8 @@ def _validate_source_catalog(
     )
     if any(catalog[key] is True for key in privileged) or catalog["schema_create"]:
         raise RuntimeError("PostgreSQL backup identity has excessive privileges")
-    if catalog["database_temporary"] is True:
-        raise RuntimeError("PostgreSQL backup identity has temporary database privilege")
+    # Shared read-only roles on multi-database clusters inherit PUBLIC's default
+    # TEMPORARY privilege on newly created databases; keep persistent write/DDL guards.
     if catalog["rls_tables"]:
         raise RuntimeError("PostgreSQL source contains unsupported RLS tables")
     if catalog["invalid_indexes"] or catalog["invalid_constraints"]:
@@ -1058,7 +1057,9 @@ def _validate_source_catalog(
     if catalog["unreadable_large_objects"]:
         raise RuntimeError("PostgreSQL backup identity cannot read every large object")
     if catalog["dangerous_role_memberships"] or catalog["unrelated_database_privileges"]:
-        raise RuntimeError("PostgreSQL backup identity has authority outside the target database")
+        raise RuntimeError(
+            "PostgreSQL backup identity has unsafe role or cross-database privileges"
+        )
 
 
 def _validate_restore_destination(
