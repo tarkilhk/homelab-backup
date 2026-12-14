@@ -53,6 +53,17 @@ def _valid_secret(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 1024 and not _contains_forbidden_text(value)
 
 
+def _dump_server_version(header: bytes) -> str:
+    """Read only the bounded mysqldump comment header, never SQL or row data."""
+    for line in header.split(b"\n")[:-1]:
+        if line and not line.startswith(b"--"):
+            break
+        match = re.fullmatch(rb"-- Server version[ \t]+(8\.4\.(?:0|[1-9][0-9]*))", line)
+        if match:
+            return match[1].decode("ascii")
+    raise ValueError("MySQL dump has no supported server version header")
+
+
 class MySQLPlugin(BackupPlugin):
     """Strict Oracle MySQL 8.4 single-schema backup plugin.
 
@@ -109,6 +120,10 @@ class MySQLPlugin(BackupPlugin):
         password = str(cfg["password"])
         database = str(cfg["database"])
 
+        target = MySQLTarget.from_config(cfg)
+        if target.mode != "source":
+            raise ValueError("MySQL backup requires a source target")
+        identity = await probe_mysql(target)
         meta = context.metadata or {}
         target_slug = meta.get("target_slug") or str(context.target_id)
 
@@ -119,6 +134,8 @@ class MySQLPlugin(BackupPlugin):
 
         cmd = [
             "mysqldump",
+            f"--ssl-mode={target.ssl_mode}",
+            "--comments",
             "-h",
             host,
             "-P",
@@ -153,6 +170,12 @@ class MySQLPlugin(BackupPlugin):
             suffix=".sql",
             backup_root=BACKUP_BASE_PATH,
         ) as artifact:
+            artifact.sidecar_metadata.update(
+                {
+                    "mysql_server_version": identity.server_version,
+                    "mysql_shell_version": identity.shell_version,
+                }
+            )
             try:
                 with (
                     artifact.temporary_path.open("wb") as artifact_file,
@@ -168,10 +191,14 @@ class MySQLPlugin(BackupPlugin):
                         raise RuntimeError("mysqldump stdout pipe was not created")
                     stdout = proc.stdout
 
+                    header = bytearray()
+
                     async def stream_dump() -> int:
                         eviction_offset = 0
                         pending_eviction_bytes = 0
                         while chunk := await stdout.read(STREAM_CHUNK_BYTES):
+                            if len(header) < 4096:
+                                header.extend(chunk[: 4096 - len(header)])
                             artifact_file.write(chunk)
                             pending_eviction_bytes += len(chunk)
                             if pending_eviction_bytes >= FILE_CACHE_FLUSH_BYTES:
@@ -213,6 +240,8 @@ class MySQLPlugin(BackupPlugin):
                 if truncated:
                     err = f"{err} [truncated]"
                 raise RuntimeError(f"mysqldump failed: {err}")
+            if _dump_server_version(bytes(header)) != identity.server_version:
+                raise ValueError("MySQL dump version does not match source probe")
 
         return {"artifact_path": str(artifact.final_path)}
 
@@ -231,6 +260,16 @@ class MySQLPlugin(BackupPlugin):
         password = str(cfg["password"])
         database = str(cfg["database"])
 
+        if (
+            cfg["mode"] != "restore_destination"
+            or context.source_target_id == context.destination_target_id
+        ):
+            raise ValueError("MySQL restore requires a distinct restore destination")
+        sidecar = (context.metadata or {}).get("artifact_sidecar", {})
+        if not isinstance(sidecar, dict):
+            raise ValueError("Invalid MySQL restore sidecar")
+        source_version = sidecar.get("mysql_server_version")
+        versioned = "mysql_server_version" in sidecar or "mysql_shell_version" in sidecar
         artifact_path = context.artifact_path
         if not artifact_path or not os.path.exists(artifact_path):
             raise FileNotFoundError(f"Artifact not found: {artifact_path}")
@@ -252,6 +291,7 @@ class MySQLPlugin(BackupPlugin):
 
         preflight = await asyncio.create_subprocess_exec(
             "mysql",
+            f"--ssl-mode={cfg['ssl_mode']}",
             "-h",
             host,
             "-P",
@@ -264,7 +304,7 @@ class MySQLPlugin(BackupPlugin):
             "--skip-column-names",
             "-e",
             (
-                "SELECT "
+                "SELECT @@version, @@version_comment, "
                 "(SELECT COUNT(*) FROM information_schema.tables "
                 "WHERE table_schema = DATABASE()) + "
                 "(SELECT COUNT(*) FROM information_schema.routines "
@@ -288,9 +328,14 @@ class MySQLPlugin(BackupPlugin):
             detail = preflight_stderr[:MAX_ERROR_BYTES].decode(errors="ignore").strip()
             raise RuntimeError(f"mysql restore preflight failed: {detail}")
         try:
-            existing_objects = int(preflight_stdout.decode().strip())
+            destination_version, vendor, count = preflight_stdout.decode().strip().split("\t")
+            existing_objects = int(count)
         except ValueError as exc:
             raise RuntimeError("mysql restore preflight returned an invalid table count") from exc
+        if versioned and (
+            destination_version != source_version or vendor != "MySQL Community Server - GPL"
+        ):
+            raise ValueError("MySQL restore destination does not match recorded source version")
         if existing_objects:
             raise ValueError(
                 "MySQL restore destination database must be empty to avoid a partial overwrite"
@@ -298,6 +343,7 @@ class MySQLPlugin(BackupPlugin):
 
         cmd = [
             "mysql",
+            f"--ssl-mode={cfg['ssl_mode']}",
             "-h",
             host,
             "-P",
@@ -312,6 +358,10 @@ class MySQLPlugin(BackupPlugin):
                 open(artifact_path, "rb") as sql_file,
                 tempfile.TemporaryFile(mode="w+b") as error_file,
             ):
+                if versioned:
+                    if _dump_server_version(sql_file.read(4096)) != source_version:
+                        raise ValueError("MySQL dump version does not match sidecar")
+                    sql_file.seek(0)
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=sql_file,

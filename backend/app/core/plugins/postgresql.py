@@ -1328,10 +1328,14 @@ def _validate_archive_toc(
         text = payload.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise RuntimeError("PostgreSQL archive returned a malformed TOC") from exc
-    if f"Dumped from database version: {identity.server_version}" not in text:
+    source_versions = re.findall(r"^;[ \t]+Dumped from database version: (.*)$", text, re.M)
+    client_versions = re.findall(r"^;[ \t]+Dumped by pg_dump version: (.*)$", text, re.M)
+    if len(source_versions) != 1 or source_versions[0].split(" ", 1)[0] != identity.server_version:
         raise RuntimeError("PostgreSQL archive server version did not match the source")
-    if f"Dumped by pg_dump version: {identity.server_version}" not in text:
-        raise RuntimeError("PostgreSQL archive client version did not match the source")
+    if len(client_versions) != 1 or not re.fullmatch(
+        r"16\.(?:0|[1-9][0-9]*)(?: .+)?", client_versions[0]
+    ):
+        raise RuntimeError("PostgreSQL archive client version must be PostgreSQL 16")
     entries = [line for line in text.splitlines() if line and not line.startswith(";")]
     if not entries or any(";" not in line for line in entries):
         raise RuntimeError("PostgreSQL archive returned a malformed TOC")

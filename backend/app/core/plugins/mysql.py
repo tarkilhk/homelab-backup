@@ -20,6 +20,7 @@ MYSQLSH = "/usr/bin/mysqlsh"
 CONNECT_TIMEOUT_SECONDS = 30.0
 MAX_PROBE_BYTES = 8 * 1024 * 1024
 MySQLMode = Literal["source", "restore_destination"]
+_MYSQL_84_VERSION_RE = re.compile(r"8\.4\.(?:0|[1-9][0-9]*)\Z")
 _SERVER_UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-" r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
@@ -119,7 +120,7 @@ class MySQLIdentity:
         shell_version: str,
     ) -> "MySQLIdentity":
         """Validate one bounded client response against the exact target contract."""
-        if shell_version != "8.4.0":
+        if _MYSQL_84_VERSION_RE.fullmatch(shell_version) is None:
             raise RuntimeError("MySQL Shell identity is unsupported")
         scalar_strings = (
             "server_version",
@@ -158,7 +159,7 @@ class MySQLIdentity:
         version_compile_machine = str(payload["version_compile_machine"])
         server_uuid = str(payload["server_uuid"])
         if (
-            server_version != "8.4.0"
+            _MYSQL_84_VERSION_RE.fullmatch(server_version) is None
             or version_comment != "MySQL Community Server - GPL"
             or version_compile_os != "Linux"
             or version_compile_machine != "x86_64"
