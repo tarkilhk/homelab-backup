@@ -247,7 +247,7 @@ def _strict_archive_case(case: str, monkeypatch: pytest.MonkeyPatch) -> bytes:
         "wrong-document-size",
     }:
         if case == "wrong-version":
-            backup_json["app_version"] = "5.13.30"
+            backup_json["app_version"] = "4.9.9"
         elif case == "missing-field":
             backup_json.pop("activities")
         elif case == "wrong-company-type":
@@ -1012,7 +1012,7 @@ async def test_ping_rejects_auth_protocol_and_application_identity_failures_with
         if case == "wrong-version":
             return httpx.Response(
                 200,
-                headers={"X-APP-VERSION": "5.13.30"},
+                headers={"X-APP-VERSION": "4.9.9"},
                 json={"company_name": "Synthetic company", "user_name": "Synthetic user"},
             )
         if case == "malformed-json":
@@ -1125,6 +1125,51 @@ async def test_test_does_not_follow_cross_origin_redirect_with_api_token(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("export_version", ["5.14.1", "5.13.31"])
+async def test_newer_5x_version_is_accepted_on_probe_and_recorded_in_sidecar(
+    export_version: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backup_root = tmp_path / "backups"
+    download_url = f"http://invoice.local/api/v1/protected_download/{SIGNED_EXPORT_UUID}?expires=1700000000&signature=sig"
+    export_bytes = _invoice_export_zip(
+        backup_json={**_exact_backup_json(), "app_version": export_version}
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/ping":
+            return _ping_response(version="5.14.1")
+        if request.url.path == "/api/v1/export":
+            return httpx.Response(200, json={"message": "Processing", "url": download_url})
+        if request.url.path == f"/api/v1/protected_download/{SIGNED_EXPORT_UUID}":
+            return httpx.Response(
+                200, headers={"content-type": "application/zip"}, content=export_bytes
+            )
+        raise AssertionError(f"Unexpected request: {request.url}")
+
+    _install_transport(monkeypatch, handler)
+    plugin = InvoiceNinjaPlugin("invoiceninja")
+    monkeypatch.setattr(plugin, "_base_dir", lambda: str(backup_root))
+    ctx = BackupContext(
+        job_id="1",
+        target_id="1",
+        config={"base_url": "http://invoice.local", "token": "tok"},
+        metadata={"target_slug": "invoiceninja"},
+    )
+    assert await plugin.test(ctx.config) is True
+    if export_version != "5.14.1":
+        with pytest.raises(RuntimeError, match="wrong application version"):
+            await plugin.backup(ctx)
+        assert not list(backup_root.rglob("*.zip"))
+        return
+    result = await plugin.backup(ctx)
+    sidecar = read_backup_sidecar(result["artifact_path"])
+    assert sidecar is not None
+    assert sidecar["application_version"] == "5.14.1"
+
+
+@pytest.mark.asyncio
 async def test_backup_probes_then_triggers_exact_canonical_export_without_forwarding_token(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1226,7 +1271,7 @@ async def test_backup_rejects_nonexact_trigger_and_unsafe_signed_url(
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         if request.url.path == "/api/v1/ping":
-            return _ping_response(version="5.13.30" if case == "wrong-version" else "5.13.31")
+            return _ping_response(version="4.9.9" if case == "wrong-version" else "5.13.31")
         if request.url.path != "/api/v1/export":
             raise AssertionError("Invalid export response reached the download boundary")
         unsigned_url = f"http://invoice.local/api/v1/protected_download/{SIGNED_EXPORT_UUID}"
@@ -2247,6 +2292,30 @@ async def test_restore_refuses_unauthorized_or_ambiguous_destination_before_io(
     assert requests == []
     assert "destination-token-must-not-escape" not in str(raised.value)
     assert "destination-token-must-not-escape" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidecar_version", ["5.14.1", "5.13.31"])
+async def test_restore_version_mismatch_stops_before_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar_version: str
+) -> None:
+    artifact = tmp_path / "invoice-restore.zip"
+    artifact.write_bytes(
+        _invoice_export_zip(backup_json={**_exact_backup_json(), "app_version": "5.14.1"})
+    )
+    _authorize_invoice_restore(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert sidecar_version == "5.14.1"
+        assert request.method == "GET" and request.url.path == "/api/v1/ping"
+        return _ping_response(version="5.13.31")
+
+    _install_transport(monkeypatch, handler)
+    context = _restore_preflight_context(
+        artifact, metadata_overrides={"artifact_sidecar": {"application_version": sidecar_version}}
+    )
+    with pytest.raises(RuntimeError, match="recorded sidecar|must report version"):
+        await get_plugin("invoiceninja").restore(context)
 
 
 @pytest.mark.asyncio
