@@ -49,7 +49,7 @@ _MAX_CONFIG_BYTES = 4 * 1024 * 1024
 _MAX_INFO_BYTES = 64 * 1024
 _MAX_DATABASE_BYTES = 1024 * 1024 * 1024
 _MAX_SCHEMA_OBJECTS = 2048
-_MAX_SQLITE_VM_STEPS = 5_000_000
+_MAX_SQLITE_VM_STEPS = 100_000_000
 _SQLITE_PROGRESS_INTERVAL = 1000
 _MAX_RESTORE_CONTENT_ROWS = 1_000_000
 _MAX_SEMANTIC_MARKERS = 100_000
@@ -1432,7 +1432,7 @@ class ServarrPlugin(BackupPlugin):
                 f"{self.app_name} restore requires verified artifact size and hash metadata"
             )
         validation_root, validation_fd, validation_identity = _create_private_validation_directory(
-            artifact.parent
+            Path(tempfile.gettempdir())
         )
         process: BaseProcess | None = None
         try:
@@ -1768,7 +1768,7 @@ class ServarrPlugin(BackupPlugin):
                             limits=_current_archive_limits(),
                         )
                         validation_root, validation_fd, validation_identity = (
-                            _create_private_validation_directory(artifact.temporary_path.parent)
+                            _create_private_validation_directory(Path(tempfile.gettempdir()))
                         )
                         process: BaseProcess | None = None
                         try:

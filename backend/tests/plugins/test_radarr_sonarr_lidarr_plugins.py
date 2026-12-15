@@ -1445,6 +1445,25 @@ async def test_restore_bounds_fresh_resource_response_before_mutation(
     assert all(request.method == "GET" for request in requests)
 
 
+def test_servarr_sqlite_step_budget_and_local_validation_staging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert servarr_module._MAX_SQLITE_VM_STEPS >= 100_000_000
+    local_tmp = tmp_path / "local-tmp"
+    local_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(local_tmp))
+    monkeypatch.setattr(servarr_module.tempfile, "tempdir", None)
+    path, fd, _identity = servarr_module._create_private_validation_directory(
+        Path(servarr_module.tempfile.gettempdir())
+    )
+    try:
+        assert path.parent == local_tmp
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    finally:
+        os.close(fd)
+        path.rmdir()
+
+
 @pytest.mark.parametrize("bad_version", ["8.0.0.1", "7.01.2.3", "7.1", "7.1.0.1-preview"])
 def test_radarr_refuses_unknown_or_ambiguous_native_versions(bad_version: str) -> None:
     plugin = get_plugin("radarr")

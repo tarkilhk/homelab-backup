@@ -1059,6 +1059,35 @@ def test_archive_catalog_rejects_prefix_extension_and_accepts_exact_owner_bounda
             identity,
         )
 
+    view_identity = postgresql_core._parse_identity(
+        json.dumps(
+            {
+                **_safe_source_identity(),
+                "relations": [
+                    *_safe_source_identity()["relations"],
+                    {"schema": "public", "name": "item_summary", "kind": "v"},
+                ],
+            }
+        ).encode(),
+        target,
+        expected_state="source",
+    )
+    view_toc = exact + (
+        b"\n4; 1259 16390 VIEW public item_summary application_owner"
+        b"\n5; 2618 16391 RULE public item_summary _RETURN application_owner"
+    )
+    postgresql_core._validate_archive_toc(view_toc, view_identity)
+    with pytest.raises(RuntimeError, match="unsafe TOC descriptor"):
+        postgresql_core._validate_archive_toc(
+            exact + b"\n4; 2618 16391 RULE public items custom_rewrite application_owner",
+            identity,
+        )
+    with pytest.raises(RuntimeError, match="RULE objects did not match"):
+        postgresql_core._validate_archive_toc(
+            exact + b"\n4; 2618 16391 RULE public items _RETURN application_owner",
+            identity,
+        )
+
     with pytest.raises(RuntimeError, match="source catalog"):
         postgresql_core._validate_archive_toc(
             exact.replace(

@@ -1354,6 +1354,7 @@ def _archive_catalog_sha256(entries: list[str]) -> str:
 
 
 _TOC_ENTRY = re.compile(r"^(?P<id>[1-9][0-9]*); [0-9]+ [0-9]+ (?P<body>.+)$")
+_VIEW_RETURN_RULE_TOC = re.compile(r"^RULE (?P<schema>\S+) (?P<view>\S+) _RETURN (?P<owner>\S+)$")
 _TOC_DESCRIPTORS = (
     "MATERIALIZED VIEW DATA",
     "MATERIALIZED VIEW",
@@ -1429,7 +1430,10 @@ def _archive_catalog_evidence(entries: list[str]) -> tuple[str, Mapping[str, int
             None,
         )
         if descriptor is None:
-            raise RuntimeError("PostgreSQL archive contains an unsafe TOC descriptor")
+            if _VIEW_RETURN_RULE_TOC.fullmatch(body) is not None:
+                descriptor = "RULE"
+            else:
+                raise RuntimeError("PostgreSQL archive contains an unsafe TOC descriptor")
         if body in canonical_entries:
             raise RuntimeError("PostgreSQL archive returned an ambiguous TOC")
         canonical_entries.add(body)
@@ -1484,6 +1488,7 @@ def _require_archive_objects_match_catalog(
         return bool(owner) and not any(character.isspace() for character in owner)
 
     expected: dict[str, set[str]] = {descriptor: set() for descriptor in _PRIMARY_TOC_CLASSES}
+    expected_views: set[tuple[str, str]] = set()
     for schema in _catalog_list(catalog, "schemas"):
         schema = require_identifier(schema)
         if schema != "public":
@@ -1512,6 +1517,8 @@ def _require_archive_objects_match_catalog(
         if descriptor is None:
             raise RuntimeError("PostgreSQL source returned an invalid catalog response")
         expected[descriptor].add(f"{descriptor} {schema} {name} ")
+        if kind == "v":
+            expected_views.add((schema, name))
 
     for key, descriptor in (("sequences", "SEQUENCE"), ("indexes", "INDEX")):
         for value in _catalog_list(catalog, key):
@@ -1577,6 +1584,13 @@ def _require_archive_objects_match_catalog(
         ]
         if not candidates:
             if body.strip() == "EXTENSION - plpgsql":
+                continue
+            rule_match = _VIEW_RETURN_RULE_TOC.fullmatch(body)
+            if rule_match is not None:
+                if (rule_match.group("schema"), rule_match.group("view")) not in expected_views:
+                    raise RuntimeError(
+                        "PostgreSQL archive RULE objects did not match the source catalog"
+                    )
                 continue
             descriptor = next(
                 (

@@ -5,6 +5,18 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-15
+
+### Fixed
+
+- Allow PostgreSQL `pg_dump` view-definition `RULE <schema> <view> _RETURN <owner>`
+  TOC entries for catalog-verified views while still rejecting user-defined
+  rewrite rules or rules targeting non-views.
+- Raise Servarr SQLite validation VM-step budget (`_MAX_SQLITE_VM_STEPS`) to
+  `100_000_000` for larger healthy libraries (such as 300+ MiB Lidarr DBs) and
+  stage private validation scratch directories under local `tempfile.gettempdir()`
+  instead of the backup output mount (avoiding slow NFS random SQLite I/O).
+
 ## [0.4.3] - 2026-12-14
 
 ### Changed
