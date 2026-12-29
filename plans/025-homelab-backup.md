@@ -1,12 +1,14 @@
 # 025 · One console, local backup execution
 
-**Milestones 1–4 complete in isolation · 30 December 2026.** [Audit and measurements](025-audit.md)
+**All five milestones complete in isolation · 30 December 2026.** [Audit and measurements](025-audit.md)
 select `078d970` for development and restic for the isolated billing pilot.
 [The isolated billing pilot](#milestone-2--isolated-billing-evidence) passed.
 The [operator console](#milestone-3--operator-console) passed desktop and
 phone exercises. The [remote capture drills](#milestone-4--remote-capture-in-isolation)
-recovered four service fixtures. Paused before work-service expansion.
-No job is ready to move.
+recovered four service fixtures. [Work recovery](#milestone-5--work-recovery)
+passed two fresh restores per priority instance. See [per-service limits
+and rollback](025-work.md) before considering a handover.
+**No live job is ready to move on this evidence.**
 Keep both installations, their schedules and Proxmox protection running.
 This plan authorizes no live access, deployment, downtime or deletion.
 
@@ -713,8 +715,173 @@ in 199.41 s. Group 2 passed 407 in 136.69 s. Group 3 had 912 passes and
 one skip in 319.49 s. The opt-in SSH, PostgreSQL and billing evidence
 above is separate. Other skipped integrations are unproven by this run.
 
-**Boundary.** Paused before milestone 5. Next is work-service expansion
-with service-specific recovery checks, starting with Cal.com and both
-Gitea instances. Keep all existing jobs, Proxmox and historical coverage.
+**Boundary.** Paused before milestone 5, then took up Cal.com and both
+Gitea instances first. Kept all existing jobs, Proxmox and historical coverage.
 No real job, route, schedule, repository or writer was touched. No live
 access, production restore, deployment, manual CI or Ansible was used.
+
+## Milestone 5 · Work recovery
+
+The [work lab](025-work.md) records each version, data assertion, gap,
+reproduction command and rollback decision. All seven exercises use the
+existing worker, repository and offline reader. They add no deployed
+service, target, schedule, web restore endpoint or worker credentials.
+The new source checks bind pull history to the instance and software.
+The console treats a verified receipt as historical evidence. Current
+repository availability remains unknown.
+
+### Review and focused verification
+
+- **Standards.** The initial Paperless fixture had an intake path during
+  export. Disabled the server, inbox and workers on that source and checked
+  the listening port before the cut. Replaced repeated reads of a single
+  backup with two fresh captures into independent destinations per instance.
+  Kept startup checks local because the applications signal readiness
+  differently. The high-priority recheck cleared the intake issue.
+- **Spec.** A changed source could inherit an earlier attempt's status.
+  Two failing regression tests prompted recording the source before
+  transfer and filtering successes and failures. The review also identified
+  the intake issue and missing website bootstrap exercise. Both Gitea
+  fixtures now clone a standalone Git bundle and serve a committed page
+  before Gitea starts. The bundle shares the encrypted payload. Actual
+  independent custody and a full site rebuild are still open.
+
+From backend, using the [M4 PostgreSQL extraction](#milestone-4--remote-capture-in-isolation)
+at `$d/pg` and the same pinned binaries, ran the following commands.
+The first suite passed 116 cases with four detached tests deselected in
+92.26 s. The overlapping repair suite passed 43 in 25.98 s. Mypy passed
+on the 14 selected files. Exploratory strict checking of two additional
+test modules reported missing types. The repository type gate covers
+the application. The four separate detached SSH recoveries passed in
+96.33 s with 15 other cases deselected.
+
+```sh
+export PATH=/tmp/hb-promtool-MMa60Qpe:$PATH
+export RUN_REMOTE_DRILL=1 HB_PG18_ROOT="$d/pg" HB_RESTIC_BINARY=/tmp/hb-tools/usr/bin/restic
+.venv/bin/pytest -q --tb=short tests/test_work_lab.py tests/test_remote_pull.py tests/test_services/{test_protection_service,test_jobs_service,test_safe_retention}.py tests/test_api/{test_jobs_api,test_protection_api}.py tests/integration/test_remote_ssh.py -k 'not detached_service_recovery'
+.venv/bin/pytest -q --tb=short tests/test_remote_pull.py tests/test_services/test_protection_service.py tests/test_work_lab.py
+.venv/bin/mypy --explicit-package-bases --follow-imports=silent app/primary/{exporter,pull}.py app/services/{jobs,protection}.py tests/restore_lab.py tests/test_work_lab.py tests/integration/{test_work_drill,work_*}.py
+.venv/bin/pytest -q --tb=short -s tests/integration/test_remote_ssh.py -k detached_service_recovery
+unset RUN_REMOTE_DRILL HB_PG18_ROOT HB_RESTIC_BINARY
+```
+
+The [disposable retention experiment](025-work.md#retained-generations)
+recovered all four selected survivors before forget, after interruption
+between forget and prune, and after prune. The pilot has no expiry job.
+No old backup or schedule was removed.
+
+### Application exercises
+
+**14 passed** on the implementation through `9b43524`. See [the measured
+runs](025-work.md#recorded-work-exercises) and [reproduction commands](025-work.md#reproduce-in-a-scratch-environment).
+Monica and Speakr passed 4 in 551.36 s. Cal.com and the two separate Gitea
+instances passed 6 in 589.12 s. The first Standard Notes capture stopped
+before publication because the lab sleeper did not handle SIGTERM and
+exited 137. A targeted stop probe confirmed a clean exit after adding a
+signal handler. The corrected Standard Notes and Paperless group passed
+4 in 588.73 s. No shutdown check was relaxed.
+
+The groups ran concurrently. The capture clock includes building and
+seeding a fresh source. These timings do not qualify the 60 s SSH deadline
+or 128 MiB export cap. Transport tests used smaller fixtures. The full
+application drills supplied bytes directly to the worker. Neither step
+demonstrates a full-sized remote backup. For a real handover, measure the
+intended source, verify all writers and keys, prove the route and compare
+the central host outage with the loss budget first.
+
+### Billing regression exercise
+
+The [M2 procedure](#disconnected-drill) used a second disconnected daemon
+starting with no containers or images. Kit digest
+`32c6ec706fe2e6ad28896727570348404aef1404ad65713af08559cc0ed99e07`,
+reader `sha256:2789ad10c2e057953d9de710ac99d2ed0f2a6be03f50a65d46043da867f691f1`.
+The first run alongside the other image drills timed out waiting for
+Invoice Ninja to start before the first capture. Cleanup left no containers,
+volumes or custom networks. The retry used the same kit, command and
+deadline on its own.
+
+**6 passed in 288.92 s on retry.** Both 489,885-byte captures restored
+into fresh destinations and passed restart checks. Wrong keys, missing
+documents and the swapped attachment were rejected. Startup under
+concurrent load remains unqualified. As in M2, timing excludes kit setup.
+
+| Source cut UTC | Writer pause | Scheduled run | Document available | Billing usable | Restart checked |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-29 21:52:28 | 4.97 s | 20.32 s | 12.40 s | 54.46 s | 63.11 s |
+| 2026-12-29 21:52:51 | 4.96 s | 20.92 s | 12.24 s | 51.26 s | 59.11 s |
+
+Snapshots `9ec1946f9c56beec0c7cec21ebcf01b6fe5c581402026a000a1857d5a0e25782`
+and `99b575181646097410bdbb315488b69c15a769abd7b96b78c24d9f86976938b7`.
+The M2 cleanup queries returned no containers, volumes or custom networks
+on either disconnected daemon. Both stopped cleanly.
+
+### Repository checks for milestone 5
+
+- From frontend, `npm run test:browser` passed both loopback exercises
+  in 19.7 s. Desktop and emulated phone used the same workflows as M3.
+  `npm run lint && npm test -- --run && npm run build` passed all 87 cases
+  in 12 files. The main chunk warning remains at 615.16 kB minified,
+  187.17 kB gzip.
+- `backend/.venv/bin/python backend/scripts/check_version.py` returned 0.4.4.
+  From backend, `.venv/bin/mypy app && .venv/bin/black --check app tests && .venv/bin/isort --check-only app tests`
+  passed with 121 type-checked and 245 formatted files.
+- Repeated the [M3 grouped commands](#repository-checks-for-milestone-3)
+  with the [M4 single deadline case](#repository-checks-for-milestone-4)
+  run first. The case passed in 0.32 s. The collected file list matched
+  the concatenated groups byte for byte.
+
+The first grouped invocation and temporary image cleanup both ended on
+SIGTERM (143). No failure appeared in the saved progress. Kept only
+completed files before the active file in each group. The first group
+contributed 68 passes and 52 skips, the second 115 passes and no skips,
+the third had no complete file. Repeated the incomplete files from their
+start and ran the remainder with verbose progress. No partial file counts
+are included. The lists `resume1`, `resume2` and `resume3` contain the
+original file lists from `tests/plugins/test_bazarr_plugin.py`,
+`tests/plugins/test_radarr_sonarr_lidarr_plugins.py` and
+`tests/plugins/test_sftpgo_plugin.py` respectively through each group end.
+In the same loop, with the same deadline case excluded, the commands were
+
+```sh
+mapfile -t files <"$d/resume$part"
+.venv/bin/pytest -v --tb=short --deselect="$case_id" --basetemp="$d/restart$part" -o cache_dir="$d/cache$part" "${files[@]}" > "$d/result$part.log" 2>&1 &
+```
+
+Matched the resumed case names in order to the remaining collected IDs.
+The three resumed portions reported 482 passes in 188.51 s, 292 in
+77.70 s and 922 passes, one failure and one skip in 355.03 s.
+**1,934 unique cases accounted for, 1,880 passed, 53 skipped and one
+failure on the grouped gate.** Opt-in drills above have their own results.
+Other skipped image tests have no new evidence.
+
+The existing Termix concurrent mutation test exhausted its three stable
+read attempts. The worker rejected the source and the fixture had no
+published archive. The unchanged case passed alone in 7.82 s with the
+original time limits. This leaves **1,881 distinct passes including the
+retry** and an intermittent failure to investigate before relying on
+Termix. The writer mutates the file every 20 ms for about three seconds.
+Concurrent changes during a read can consume an attempt early. The exact
+sequence in the failed run is unknown. The plugin and test were unchanged.
+Termix remains deferred in the audit.
+
+```sh
+.venv/bin/pytest -q --tb=short tests/plugins/test_termix_plugin.py::test_termix_backup_retries_one_change_and_captures_the_stable_state
+```
+
+### Final boundary
+
+The audit, scheduled billing pilot, desktop and phone exercises, remote
+failure cases and seven application drills complete the isolated scope.
+Kept all 21 plugins on the audited base. No automatic deletion, replication,
+extra schedule owner or compatibility layer was added. Removed the two
+temporary daemon stores and kits. Public image downloads and the reader
+build tag remain in the local development cache.
+
+**Leave both existing installations, their jobs and Proxmox in place.**
+No live instance, backup or credential was examined. There was no deployment,
+manual CI, Ansible run or production restore. The next candidate is a
+separately authorised Invoice Ninja trial. First resolve key custody, real
+size and pause limits, storage-enforced separation of append and prune,
+and alert delivery when Docker is unavailable. Use the [rollback and
+ownership procedure](025-work.md#rollback-and-coverage-boundaries). The
+operator still manages independent copies and the site recovery plan.

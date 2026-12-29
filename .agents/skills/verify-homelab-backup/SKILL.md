@@ -1,6 +1,6 @@
 ---
 name: verify-homelab-backup
-description: Exercise scheduled billing recovery and restricted NAS and DMZ pulls with disposable fixtures.
+description: Exercise scheduled billing recovery, restricted NAS and DMZ pulls and work-service restores with disposable fixtures.
 ---
 
 Read AGENTS.md and plans/025-homelab-backup.md. Use backend/.venv.
@@ -17,6 +17,12 @@ alarm, an interrupted transfer earns no success and a lost publication
 reply yields one verified point with the source disconnected. Verify the
 four restored data sets after removing the source and catalog. These tests
 do not establish real application pause or recovery behavior.
+
+For work-service changes follow plans/025-work.md. Use its pinned images
+and client on a separate disconnected rootless daemon. Verify two fresh
+captures and detached restores per affected source. Check the application
+assertions and wrong-source and wrong-destination failures. Record limits
+separately for each instance. These fixtures do not test live routes.
 
 For the exact exercise follow docs/OFFLINE-KIT.md. Use a new disconnected
 rootless daemon and disposable fixtures only. Never use live volumes, real

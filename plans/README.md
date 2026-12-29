@@ -1,9 +1,10 @@
 # Implementation Plans
 
 Start with [Plan 025](025-homelab-backup.md) and its [coverage audit](025-audit.md).
-The isolated billing, [console](025-homelab-backup.md#milestone-3--operator-console)
-and [NAS and DMZ exercises](025-homelab-backup.md#milestone-4--remote-capture-in-isolation)
-passed. Plan 025 is paused before work-service expansion. The V2 rewrite is paused.
+The isolated billing, [console](025-homelab-backup.md#milestone-3--operator-console),
+[NAS and DMZ](025-homelab-backup.md#milestone-4--remote-capture-in-isolation)
+and [work recovery](025-work.md) exercises passed. Keep the existing jobs
+and Proxmox protection in place. No live handover was tested. The V2 rewrite is paused.
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 | --- | --- | --- | --- | --- | --- |
@@ -31,7 +32,7 @@ passed. Plan 025 is paused before work-service expansion. The V2 rewrite is paus
 | 022 | Revalidate Radarr, Sonarr, and Lidarr native recovery | P2 | L | 014 Servarr foundation | DONE (local) |
 | 023 | Promote plugin-local services through production rollout | P0 | XL | completed local plugin milestones; approved production changes | TODO |
 | [024](024-v2/README.md) | Build service-level recovery in Homelab Backup v2 | P0 | XL | 0.4.4 baseline and service inventory | PAUSED |
-| [025](025-homelab-backup.md) | Audit existing coverage and plan local execution across hosts | P0 | — | 0.4.4, M0 and V2 evidence | PAUSED |
+| [025](025-homelab-backup.md) | Audit coverage and prove backup and recovery across hosts | P0 | — | 0.4.4, M0 and V2 evidence | DONE (isolated) |
 
 Available statuses are `PROPOSED`, `TODO`, `IN PROGRESS`, `PAUSED`, `DONE`, `BLOCKED` and `REJECTED`.
 
