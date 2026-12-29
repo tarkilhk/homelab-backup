@@ -1,8 +1,8 @@
 # Implementation Plans
 
 Start with [Plan 025](025-homelab-backup.md) and its [coverage audit](025-audit.md).
-Milestone 1 is complete. Milestone 2 tests an isolated scheduled billing
-backup and offline recovery. The V2 rewrite is paused.
+The isolated billing exercise passed. Plan 025 is paused before the UI
+milestone. The V2 rewrite is paused.
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 | --- | --- | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ backup and offline recovery. The V2 rewrite is paused.
 | 022 | Revalidate Radarr, Sonarr, and Lidarr native recovery | P2 | L | 014 Servarr foundation | DONE (local) |
 | 023 | Promote plugin-local services through production rollout | P0 | XL | completed local plugin milestones; approved production changes | TODO |
 | [024](024-v2/README.md) | Build service-level recovery in Homelab Backup v2 | P0 | XL | 0.4.4 baseline and service inventory | PAUSED |
-| [025](025-homelab-backup.md) | Audit existing coverage and plan local execution across hosts | P0 | — | 0.4.4, M0 and V2 evidence | IN PROGRESS |
+| [025](025-homelab-backup.md) | Audit existing coverage and plan local execution across hosts | P0 | — | 0.4.4, M0 and V2 evidence | PAUSED |
 
 Available statuses are `PROPOSED`, `TODO`, `IN PROGRESS`, `PAUSED`, `DONE`, `BLOCKED` and `REJECTED`.
 
