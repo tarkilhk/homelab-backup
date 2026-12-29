@@ -40,6 +40,8 @@ def test_protection_endpoint_reports_every_target_without_touching_backup_fs(
             "plugin_name": "profilarr",
             "work": False,
             "latest_export_at": None,
+            "latest_export_rejected": False,
+            "verified_backup_tested_at": None,
             "latest_verified_at": None,
             "latest_verified_target_run_id": None,
             "last_verification_at": None,

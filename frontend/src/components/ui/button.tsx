@@ -10,7 +10,7 @@ const buttonVariants = cva(
       variant: {
         default: 'btn-primary hover:opacity-95',
         outline: 'border bg-transparent hover:bg-[color:var(--accent-soft)]',
-        cancel: 'border border-red-500/30 bg-red-500/10 text-red-600 hover:bg-red-500/15',
+        cancel: 'border bg-transparent hover:bg-muted',
       },
       size: {
         default: 'h-9 px-4 py-2',

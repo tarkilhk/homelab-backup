@@ -103,6 +103,7 @@ def _fresh_observation(
     now: datetime,
     *,
     verified_ids: tuple[int, ...] = (),
+    rejected: tuple[int, ...] = (),
     status: str = "ok",
     identity_ok: bool = True,
     writable: bool = True,
@@ -121,7 +122,7 @@ def _fresh_observation(
         ),
         total_bytes=20_000_000 if identity_ok else None,
         verified_target_run_ids=verified_ids,
-        unverified_target_run_ids=(),
+        unverified_target_run_ids=rejected,
         scan_complete=scan_complete,
         duration_seconds=0.05,
         probe_error=None if status == "ok" else status,
@@ -589,6 +590,13 @@ def test_export_verification_restore_and_failure_are_independent(db_session: Ses
     assert summary.last_verification_at == observed
     assert summary.last_restore_test_at == now - timedelta(minutes=2)
     assert summary.last_restore_target_run_id == older.id
+    assert summary.verified_backup_tested_at == verified.proven_at.replace(tzinfo=timezone.utc)
+    assert not summary.latest_export_rejected
+    rejected = _fresh_observation(now, verified_ids=(verified.id,), rejected=(pending.id,))
+    scanned = service.list_targets(now=now, observation=rejected)[0]
+    assert scanned.latest_export_rejected
+    assert scanned.latest_verified_target_run_id == verified.id
+    assert "failed verification" in scanned.next_action
     assert summary.latest_attempt.message == Failure.ACCESS.value
     assert "private details" not in summary.model_dump_json()
 

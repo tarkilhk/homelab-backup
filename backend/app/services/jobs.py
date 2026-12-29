@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped]
 from sqlalchemy.orm import Session
 
+from app.domain.enums import RunStatus
 from app.models import Job as JobModel
 from app.models import Run as RunModel
 from app.models import Tag as TagModel
@@ -21,6 +22,8 @@ from app.models import (
 )
 from app.schemas import UpcomingJob
 from app.schemas.settings import normalize_retention_policy_json
+
+ACTIVE_RUN_STATES = (RunStatus.QUEUED, RunStatus.RUNNING)
 
 
 class PilotConflict(Exception):

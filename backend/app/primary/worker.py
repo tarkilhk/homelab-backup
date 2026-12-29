@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.scheduler import scheduled_tick_with_session
 from app.models import Job, Run, Target, TargetRun
-from app.services.jobs import job_dispatch, pilot_binding
+from app.services.jobs import ACTIVE_RUN_STATES, job_dispatch, pilot_binding
 
 from .artifacts import cleanup_abandoned
 from .billing import IMAGES, capture, lab_plan
@@ -89,7 +89,7 @@ class BillingPilot:
                 )
             return (
                 db.query(Run.id)
-                .filter(Run.job_id == self.job_id, Run.status.in_(("queued", "running")))
+                .filter(Run.job_id == self.job_id, Run.status.in_(ACTIVE_RUN_STATES))
                 .first()
                 is not None
             )
@@ -98,10 +98,14 @@ class BillingPilot:
         pending = self._refresh(timer)
         heartbeat(state_dir)
         if pending:
-            try:
-                self.tick(manual_only=True)
-            except BlockingIOError:
-                pass  # The scheduled cut or a surviving publisher still holds the lease.
+            # Use the existing executor. The heartbeat must survive a long capture.
+            timer.add_job(self._manual)
+
+    def _manual(self) -> None:
+        try:
+            self.tick(manual_only=True)
+        except BlockingIOError:
+            pass  # An active capture or a surviving publisher still holds the lease.
 
     def tick(self, expected_cron: str | None = None, *, manual_only: bool = False) -> dict:
         # One local schedule owner, including when two processes overlap on restart.

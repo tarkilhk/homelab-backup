@@ -246,6 +246,7 @@ describe('DashboardPage', () => {
 
   it('warns when the reported next run has already passed and offers a fresh check', async () => {
     const stale: TargetProtectionSummary = {
+      latest_export_rejected: false, verified_backup_tested_at: null,
       work: true, latest_verified_target_run_id: 29, last_verification_at: '2000-01-01T03:01:30Z',
       latest_export_at: '2000-01-01T03:01:00Z', latest_verified_at: '2000-01-01T03:01:00Z', last_restore_test_at: null, last_restore_target_run_id: null,
       target_id: 4, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
@@ -373,6 +374,7 @@ describe('Recovery evidence', () => {
   const ago = (minutes: number) => new Date(Date.now() - minutes * 60000).toISOString()
   const target: TargetProtectionSummary = {
     target_id: 1, target_name: 'Invoice Ninja', target_slug: 'billing', work: true,
+    latest_export_rejected: false, verified_backup_tested_at: null,
     plugin_name: 'invoiceninja_composite', latest_success: null,
     latest_attempt: { status: 'failed', message: 'Billing capture failed', started_at: ago(5), finished_at: ago(3), target_run_id: 8, run_id: 10 },
     covering_jobs: [{ job_id: 1, name: 'Hourly', schedule_cron: '0 * * * *', next_run_at: ago(-10) }],
@@ -398,6 +400,21 @@ describe('Recovery evidence', () => {
     expect(screen.queryByText('Audio library')).toBeNull()
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'unmatched' } })
     expect(screen.getByText('No matching services.')).toBeVisible()
+  })
+  it('flags a rejected export and keeps proof for the newest verified backup even if an older one was tested later', async () => {
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      ...target, plugin_name: 'invoiceninja', latest_attempt: null,
+      evidence_status: 'ok', gap_reason: null, observed_at: target.last_verification_at, last_verification_at: target.last_verification_at,
+      latest_success: { run_id: 4, target_run_id: 6, finished_at: target.latest_verified_at!,
+        artifact_path: '/redacted', artifact_bytes: 128, sha256: 'a'.repeat(64), age_seconds: 7200 },
+      latest_export_at: ago(30), latest_export_rejected: true, verified_backup_tested_at: ago(35),
+    }])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Invoice Ninja/ })
+    expect(row).toHaveTextContent('Latest export failed verification')
+    expect(row).toHaveTextContent('Latest verified backup tested')
+    expect(row).not.toHaveTextContent('Awaiting verification')
+    expect(screen.getByRole('button', { name: 'Untested 0' })).toBeVisible()
   })
   it('never claims a future test or a missing readback as evidence', async () => {
     vi.mocked(api.listProtection).mockResolvedValue([{

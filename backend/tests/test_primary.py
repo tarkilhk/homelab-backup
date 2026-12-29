@@ -311,7 +311,7 @@ def test_console_queues_one_manual_capture_for_restarted_worker(pilot, console, 
     timer = replace(pilot).scheduler(tmp_path)
     done = Event()
     timer.add_listener(
-        lambda e: done.set() if e.job_id == "heartbeat" else None, EVENT_JOB_EXECUTED
+        lambda e: done.set() if e.job_id != "heartbeat" else None, EVENT_JOB_EXECUTED
     )
     timer.start()
     try:
@@ -402,3 +402,42 @@ def test_only_bound_job_can_request_a_cut_and_due_tick_claims_it_once(pilot, con
     assert pilot.tick()["results"][0]["status"] == "success"
     assert not pilot.tick(manual_only=True)["started"]
     assert len(console.get("/api/v1/runs/").json()) == pilot.source.count == 1
+
+
+def test_manual_cut_does_not_delay_heartbeat_or_cron_edits(pilot, console, tmp_path):
+    from threading import Event
+
+    entered, release, edited, refreshed = Event(), Event(), Event(), Event()
+    original = pilot.source.dump
+
+    def slow_dump():
+        entered.set()
+        assert release.wait(10)
+        return original()
+
+    pilot.source.dump = slow_dump
+    job = f"/api/v1/jobs/{pilot.job_id}"
+    assert console.post(job + "/run").json()["status"] == "queued"
+    timer = pilot.scheduler(tmp_path)
+
+    def check(event):
+        if event.job_id == "heartbeat" and edited.is_set():
+            refreshed.set()
+
+    from apscheduler.events import EVENT_JOB_EXECUTED
+
+    timer.add_listener(check, EVENT_JOB_EXECUTED)
+    timer.start()
+    try:
+        assert entered.wait(4)
+        marker = tmp_path / "scheduler.heartbeat"
+        stamp = marker.stat().st_mtime_ns
+        assert console.put(job, json={"enabled": False}).status_code == 200
+        edited.set()
+        assert refreshed.wait(5)
+        assert not timer.get_job("billing")
+        assert marker.stat().st_mtime_ns > stamp
+    finally:
+        release.set()
+        timer.shutdown()
+    assert pilot.source.count == 1

@@ -115,6 +115,8 @@ export type ProtectionGapReason =
 export type TargetProtectionSummary = {
   work: boolean
   latest_export_at: string | null
+  latest_export_rejected: boolean
+  verified_backup_tested_at: string | null
   latest_verified_at: string | null
   last_verification_at: string | null
   latest_verified_target_run_id: number | null

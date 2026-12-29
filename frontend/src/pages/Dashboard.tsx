@@ -57,8 +57,9 @@ function progress(t: Target, now: number) {
     (receipt || (scan && file && file.artifact_bytes > 0 && file.target_run_id === t.latest_verified_target_run_id &&
       past(file.finished_at, now) === cut && checked === observed)) ? cut : null
   const tested = t.last_restore_target_run_id ? past(t.last_restore_test_at, now) : null
-  const testedLatest = tested != null && verified != null && tested >= verified &&
-    t.last_restore_target_run_id === t.latest_verified_target_run_id
+  const proof = past(t.verified_backup_tested_at, now)
+  const testedLatest = tested != null && verified != null && proof != null && proof >= verified && proof <= tested
+  const mostRecentTestMatches = testedLatest && t.last_restore_target_run_id === t.latest_verified_target_run_id
   const failed = ['failed', 'partial'].includes(t.latest_attempt?.status ?? '')
   const waiting = exported != null && (verified == null || exported > verified)
   const warning = t.evidence_status === 'ok' && scan ? null :
@@ -68,6 +69,7 @@ function progress(t: Target, now: number) {
   let label = warning ?? 'Evidence unavailable'
   let detail = t.next_action || 'Check the repository mount and the latest scan.'
   let stale = false
+  let recorded = false
   switch (t.gap_reason) {
     case 'not_scheduled':
       label = 'Not scheduled'
@@ -87,17 +89,21 @@ function progress(t: Target, now: number) {
         if (stale) {
           label = 'Schedule information is stale'
           detail = 'The reported next run has passed. Check for a newer result.'
+        } else if (t.latest_export_rejected) {
+          label = ''
         } else if (waiting) {
           label = 'Awaiting verification'
           detail = 'Check the next repository scan.'
         } else {
+          recorded = true
           label = 'Backup recorded'
           detail = testedLatest ? '' : 'Test this backup in isolation.'
         }
       }
   }
-  const attention = failed || label !== 'Backup recorded'
-  return { observed, exported, verified, tested, checked, testedLatest, receipt, warning, failed, label, detail, stale, attention }
+  const attention = failed || !recorded
+  return { observed, exported, verified, tested, checked, testedLatest, mostRecentTestMatches, proof,
+    receipt, warning, failed, label, detail, stale, attention, recorded }
 }
 
 function Evidence({ label, time, now, note, empty, highlight }: {
@@ -139,20 +145,23 @@ function ServiceRow({ target: t, facts: f, now, refresh }: {
       </details>
     </th>
     <Evidence label="Exported" time={f.exported} now={now} empty="No record" />
-    <Evidence label="Verified backup" time={f.verified} now={now} highlight empty={f.warning ? 'Unavailable' : 'Pending'}
+    <Evidence label="Verified backup" time={f.verified} now={now} highlight
+      empty={f.warning ? 'Unavailable' : t.latest_export_rejected ? 'Rejected' : f.exported != null ? 'Pending' : 'No record'}
       note={f.receipt && f.verified != null ? 'Worker readback' : undefined} />
     <Evidence label="Restore tested" time={f.tested} now={now} empty={t.last_restore_test_at ? 'Unavailable' : 'No test recorded'}
-      note={f.tested == null ? undefined : f.testedLatest ? 'Latest verified backup' : f.verified == null ? 'Historical test' : 'Earlier backup'} />
+      note={f.tested == null ? undefined : f.mostRecentTestMatches ? 'Latest verified backup' : f.verified == null ? 'Historical test' : 'Earlier backup'} />
     <td className="next-step">
       {f.failed && <strong className="flex items-start gap-1.5 text-[var(--danger)]">
         <TriangleAlert size={16} className="mt-0.5 shrink-0" aria-hidden />
         <span>{attempt?.message || 'Latest backup failed'}</span>
       </strong>}
       {attempt?.status === 'running' && <strong>Backup in progress</strong>}
-      {(!f.failed || f.label !== 'Backup recorded') &&
+      {t.latest_export_rejected && <strong className="text-[var(--danger)]">Latest export failed verification</strong>}
+      {f.label && (!f.failed || !f.recorded) &&
         <strong className={f.attention ? 'text-[var(--warn)]' : 'text-[var(--good)]'}>{f.label}</strong>}
       {f.warning && f.warning !== f.label && <p className="text-[var(--warn)]">{f.warning}</p>}
-      {f.detail && (!f.failed || f.label !== 'Backup recorded') && <p>{f.detail}</p>}
+      {f.detail && (!f.failed || !f.recorded) && <p>{f.detail}</p>}
+      {f.testedLatest && !f.mostRecentTestMatches && <p>Latest verified backup tested {formatLocalDateTimeShort(f.proof)}</p>}
       {t.next_action && f.detail !== t.next_action && <p>{t.next_action}</p>}
       {f.stale ? <button onClick={refresh}>Refresh protection</button> :
         jobs ? <Link to={'/targets/' + t.target_id + '/jobs'}>{t.gap_reason === 'not_scheduled' ? 'Set up a schedule' : 'Review jobs'}</Link> :

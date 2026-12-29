@@ -10,12 +10,9 @@ test('manage backups in the isolated billing catalog', async ({ page }, info) =>
   page.on('request', request => {
     if (request.url().includes('/retention/run')) failures.push('Unexpected cleanup')
   })
-  await page.route('**/api/v1/**', route => route.continue({ headers: {
-    ...route.request().headers(),
-    'x-hb-proxy-token': 'test-channel', 'x-hb-user': 'test-user', 'x-hb-role': 'operator',
-    'x-hb-expires': String(Math.floor(Date.now() / 1000) + 300),
-    'x-hb-session-csrf': 'test-session', 'x-hb-csrf': 'test-session',
-  } }))
+  await page.addInitScript(() => {
+    document.cookie = '__Host-hb-csrf=test-session; Path=/; Secure; SameSite=Strict'
+  })
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   async function open(name: string) {
     if (phone) await button('Toggle navigation').click()
@@ -46,7 +43,7 @@ test('manage backups in the isolated billing catalog', async ({ page }, info) =>
   await expect(cron).toBeHidden()
   await expect(page.getByText(expression, { exact: true })).toBeVisible()
   await button('Run now').click()
-  const queued = page.getByRole('link', { name: /Run #\d+ · (queued|running|success)/ })
+  const queued = page.getByRole('link', { name: /Run #\d+ · (queued|running|success) at request time/ })
   await expect(queued).toBeVisible()
   const id = (await queued.innerText()).match(/#(\d+)/)![1]
   await queued.click()

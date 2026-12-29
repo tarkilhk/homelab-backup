@@ -44,7 +44,13 @@ from app.models import MaintenanceRun as MaintenanceRunModel
 from app.models import Run as RunModel
 from app.models import Target as TargetModel
 from app.models import TargetRun as TargetRunModel
-from app.services.jobs import PilotConflict, job_dispatch, pilot_binding, run_job_for_tag
+from app.services.jobs import (
+    ACTIVE_RUN_STATES,
+    PilotConflict,
+    job_dispatch,
+    pilot_binding,
+    run_job_for_tag,
+)
 from app.services.retention import apply_retention, apply_retention_all
 
 logger = logging.getLogger(__name__)
@@ -425,7 +431,7 @@ def _queue_pilot_request(db: Session, job: JobModel) -> RunModel | None:
     db.connection().exec_driver_sql("BEGIN IMMEDIATE")
     run = (
         db.query(RunModel)
-        .filter(RunModel.job_id == job.id, RunModel.status.in_(("queued", "running")))
+        .filter(RunModel.job_id == job.id, RunModel.status.in_(ACTIVE_RUN_STATES))
         .first()
     )
     if run is None:

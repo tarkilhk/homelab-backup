@@ -43,6 +43,8 @@ class TargetProtectionSummary(BaseModel):
     latest_attempt: BackupAttemptSummary | None
     latest_success: ValidatedBackupSummary | None
     latest_export_at: datetime | None
+    latest_export_rejected: bool
+    verified_backup_tested_at: datetime | None
     latest_verified_at: datetime | None = Field(
         description="Source time of the newest verified backup"
     )

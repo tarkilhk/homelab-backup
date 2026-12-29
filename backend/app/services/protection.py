@@ -246,6 +246,12 @@ class ProtectionSummaryService:
             if evidence_usable and cached_obs is not None
             else frozenset()
         )
+        rejected_ids = (
+            frozenset(cached_obs.unverified_target_run_ids)
+            if evidence_usable and cached_obs is not None
+            else frozenset()
+        )
+        verified_ids = verified_ids - rejected_ids
         work_ids = {
             target_id
             for (target_id,) in self.db.query(TargetTag.target_id)
@@ -268,6 +274,7 @@ class ProtectionSummaryService:
                 evidence_status=evidence_status,
                 observed_at=observation_time,
                 verified_ids=verified_ids,
+                rejected_ids=rejected_ids,
             )
             for target in targets
         ]
@@ -358,6 +365,7 @@ class ProtectionSummaryService:
         evidence_status: str,
         observed_at: datetime | None,
         verified_ids: frozenset[int],
+        rejected_ids: frozenset[int],
     ) -> TargetProtectionSummary:
         jobs = []
         for job in self._covering_jobs(int(target.id)):
@@ -383,7 +391,10 @@ class ProtectionSummaryService:
             for row in attempts
             if (point := _export_time(row, now, billing=billing)) is not None
         ]
-        latest_export_at = max((point for point, _, _ in exports), default=None)
+        latest_export_at, export_id = max(
+            ((point, row_id) for point, row_id, _ in exports), default=(None, None)
+        )
+        rejected = not billing and export_id in rejected_ids
         latest_verified_at, verified_id, verified = max(
             (
                 (point, row_id, row)
@@ -393,14 +404,15 @@ class ProtectionSummaryService:
             ),
             default=(None, None, None),
         )
+        tests = {
+            row_id: _aware_utc(row.proven_at)
+            for _, row_id, row in exports
+            if row.proven_at is not None
+            and row.finished_at is not None
+            and _aware_utc(row.finished_at) <= _aware_utc(row.proven_at) <= now
+        }
         last_restore_test_at, restored_id = max(
-            (
-                (_aware_utc(row.proven_at), row_id)
-                for _, row_id, row in exports
-                if row.proven_at is not None
-                and row.finished_at is not None
-                and _aware_utc(row.finished_at) <= _aware_utc(row.proven_at) <= now
-            ),
+            ((tested, row_id) for row_id, tested in tests.items()),
             default=(None, None),
         )
         # The file observer cannot attest to current encrypted snapshot availability.
@@ -480,6 +492,10 @@ class ProtectionSummaryService:
             gap_reason = None
 
         next_action = _next_action_for(evidence_status, gap_reason)
+        if rejected:
+            next_action = (
+                "Inspect the copy that failed verification and retain the last verified backup."
+            )
         if billing:
             next_action = (
                 "Check the billing worker's schedule and target binding."
@@ -496,6 +512,8 @@ class ProtectionSummaryService:
             latest_attempt=latest_attempt_summary,
             latest_success=latest_success_summary,
             latest_export_at=latest_export_at,
+            latest_export_rejected=rejected,
+            verified_backup_tested_at=tests.get(verified_id) if verified_id else None,
             latest_verified_at=latest_verified_at,
             latest_verified_target_run_id=verified_id,
             last_verification_at=verification_time,

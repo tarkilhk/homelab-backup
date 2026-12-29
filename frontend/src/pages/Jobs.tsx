@@ -759,8 +759,8 @@ export default function JobsPage() {
                        </div>
                      </td>
                     <td data-label="Cron" className="px-4 py-2">
-                      <span className="font-mono">{j.schedule_cron}</span>
-                      <div className="text-xs text-muted-foreground">{scheduleLabels[j.schedule_owner]}</div>
+                      <div><span className="font-mono">{j.schedule_cron}</span>
+                      <div className="text-xs text-muted-foreground">{scheduleLabels[j.schedule_owner]}</div></div>
                     </td>
                     <td data-label="Enabled" className="px-4 py-2">{j.enabled ? 'Yes' : 'No'}</td>
                     <td data-label="Created" className="px-4 py-2">{formatLocalDateTime(j.created_at)}</td>
@@ -808,7 +808,7 @@ export default function JobsPage() {
                             <>Run unconfirmed. Check <Link className="underline" to="/runs">Past Runs</Link>.</>
                           ) : (
                             <Link className="underline" to="/runs" state={{ openRunId: request.id }}>
-                              Run #{request.id} · {request.status}
+                              Run #{request.id} · {request.status} at request time
                             </Link>
                           )}
                         </p>

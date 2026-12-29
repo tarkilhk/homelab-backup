@@ -1,7 +1,9 @@
 """Loopback-only browser fixture. No application lifespan, real sources or file repository."""
 
 import os
+import time
 from pathlib import Path
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 
 import uvicorn
@@ -21,7 +23,8 @@ def serve(root: Path) -> None:
     storage.STATE_DIR = root
     storage.REPOSITORY_ROOT = root / "absent"
     token = root / "proxy"
-    token.write_text("test-channel")
+    channel = token_hex()
+    token.write_text(channel)
     os.environ["HB_PROXY_TOKEN_FILE"] = str(token)
     os.environ["HB_PUBLIC_ORIGIN"] = "http://127.0.0.1:15173"
 
@@ -39,10 +42,24 @@ def serve(root: Path) -> None:
             yield session
 
     app.dependency_overrides[get_session] = sessions
+
+    async def lab_proxy(scope, receive, send):
+        # The real client must supply its own X-HB-CSRF header from the cookie.
+        scope["headers"].extend(
+            [
+                (b"x-hb-proxy-token", channel.encode()),
+                (b"x-hb-user", b"test-user"),
+                (b"x-hb-role", b"operator"),
+                (b"x-hb-expires", str(int(time.time()) + 300).encode()),
+                (b"x-hb-session-csrf", b"test-session"),
+            ]
+        )
+        await app(scope, receive, send)
+
     timer = pilot.scheduler(root)
     timer.start()
     try:
-        uvicorn.run(app, host="127.0.0.1", port=18765, lifespan="off", access_log=False)
+        uvicorn.run(lab_proxy, host="127.0.0.1", port=18765, lifespan="off", access_log=False)
     finally:
         timer.shutdown()
         pilot.engine.dispose()
