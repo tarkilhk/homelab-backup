@@ -26,6 +26,21 @@ If you are asked to add a new backup plugin, follow `ADDING_PLUGINS.md` exactly.
   in-memory catalog and a disposable fixture-bound destination. Keep restore
   dispatch outside the application package. Production restores are forbidden.
 
+- The [isolated billing pilot](docs/OFFLINE-KIT.md) uses the release's
+  private staging version of `write_backup_bytes` in `app.primary.artifacts`.
+  Only a verified encrypted snapshot earns success. Keep Docker access
+  and application restore in disposable tests. Use the [local verification
+  skill](.agents/skills/verify-homelab-backup/SKILL.md).
+
+### Mandatory design rule — no overengineering
+
+Choose the simplest design that meets the recovery and operator requirements.
+Before adding a service, worker, protocol or abstraction, identify the concrete
+workload, the failure it prevents and why existing tools cannot handle it.
+Before removing a capability, account for the affected services, operator
+workflows and recovery evidence. A smaller codebase alone is insufficient.
+See [Plan 025](plans/025-homelab-backup.md) for the proposed direction.
+
 ### Verification economy
 
 Use an escalating verification ladder for each milestone:

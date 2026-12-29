@@ -73,3 +73,51 @@ Neon's Standards/Spec pass identified five high priority defects and three small
 - In backend, `.venv/bin/mypy app && .venv/bin/black --check app tests && .venv/bin/isort --check-only app tests` passed mypy on 108 source files and Black on 201 files. isort flagged six test files. Ran `.venv/bin/isort` on those files, then `.venv/bin/black --check` and `.venv/bin/isort --check-only` on the six, both clean. Rechecked the target schema test after its final edit. `git diff --check` passed.
 
 **M0 checkpoint.** Local safety branch `release/m0-safety` ready for separate review. No external session provider, legacy installation, live mount, production credentials or alert routing tested. Preserve independent protection for disabled plugins. Next up is the controller-free fixture round trip on the v2 development branch.
+
+## Historical billing pilot at 723accc
+
+The original lab and commands below belong to that revision. Use [the new kit](../../docs/OFFLINE-KIT.md) for Plan 025.
+
+### Disconnected kit
+
+Used the pinned billing images in [the lab guide](billing.md). A first
+daemon startup with the default port driver failed during namespace setup.
+The documented isolated configuration with port driver disabled started
+with zero images and containers. From backend, with a fresh private
+directory `d` and the three pinned references in invoice, MySQL and nginx order,
+the exercise used the following commands.
+
+```sh
+XDG_RUNTIME_DIR="$d/run" XDG_CONFIG_HOME="$d/config" DOCKERD_ROOTLESS_ROOTLESSKIT_NET=none DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=none dockerd-rootless.sh --data-root "$d/data" --exec-root "$d/exec" --host "unix://$d/docker.sock" --pidfile "$d/pid" --bridge=none --iptables=false --ip6tables=false >"$d/daemon.log" 2>&1 &
+export DOCKER_HOST=unix:///run/user/1000/docker.sock
+docker build -t hb-reader-lab:simplify .
+digest=$(.venv/bin/python scripts/offline_kit.py create "$d/kit" reader=hb-reader-lab:simplify invoice=$(head -1 /tmp/hb-pins) mysql=$(sed -n '2p' /tmp/hb-pins) nginx=$(tail -1 /tmp/hb-pins))
+export DOCKER_HOST="unix://$d/docker.sock"
+docker info --format '{{.Images}} images {{.Containers}} containers'
+.venv/bin/python scripts/offline_kit.py verify "$d/kit" "$digest"
+.venv/bin/python scripts/offline_kit.py import "$d/kit" "$digest" > "$d/images.json"
+export HB_READER_IMAGE=$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1]))["reader"])' "$d/images.json")
+RUN_BILLING_DRILL=1 HB_RESTIC_BINARY=/tmp/hb-tools/usr/bin/restic .venv/bin/pytest -q -s tests/integration/test_billing_drill.py -x --tb=short
+```
+
+The verified index was `46fc5834b6a10c2794b754a5d452c3b134a59a337bbed30875bbf1861261deca`.
+The imported reader was `sha256:e3797909393ad7cac9586ca17b77ae4113892991991a95becfc40f1a243a61bb`.
+
+All eight billing checks passed in 261.06 seconds. Both restored instances
+retained invoice totals, decryption and exact document bytes across restart.
+Both rejected a missing attachment. The second rejected a document from
+the wrong generation. Times below start with the verified images loaded.
+
+| Round | Writer pause | First file | Usable billing | Restart checked |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3.28 s | 21.54 s | 45.27 s | 51.44 s |
+| 2 | 3.55 s | 20.75 s | 43.52 s | 50.08 s |
+
+- First capture `99690f8c-9250-4be5-a70e-9c20d711ce6e`,
+  primary `e07ed3b2042ddb59f92a30711df310115d5301f3ded90a81e2966e8552db35a5`,
+  external fixture `1ea0b727aac0ae7d41c4cff4c460e10394903d8dc85e6cf63fd48e9eaab17a89`,
+  destination `117831b5-69a8-4b27-b4bf-fb6911365722`.
+- Second capture `95a06774-45ff-4a0f-be8f-e90ea4ac7b9d`,
+  primary `5f7ebed9dd1ea83d52965d62d519e5cc1d69a6cf4124ac2518aa477d032ab877`,
+  external fixture `cade91e4185c6c93628e16fdfe2759f0cb88eab959e9834c190c5dc2ac2128ce`,
+  destination `18ebc914-0cb3-4257-9bc4-64c4c700813d`.
