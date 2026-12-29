@@ -83,7 +83,7 @@ print(hashlib.sha256(original.content).hexdigest())
 """
 
 
-def _boot(lab: Lab, key: str) -> tuple[str, str]:
+def _boot(lab: Lab, key: str, *, source: bool) -> tuple[str, str]:
     password = secrets.token_hex(24)
     db = lab.run(POSTGRES, "-e", "POSTGRES_PASSWORD=" + secrets.token_hex(24))
     lab.wait(db, *_DB_READY)
@@ -118,9 +118,13 @@ def _boot(lab: Lab, key: str) -> tuple[str, str]:
         "PAPERLESS_CACHE_BACKEND=django.core.cache.backends.locmem.LocMemCache",
         "--entrypoint",
         "sh",
-        command=("-ec", _SERVER),
+        command=("-ec", "exec sleep infinity" if source else _SERVER),
     )
-    lab.wait(app, *_READY, timeout=180)
+    if source:
+        # The only writer is the synchronous seed command. No HTTP intake, worker or inbox.
+        lab.exec(app, *_MANAGE, "migrate", "--noinput")
+    else:
+        lab.wait(app, *_READY, timeout=180)
     return db, app
 
 
@@ -153,11 +157,16 @@ def _check_zip(payload: bytes) -> None:
 
 def capture(lab: Lab, scope: str, key: str) -> bytes:
     assert scope == "paperless"
-    _, app = _boot(lab, key)
+    _, app = _boot(lab, key, source=True)
     script = f"text = {_ORIGINAL.decode()!r}\n" + _SEED
     lab.exec(app, *_MANAGE, "shell", "-v", "0", data=script.encode())
-    lab.exec(app, *_MANAGE, "document_index", "reindex", "--no-progress-bar")
-    _check_document(lab, app)
+    # Fail if a future image starts accepting submissions before export.
+    lab.exec(
+        app,
+        "python",
+        "-c",
+        "import socket; assert socket.socket().connect_ex(('127.0.0.1', 8000)) != 0",
+    )
     lab.cut()
     lab.exec(
         app,
@@ -177,7 +186,7 @@ def capture(lab: Lab, scope: str, key: str) -> bytes:
 def verify(lab: Lab, scope: str, key: str, payload: bytes) -> None:
     assert scope == "paperless"
     _check_zip(payload)
-    db, app = _boot(lab, key)
+    db, app = _boot(lab, key, source=False)
     lab.exec(app, "sh", "-ec", "umask 077; cat > ../export/cut.zip", data=payload)
     # The native importer rebuilds the search index from the restored documents.
     lab.exec(app, *_MANAGE, "document_importer", _ZIP, "--no-progress-bar")

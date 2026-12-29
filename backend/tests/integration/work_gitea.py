@@ -7,7 +7,8 @@ from hashlib import sha256
 from tests.integration.work_lab import Lab
 
 GITEA = "sha256:619803f3608fee9d3689e7747343f09ca341230a0c32122740802609b097fa3d"
-PINS = (GITEA,)
+NGINX = "sha256:144b24fd704def7924df78fac0fc838b95c576bdf332d36884b285eca2a010ad"
+PINS = (GITEA, NGINX)
 _URL = "http://127.0.0.1:3000"
 _READY = ("curl", "-fsS", _URL + "/api/healthz")
 _REPO = "/api/v1/repos/drill/project"
@@ -21,10 +22,11 @@ _KEYS = """
 """
 
 
-def _volumes(lab: Lab) -> tuple[str, tuple[str, ...]]:
+def _volumes(lab: Lab, site: str | None = None) -> tuple[str, tuple[str, ...]]:
     mounts = ("-v", lab.volume() + ":/data", "-v", lab.volume() + ":/data/gitea/packages")
     # The helper owns the loopback namespace and outlives the stopped writer.
-    helper = lab.run(GITEA, *mounts, "--entrypoint", "sleep", command=("infinity",))
+    release = ("-v", site + ":/release") if site else ()
+    helper = lab.run(GITEA, *mounts, *release, "--entrypoint", "sleep", command=("infinity",))
     return helper, mounts
 
 
@@ -116,7 +118,11 @@ def capture(lab: Lab, scope: str, key: str) -> bytes:
     binary = ("-H", "Content-Type: application/octet-stream", "--data-binary", "@-")
     upload = _LFS + sha256(content).hexdigest() + "/" + str(len(content))
     _request(lab, app, upload, "-X", "PUT", *binary, data=content)
-    for name, value in (("README.md", scope.encode()), ("work.bin", pointer)):
+    for name, value in (
+        ("README.md", scope.encode()),
+        ("work.bin", pointer),
+        ("site/index.html", f"<title>{scope}</title>".encode()),
+    ):
         post(_REPO + "/contents/" + name, content=base64.b64encode(value).decode(), message=scope)
     post(_REPO + "/issues", title="Private work", body=scope)
     release = json.loads(post(_REPO + "/releases", tag_name="v1.0.0", target_commitish="main"))
@@ -164,10 +170,19 @@ def capture(lab: Lab, scope: str, key: str) -> bytes:
 
 def verify(lab: Lab, scope: str, key: str, payload: bytes) -> None:
     assert scope in ("gitea-docker", "gitea-nas")
-    helper, mounts = _volumes(lab)
+    site = lab.volume()
+    helper, mounts = _volumes(lab, site)
     lab.exec(helper, "tar", "-C", "/", "-xf", "-", data=payload)
     lab.exec(helper, "git", "clone", "/project.bundle", "/tmp/offline")
     assert lab.exec(helper, "cat", "/tmp/offline/README.md") == scope.encode()
+    # Serve only the committed release from the standalone bundle, before Gitea starts.
+    lab.exec(helper, "cp", "/tmp/offline/site/index.html", "/release/index.html")
+    web = lab.run(NGINX, "-v", site + ":/usr/share/nginx/html:ro")
+    lab.wait(helper, "curl", "-fsS", "http://127.0.0.1/")
+    assert (
+        lab.exec(helper, "curl", "-fsS", "http://127.0.0.1/") == f"<title>{scope}</title>".encode()
+    )
+    lab.stop(web)
     assert (
         lab.exec(
             helper,

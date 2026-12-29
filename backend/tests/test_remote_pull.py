@@ -224,6 +224,8 @@ def test_worker_and_console_bind_receipts_to_the_same_instance(pull):
         assert len(replies) == 1
         (changed,) = summaries.list_targets(observation=None)
         assert changed.latest_verified_at is None
+        assert changed.latest_attempt is None
+        assert changed.consecutive_failures == 0
 
 
 def test_web_scheduler_cannot_claim_a_pull_job(pull):
@@ -237,3 +239,28 @@ def test_web_scheduler_cannot_claim_a_pull_job(pull):
         assert not scheduled_tick_with_session(db, worker.job_id)["started"]
         assert not db.query(Run).count()
         assert not replies
+
+
+def test_failed_receive_stays_with_its_source(pull, monkeypatch):
+    from app.services.protection import ProtectionSummaryService
+
+    worker, _ = pull
+
+    def unavailable(self, capture):
+        raise TimeoutError
+
+    monkeypatch.setattr(Endpoint, "receive", unavailable)
+    assert worker.tick() is None
+    with Session(worker.engine) as db:
+        service = ProtectionSummaryService(db)
+        (summary,) = service.list_targets(observation=None)
+        assert summary.consecutive_failures == 1
+        assert summary.latest_attempt.message == "Remote backup unconfirmed"
+        target = db.get(Target, worker.target_id)
+        target.plugin_config_json = worker.source.model_copy(
+            update={"version": "other"}
+        ).model_dump_json()
+        db.commit()
+        (changed,) = service.list_targets(observation=None)
+        assert changed.latest_attempt is None
+        assert changed.consecutive_failures == 0

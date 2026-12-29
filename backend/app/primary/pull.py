@@ -115,6 +115,12 @@ class Pull:
             run=Run(job_id=self.job_id, status="running"),
             target_id=self.target_id,
             status="running",
+            source_identity_json=json.dumps(
+                {
+                    "source": self.source.model_dump(mode="json"),
+                    "repository": self.store.repository_id,
+                }
+            ),
         )
         db.add(row)
         db.commit()
@@ -178,12 +184,6 @@ class Pull:
         # Persist before staging, so a killed worker can reclaim its own scratch.
         row.generation_id = str(capture)
         row.sha256 = manifest.digest
-        row.source_identity_json = json.dumps(
-            {
-                "source": self.source.model_dump(mode="json"),
-                "repository": self.store.repository_id,
-            }
-        )
         db.commit()
         with staging(
             self.scratch,

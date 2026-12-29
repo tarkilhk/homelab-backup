@@ -115,6 +115,14 @@ def _next_fire(job: Job, *, after: datetime, tz: ZoneInfo) -> datetime | None:
     )
 
 
+def _same_source(row: TargetRun, source: Source) -> bool:
+    try:
+        identity = json.loads(row.source_identity_json or "{}")
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(identity, dict) and identity.get("source") == source.model_dump(mode="json")
+
+
 def _export_time(
     attempt: TargetRun, now: datetime, *, billing: bool, source: Source | None
 ) -> datetime | None:
@@ -400,6 +408,8 @@ class ProtectionSummaryService:
         source = Source.binding(target.plugin_name, target.plugin_config_json)
         encrypted = billing or source is not None
         attempts = self._attempts(int(target.id))
+        if source is not None:
+            attempts = [row for row in attempts if _same_source(row, source)]
         # A busy retry must not hide the failure which prompted it. The
         # latest successful retry is authoritative for a recovered run.
         priority = {"success": 3, "failed": 2, "running": 1, "skipped": 0}

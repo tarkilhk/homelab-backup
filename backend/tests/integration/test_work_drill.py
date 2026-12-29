@@ -27,8 +27,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("generation", (1, 2))
 @pytest.mark.parametrize("scope", SCOPES)
-def test_detached_work_recovery(tmp_path: Path, scope: str) -> None:
+def test_detached_work_recovery(tmp_path: Path, scope: str, generation: int) -> None:
     service = scope.split("-")[0]
     recipe = work_recipe(scope)
     key = secrets.token_hex(16)
@@ -98,6 +99,7 @@ def test_detached_work_recovery(tmp_path: Path, scope: str) -> None:
         engine.dispose()
     print(
         scope,
+        generation,
         sid,
         manifest.cut_time.isoformat(),
         len(payload),
