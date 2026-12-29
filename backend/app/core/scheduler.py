@@ -607,7 +607,12 @@ def _execute_job_for_target(db: Session, job: JobModel, run: RunModel, target_id
     return _perform_target_run(db, job, run, target_id=target_id)
 
 
-def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
+def scheduled_tick_with_session(
+    db: Session,
+    job_id: int,
+    *,
+    billing_runner: Callable[[Session, RunModel, int], dict] | None = None,
+) -> dict:
     """Execute scheduler tick for a job using an existing DB session.
 
     Returns the summary dict from run_job_for_tag: {started: bool, results: [...]}.
@@ -641,6 +646,8 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
             worker_run = worker_db.get(RunModel, run_id)
             if worker_job is None or worker_run is None:
                 raise RuntimeError("Scheduled run context no longer exists")
+            if billing_runner is not None:
+                return billing_runner(worker_db, worker_run, target_id)
             result = _perform_target_run(
                 worker_db,
                 worker_job,
@@ -659,6 +666,7 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
         tag_id=job.tag_id,
         runner=run_target,
         max_concurrency=5,
+        max_retries=0 if billing_runner is not None else 1,
         no_overlap=True,
         on_started=start_run,
     )

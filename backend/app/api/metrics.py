@@ -10,10 +10,14 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session
-from app.models import MaintenanceJob, MaintenanceRun
+from app.models import MaintenanceJob, MaintenanceRun, Target, TargetRun
 from app.schemas.protection import TargetProtectionSummary
 from app.services.protection import ProtectionSummaryService
-from app.services.storage import effective_observation_status, load_observation
+from app.services.storage import (
+    effective_observation_status,
+    load_observation,
+    observation_state_path,
+)
 
 router = APIRouter(tags=["metrics"])
 
@@ -44,6 +48,38 @@ def _extract_failed_count(result_json: str | None) -> int | None:
     if type(raw) is int and raw >= 0:
         return raw
     return None
+
+
+def _pilot_metrics(db: Session) -> list[str]:
+    heartbeat = observation_state_path().with_name("scheduler.heartbeat")
+    try:
+        last_seen = heartbeat.stat().st_mtime
+    except OSError:
+        last_seen = 0.0
+    row = (
+        db.query(TargetRun)
+        .join(Target)
+        .filter(
+            Target.plugin_name == "invoiceninja_composite",
+            Target.archived_at.is_(None),
+            TargetRun.status == "success",
+            TargetRun.expired_at.is_(None),
+        )
+        .order_by(TargetRun.id.desc())
+        .first()
+    )
+    cut = 0.0
+    if row and row.source_identity_json:
+        try:
+            cut = datetime.fromisoformat(json.loads(row.source_identity_json)["cut"]).timestamp()
+        except (TypeError, KeyError, ValueError, OSError, OverflowError):
+            pass
+    return [
+        "# TYPE homelab_backup_scheduler_heartbeat_timestamp_seconds gauge",
+        f"homelab_backup_scheduler_heartbeat_timestamp_seconds {last_seen:.6f}",
+        "# TYPE homelab_backup_billing_verified_cut_timestamp_seconds gauge",
+        f"homelab_backup_billing_verified_cut_timestamp_seconds {cut:.6f}",
+    ]
 
 
 @router.get("/metrics", response_class=PlainTextResponse)
@@ -249,4 +285,5 @@ def metrics(db: Session = Depends(get_session)) -> str:
             f"homelab_backup_maintenance_last_run_failed_items{{{job_labels}}} {failed_count}"
         )
 
+    lines.extend(_pilot_metrics(db))
     return "\n".join(lines) + "\n"
