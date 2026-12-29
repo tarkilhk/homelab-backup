@@ -1,11 +1,12 @@
 # 025 · One console, local backup execution
 
-**Milestones 1–3 complete in isolation · 30 December 2026.** [Audit and measurements](025-audit.md)
+**Milestones 1–4 complete in isolation · 30 December 2026.** [Audit and measurements](025-audit.md)
 select `078d970` for development and restic for the isolated billing pilot.
 [The isolated billing pilot](#milestone-2--isolated-billing-evidence) passed.
 The [operator console](#milestone-3--operator-console) passed desktop and
-phone exercises. One existing backend timing test passed only in isolation.
-Paused before NAS and DMZ capture. No job is ready to move.
+phone exercises. The [remote capture drills](#milestone-4--remote-capture-in-isolation)
+recovered four service fixtures. Paused before work-service expansion.
+No job is ready to move.
 Keep both installations, their schedules and Proxmox protection running.
 This plan authorizes no live access, deployment, downtime or deletion.
 
@@ -517,3 +518,203 @@ inspected, scheduled, migrated, restored or deleted. No deployment, manual
 CI or Ansible operation took place. Next is milestone 4, isolated NAS and
 DMZ capture, with interruption and writer-resumption checks. No remote
 execution or work-service handover has been approved by this evidence.
+
+## Milestone 4 — remote capture in isolation
+
+**Decision.** Keep the schedule on Docker for the experiment. Start a fixed
+export on demand over restricted SSH. A central failure costs scheduled
+captures until that worker returns. A remote scheduler would change this
+tradeoff but would add another job owner. No service has been moved. Its
+loss budget and the permitted route must be checked before handover.
+
+[The worker](../backend/app/primary/pull.py) uses the existing job records,
+a local lease, private staging and restic. The [loopback fixture](../backend/tests/integration/test_remote_ssh.py)
+supplies a separate pinned host key and client identity per source. The only
+request value is a fresh UUID. OpenSSH forces a fixed command without a TTY
+or forwarding. A private namespace exposes the test reader code, the pinned
+service roots or PG client image and socket, and writer control where needed.
+The remote helper cannot mount the repository or see the client's private
+keys. No web route, general Docker socket, broker or new daemon was added
+to the application. The disposable SSH server runs only during the tests.
+
+The [export](../backend/app/primary/exporter.py) is a canonical header
+of at most 4 KiB followed by exact bytes, bounded at 128 MiB. It is buffered
+in memory on each end. The SSH command has a 60 s deadline. A wrong host,
+release, source, request ID, size, hash, exit status or UTC cut outside the
+request window fails closed. This assumes synchronised clocks. PostgreSQL
+uses the pre-dump time as a conservative lower bound. The worker persists
+intent before staging. Only readback of the selected, encrypted manifest,
+sidecar and full payload earns success. Lost replies trigger a lookup of the
+exact generation and digest before contacting the source again. A missing
+point permits a new cut. A partial, ambiguous or changed point blocks it.
+
+### Failure tests and limits
+
+- Cal.com uses an online PG18 custom dump. The other fixtures combine
+  SQLite and files. A database-only export could split a record from its
+  attachment, package or audio. The [guard](../backend/app/primary/barrier.py)
+  holds an exclusive local file lock for at most five seconds under normal
+  host scheduling. Each cooperating writer holds the shared lock during a
+  complete update. The guard checks a prior and subsequent heartbeat with
+  two-second readiness limits. No bytes leave before the fresh pulse.
+- Killed the helper and SSH client separately. A closed pipe or expired
+  deadline releases the lock locally. A dead writer left a persistent
+  `resume-required.prom` alarm, blocked another pause and earned no
+  snapshot. Promtool simulated a missed deadline on the DMZ while the
+  NAS recovered. The rule fired on the first five-minute evaluation after
+  expiry and cleared on removal. Actual collector permissions, labels,
+  availability and delivery away from Docker remain untested.
+- Killed the central scheduler mid-pause. The writer recovered and no
+  remote job ran over a missed interval. The next central tick closed the
+  abandoned attempt and succeeded. Separate tests rejected a truncated
+  stream with a clean SSH exit and complete bytes with a failed exit.
+- **Applicability.** The cooperative lock is a fixture technique. None
+  of these third-party applications has been shown to honour it. A real
+  job still needs a proven consistent native export or control of every
+  actual writer, including background jobs, and a measured pause budget.
+  Device and inode checks bind the lab's mounts, database or socket for
+  the life of the fixture. They cannot identify the intended live instance
+  across upgrades. Production versions, approved SSH routes, NAS permissions,
+  sizes, key custody and full application restores remain open.
+
+### Review and repair for milestone 4
+
+**Standards.** Three findings. The highest priority was bypassing the
+test-only recovery dispatcher. Detached recovery now uses
+[RestoreService](../backend/tests/restore_lab.py) with a new in-memory
+catalog, a fixture-bound destination and negative checks for wrong IDs
+and services. Restricted the source socket after seeding to the read-only
+exporter role. Shared interrupted-run handling preserves finished children.
+A new regression test first reproduced the overwritten success. The reviewer
+cleared the dispatch fix on recheck.
+
+**Spec.** Three findings. The highest priority was accepting a different
+valid source under the same label. The forced command now checks the pinned
+roots and database or socket and reports its own fixture version. Limited
+Speakr mounts to instance and uploads. The socket restriction also addresses
+this review's access finding. A cooperating writer now changes the WAV and
+SQLite reference in separate writes under the lock. The test compares
+the restored WAV to the cut and observes subsequent writes. Source swap,
+administrator login and missing real mutations all failed the new tests
+before repair. The reviewer cleared source binding on recheck.
+
+### Reproduce the isolated checks
+
+From backend on a disposable Linux development host with OpenSSH, bubblewrap
+and the pinned local PG18.7 image. The temporary image container was never
+started. The two PostgreSQL clusters used private sockets and no host port.
+Use distinct private directories for this extraction and the billing kit.
+
+```sh
+export DOCKER_HOST=unix:///run/user/$(id -u)/docker.sock
+d=$(mktemp -d /tmp/hb-pg18.XXXXXXXX)
+export HB_PG18_ROOT=$d/root
+mkdir -m700 "$HB_PG18_ROOT"
+id=$(docker create --pull=never --network=none --entrypoint=/bin/false sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5)
+docker export "$id" | tar -C "$HB_PG18_ROOT" --no-same-owner -xf -
+docker rm -v "$id"
+export PATH=/tmp/hb-promtool-MMa60Qpe:$PATH
+export HB_RESTIC_BINARY=/tmp/hb-tools/usr/bin/restic RUN_REMOTE_DRILL=1
+.venv/bin/pytest -q --tb=short tests/test_remote_nas.py
+.venv/bin/pytest -q --tb=short tests/test_remote_dmz.py
+.venv/bin/pytest -q --tb=short tests/test_remote_pull.py tests/test_remote_barrier.py tests/test_primary.py tests/test_pilot_monitoring.py tests/integration/test_remote_ssh.py -k 'not detached_service_recovery'
+.venv/bin/mypy --explicit-package-bases --follow-imports=silent app/primary/{pull,reader,worker}.py tests/{remote_dmz,restore_lab,test_remote_barrier}.py
+.venv/bin/pytest -q --tb=short tests/test_remote_pull.py tests/test_remote_barrier.py tests/test_primary.py tests/test_remote_dmz.py tests/integration/test_remote_ssh.py -k 'not detached_service_recovery'
+.venv/bin/pytest -q --tb=short -s tests/integration/test_remote_ssh.py -k detached_service_recovery
+unset RUN_REMOTE_DRILL HB_PG18_ROOT HB_RESTIC_BINARY
+```
+
+The NAS and DMZ fixture suites passed 8 and 7 cases. The first focused
+run passed 56 in 67.93 s, including the external rules. From
+`deploy/monitoring`, `/tmp/hb-promtool-MMa60Qpe/promtool test rules pilot.test.yml`
+also passed independently. After review, focused mypy passed and the changed
+tests passed 65 in 69.27 s. Both focused runs excluded the four recovery
+cases below. These totals overlap.
+
+### Detached remote recovery
+
+**4 passed in 77.79 s on `98721b1`.** Each real restic commit lost its
+reply. Each first attempt stayed failed. With the source endpoint disabled,
+the next tick found and verified exactly one snapshot. The test then removed
+the SSH host, source, scratch and SQLite catalog. The [offline reader](../backend/app/primary/reader.py)
+reopened the repository with its key, identity and retained selection
+(source, snapshot and manifest digest). Each clean test destination verified
+the recovered data. The remote checks used the reader library from the
+backend environment. The packaged reader CLI remains billing-only.
+
+| Fixture | Payload bytes | Evidence after recovery |
+| --- | ---: | --- |
+| NAS Vaultwarden | 39,165 | Note, linked attachment and Send bytes, existing staging validation |
+| NAS Gitea | 10,368 | Fresh Git clone, HEAD content and package consistent with SQLite and dump |
+| DMZ Speakr | 28,943 | Transcript, hash-matched recording and pending session with chunk, GPU lease excluded |
+| DMZ Cal.com | 3,087 | PostgreSQL 18.7 dump restored in a new 18.7 cluster, booking joined to event |
+
+These are deliberately small fixture schemas. No claim of full application
+recovery follows from any of these four checks. Snapshot IDs in table order:
+
+```text
+82fbd21058faf04c24617391af04b3441b37809baaefeb712b349609b77297ac
+a049791384a08b1066c14fd483a0a312346e9808137ad91dfa2c56646c209b94
+150a0acf0d75d4f8e8999ee2627200ead0ee1c3077729772895a9f7550d08a5c
+7db32a0b6a2eb2c230703505cfa9967a6691433aa295fb63b37082b4eb206cfb
+```
+
+### Shared billing recovery
+
+The billing job and remote captures now share the interrupted-run update
+and generation lookup. Repeated the [M2 commands](#disconnected-drill) once,
+with `d=$(mktemp -d /tmp/hb-pull.XXXXXXXX)`. The network-isolated rootless
+daemon started with zero images and containers. The new kit digest was
+`9224cbc7b80285b95e4edf77915d992a45e6d429c2a007959e0fada89c3f41a9`.
+Reader `sha256:2e1e14c8fd552abe963e99ba16a0336bffd13dfb8a1c12528f5caad924e89a1c`.
+
+**6 passed in 205.34 s.** Two scheduled captures of 489,885 bytes each
+survived source removal, offline extraction and application restart in
+different destinations. Wrong keys, missing documents and a swapped
+document were rejected. Timing excludes kit preparation as in M2.
+
+| Source cut UTC | Writer pause | Scheduled run | Document available | Billing usable | Restart checked |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-29 21:08:47 | 3.17 s | 17.11 s | 13.85 s | 44.21 s | 51.10 s |
+| 2026-12-29 21:09:06 | 3.20 s | 17.73 s | 11.64 s | 41.34 s | 47.41 s |
+
+Snapshots `deeee50f707d607eaeba14619b09562231d509abd240520ffb60d5aea6033525`
+and `06286ce800cbfa304786023550c5d5453da6ca819de2e33cb3c6712de3722cf8`.
+The M2 cleanup queries found zero containers, volumes and custom networks.
+Stopped the temporary daemon and removed its data, kit and the separate
+PG18 extraction. The local development reader build tag remains.
+
+### Repository checks for milestone 4
+
+- `backend/.venv/bin/python backend/scripts/check_version.py` returned 0.4.4.
+  From backend, `.venv/bin/mypy app && .venv/bin/black --check app tests && .venv/bin/isort --check-only app tests`
+  passed with 121 type-checked and 236 formatted files.
+- From frontend, `npm run lint && npm test -- --run && npm run build`
+  passed with 87 tests in 12 files. The existing main chunk warning
+  remains at 615.16 kB minified and 187.17 kB gzip. The UI and routes were
+  unchanged. Reused the milestone 3 desktop and phone exercises.
+- Repeated the [M3 backend groups](#repository-checks-for-milestone-3)
+  with the same collection and byte comparison. To avoid the previously
+  observed timing failure, ran its single case before starting the three
+  groups and excluded it from the grouped invocation. It passed in 0.36 s.
+  The changed commands in the M3 script were as follows.
+
+```sh
+# Before pids=()
+case_id=tests/plugins/test_invoiceninja_plugin.py::test_restore_marker_request_is_cancelled_by_the_fixed_marker_deadline
+.venv/bin/pytest -q --tb=short "$case_id"
+# Inside the existing loop
+.venv/bin/pytest -q --tb=short --deselect="$case_id" --basetemp="$d/tmp$part" -o cache_dir="$d/cache$part" "${files[@]}" > "$d/tests$part.log" 2>&1 &
+```
+
+**1,909 collected, 1,870 passed, 39 skipped, zero failures** including
+the standalone case. Group 1 had 550 passes, 38 skips and one deselection
+in 199.41 s. Group 2 passed 407 in 136.69 s. Group 3 had 912 passes and
+one skip in 319.49 s. The opt-in SSH, PostgreSQL and billing evidence
+above is separate. Other skipped integrations are unproven by this run.
+
+**Boundary.** Paused before milestone 5. Next is work-service expansion
+with service-specific recovery checks, starting with Cal.com and both
+Gitea instances. Keep all existing jobs, Proxmox and historical coverage.
+No real job, route, schedule, repository or writer was touched. No live
+access, production restore, deployment, manual CI or Ansible was used.
