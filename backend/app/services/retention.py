@@ -407,12 +407,13 @@ def _plan_target(
         evidence = {c.id: inspect_copy(root, c, target) for c in copies}
     except (ValueError, OSError, TypeError):
         return hold("Check source, file, digest and sidecar")
+    if len({c.run_id for c in copies}) != len(copies):
+        return hold("Multiple successful attempts share a run")
     if len({c.artifact_path for c in copies}) != len(copies):
         return hold("Duplicate artifact reference")
     floor = list(dict.fromkeys(c.generation_id for c in copies))[:2]
     proven = max(
-        (c for c in copies if c.proven_at),
-        key=lambda c: _ensure_tz_aware(c.started_at),
+        (_ensure_tz_aware(c.proven_at) for c in copies if c.proven_at is not None),
         default=None,
     )
     keeps = set()
@@ -424,7 +425,7 @@ def _plan_target(
     for c in copies:
         if c.held:
             reason = "Explicit hold"
-        elif c is proven:
+        elif c.proven_at is not None and _ensure_tz_aware(c.proven_at) == proven:
             reason = "Latest restore proof"
         elif c.generation_id in floor:
             reason = "Two newest generations"

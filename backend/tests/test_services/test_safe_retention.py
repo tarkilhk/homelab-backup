@@ -294,3 +294,44 @@ def test_automatic_expiry_positive_control(
     old = db_session.get(TargetRun, old_id)
     assert Path(prior.artifact_path).exists()
     assert old.expired_at and not Path(old.artifact_path).exists()
+
+
+def test_most_recent_restore_proof_can_be_for_an_older_capture(store, db_session):
+    svc, add, _, _ = store
+    add(0)
+    add(8)
+    newer = add(12)
+    older = add(40)
+    newer.proven_at = NOW - timedelta(days=2)
+    older.proven_at = NOW
+    db_session.commit()
+    result = svc.apply_all()
+    assert not older.expired_at and Path(older.artifact_path).exists()
+    assert result["delete_count"] == 1
+    assert newer.expired_at
+
+
+def test_only_readable_generation_survives_two_newer_damaged_copies(store):
+    svc, add, _, _ = store
+    newest = add(0)
+    second = add(1)
+    sole = add(10)
+    Path(newest.artifact_path).unlink()
+    Path(second.artifact_path).write_bytes(b"x" * second.artifact_bytes)
+    before = Path(sole.artifact_path).read_bytes()
+    assert svc.apply_all()["delete_count"] == 0
+    assert Path(sole.artifact_path).read_bytes() == before
+    assert not sole.expired_at and not sole.deletion_intent
+
+
+def test_successful_retries_of_one_run_do_not_displace_previous_generation(store, db_session):
+    svc, add, _, _ = store
+    newest = add(0)
+    retry = add(0)
+    previous = add(14)
+    # Import a contradictory ledger like an interrupted attempt. The two
+    # rows have distinct file and generation IDs but one scheduled occurrence.
+    retry.run_id = newest.run_id
+    db_session.commit()
+    assert svc.apply_all()["delete_count"] == 0
+    assert Path(previous.artifact_path).exists()
