@@ -7,7 +7,7 @@ Pluggable backup orchestrator for homelab services. Define targets (Pi-hole, dat
 - Pluggable architecture: add new backup plugins easily
 - React/Vite frontend for managing targets, jobs, and runs
 - Maintenance job scheduling and execution history tracking
-- Retention cleanup with configurable policies
+- Configurable retention policies with expiry suspended
 - Dashboard protection summary and matching target-level Prometheus metrics
 
 ## Deployment (Docker Compose)
@@ -125,8 +125,9 @@ metadata are not exposed in the UI. When database history is available, restore
 also verifies the recorded artifact size and SHA-256 digest before invoking a
 destination plugin.
 
-Retention cleanup must be previewed and explicitly confirmed. A filesystem
-deletion failure preserves the database record so the failure remains visible.
+**Retention cleanup is suspended.** Manual and automatic cleanup preserve all
+artifacts, sidecars and history. Saved policies have no effect on expiry.
+Capture continues, so monitor free space until safe deletion is restored.
 
 Restore support is plugin-specific. Cal.com, PostgreSQL, WordPress, Jellyfin,
 Pi-hole, Vaultwarden, and the Servarr plugins have automatic workflows with

@@ -87,7 +87,12 @@ class GroupService:
         self.db.commit()
 
         # Best-effort: delete the associated tag if it exists and is not referenced by jobs or target auto-tags
-        if auto_tag is not None:
+        if (
+            auto_tag is not None
+            and not auto_tag.jobs
+            and not auto_tag.target_tags
+            and not auto_tag.group_tags
+        ):
             from sqlalchemy.exc import IntegrityError
 
             try:

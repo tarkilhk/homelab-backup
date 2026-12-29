@@ -59,6 +59,7 @@ class MaintenanceJob(BaseModel):
 class MaintenanceRunResult(BaseModel):
     """Parsed result_json from MaintenanceRun."""
 
+    suspension_reason: str | None = None
     targets_processed: Optional[int] = Field(
         None, description="Number of distinct targets processed"
     )
@@ -75,7 +76,7 @@ class MaintenanceRun(BaseModel):
     maintenance_job_id: int = Field(..., description="ID of the associated MaintenanceJob")
     started_at: datetime = Field(..., description="Start timestamp")
     finished_at: Optional[datetime] = Field(None, description="Finish timestamp")
-    status: str = Field(..., description="Run status (running, success, failed)")
+    status: str = Field(..., description="Run status (running, success, failed, skipped)")
     message: Optional[str] = Field(None, description="Status message")
     result: Optional[MaintenanceRunResult] = Field(None, description="Parsed execution results")
     job: Optional[MaintenanceJob] = Field(

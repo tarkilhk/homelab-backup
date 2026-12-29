@@ -19,6 +19,7 @@ from app.schemas import (
     TargetUpdate,
 )
 from app.services import TagService, TargetService
+from app.services.targets import TargetDeletionConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +78,8 @@ def delete_target(target_id: int, db: Session = Depends(get_session)) -> None:
         if str(exc).strip("'") == "target_not_found":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
         raise
+    except TargetDeletionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     return None
 
 

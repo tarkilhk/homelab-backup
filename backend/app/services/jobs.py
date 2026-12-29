@@ -23,6 +23,10 @@ from app.schemas import UpcomingJob
 from app.schemas.settings import normalize_retention_policy_json
 
 
+class JobDeletionConflictError(RuntimeError):
+    """Raised when deleting a job is refused because linked run history exists."""
+
+
 class JobService:
     """Business logic for Jobs.
 
@@ -135,56 +139,27 @@ class JobService:
         job = self.db.get(JobModel, job_id)
         if job is None:
             raise KeyError("job_not_found")
-        # Preserve historical runs by reassigning them to a sentinel job under a
-        # dedicated hidden 'archived' tag. Create it lazily if missing.
-        archived_tag = self.db.query(TagModel).filter(TagModel.slug == "archived").first()
-        if archived_tag is None:
-            archived_tag = TagModel(display_name="Archived")
-            self.db.add(archived_tag)
-            self.db.commit()
-            self.db.refresh(archived_tag)
-        sentinel = (
-            self.db.query(JobModel)
-            .filter(
-                JobModel.tag_id == archived_tag.id,
-                JobModel.enabled.is_(False),
-                JobModel.schedule_cron == "0 0 1 1 *",
-                JobModel.name.in_(["N/A"]),
-            )
-            .first()
+        has_history = (
+            self.db.query(RunModel.id).filter(RunModel.job_id == job.id).first() is not None
         )
-        if sentinel is None:
-            # Create a new sentinel with the preferred display name
-            sentinel = JobModel(
-                tag_id=archived_tag.id, name="N/A", schedule_cron="0 0 1 1 *", enabled=False
+        if has_history:
+            raise JobDeletionConflictError(
+                "Cannot delete job with linked run history; job deletion with history is "
+                "temporarily disabled to preserve backup history"
             )
-            self.db.add(sentinel)
-            self.db.commit()
-            self.db.refresh(sentinel)
-        else:
-            # Migrate older sentinel name to the new display value for consistency
-            if sentinel.name != "N/A":
-                sentinel.name = "N/A"
-                self.db.add(sentinel)
-                self.db.commit()
-                self.db.refresh(sentinel)
-        # Reassign runs to sentinel before deleting the job
-        self.db.query(RunModel).filter(RunModel.job_id == job.id).update(
-            {RunModel.job_id: sentinel.id}, synchronize_session="fetch"
-        )
+
+        deleted_job_id = int(job.id)
+        self.db.delete(job)
         self.db.commit()
 
-        # Remove from scheduler before deleting
+        # Remove from scheduler after deletion is committed
         try:
             from app.core.scheduler import remove_job
 
-            remove_job(job.id)
+            remove_job(deleted_job_id)
         except Exception:
             # Log but don't fail the delete if scheduler update fails
             pass
-
-        self.db.delete(job)
-        self.db.commit()
 
     # Domain logic
     def upcoming(self, *, limit: int = 10, tz_name: str = "Asia/Singapore") -> List[UpcomingJob]:

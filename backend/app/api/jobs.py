@@ -11,6 +11,7 @@ from app.models import Job as JobModel
 from app.models import Run as RunModel
 from app.schemas import Job, JobCreate, JobUpdate, Run, UpcomingJob
 from app.services import JobService, RunService
+from app.services.jobs import JobDeletionConflictError
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 logger = logging.getLogger(__name__)
@@ -74,6 +75,8 @@ def delete_job(job_id: int, db: Session = Depends(get_session)) -> None:
         if str(exc).strip("'") == "job_not_found":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
         raise
+    except JobDeletionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     return None
 
 

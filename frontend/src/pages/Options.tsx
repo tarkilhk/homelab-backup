@@ -7,21 +7,10 @@ import { cn } from '../lib/cn'
 import { api, type RetentionPolicy, type RetentionRule } from '../api/client'
 import { Button } from '../components/ui/button'
 import { toast } from 'sonner'
-import { Palette, Archive, Play } from 'lucide-react'
-import { useConfirm } from '../components/confirm-context'
-
-function normalizePolicyJson(value: string | null | undefined): string | null {
-  if (!value) return null
-  try {
-    return JSON.stringify(JSON.parse(value))
-  } catch {
-    return value
-  }
-}
+import { Palette, Archive, TriangleAlert } from 'lucide-react'
 
 export default function OptionsPage() {
   const qc = useQueryClient()
-  const confirm = useConfirm()
   const [theme, setTheme] = useState<ThemeMode>('system')
   const [accentLightHex, setAccentLightHex] = useState<string>('#7c3aed')
   const [accentDarkHex, setAccentDarkHex] = useState<string>('#7c3aed')
@@ -75,9 +64,6 @@ export default function OptionsPage() {
     return JSON.stringify({ rules })
   }
 
-  const retentionIsDirty = normalizePolicyJson(buildRetentionPolicyJson())
-    !== normalizePolicyJson(settings?.global_retention_policy_json)
-
   // Save settings mutation
   const saveSettingsMut = useMutation({
     mutationFn: () => api.updateSettings({ global_retention_policy_json: buildRetentionPolicyJson() }),
@@ -87,39 +73,6 @@ export default function OptionsPage() {
     },
     onError: (err) => {
       toast.error(`Failed to save settings: ${(err as Error).message}`)
-    },
-  })
-
-  // Run retention cleanup mutation
-  const runCleanupMut = useMutation({
-    mutationFn: () => api.runRetention(true),
-    onSuccess: () => {
-      toast.success('Retention cleanup completed')
-      qc.invalidateQueries({ queryKey: ['settings'] })
-    },
-    onError: (err) => {
-      toast.error(`Failed to run cleanup: ${(err as Error).message}`)
-    },
-  })
-
-  const previewCleanupMut = useMutation({
-    mutationFn: () => api.previewRetention(),
-    onSuccess: async (preview) => {
-      if (preview.delete_count === 0) {
-        toast.info('Nothing would be deleted by the current retention policy')
-        return
-      }
-      const accepted = await confirm({
-        title: 'Confirm retention cleanup',
-        description: `The saved policy will keep ${preview.keep_count} backups and permanently delete ${preview.delete_count} backups. Review the count before continuing.`,
-        confirmText: `Delete ${preview.delete_count} backups`,
-        cancelText: 'Cancel',
-        variant: 'danger',
-      })
-      if (accepted) runCleanupMut.mutate()
-    },
-    onError: (err) => {
-      toast.error(`Failed to preview cleanup: ${(err as Error).message}`)
     },
   })
 
@@ -387,12 +340,21 @@ export default function OptionsPage() {
           </div>
           <div>
             <h2 id="data-heading" className="text-lg font-semibold tracking-tight">Data Management</h2>
-            <p className="text-sm text-muted-foreground">Configure how your backups are stored and cleaned up</p>
+            <p className="text-sm text-muted-foreground">Set how long you want to keep backups</p>
           </div>
         </div>
 
         {/* Retention Policy */}
-        <AppCard title="Backup Retention" description="Automatically clean up old backups to save disk space">
+        <AppCard title="Backup Retention">
+          <div role="note" className="mb-5 flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
+            <TriangleAlert aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <div>
+              <p className="font-semibold">Cleanup is suspended to protect existing backups.</p>
+              <p className="mt-1">
+                Backups continue, so storage may fill. Monitor free space. Saving a policy here does not resume deletion.
+              </p>
+            </div>
+          </div>
           {settingsLoading ? (
             <div className="text-sm text-muted-foreground">Loading...</div>
           ) : (
@@ -410,20 +372,8 @@ export default function OptionsPage() {
                     <div className="w-11 h-6 bg-muted rounded-full peer peer-checked:bg-accent transition-colors"></div>
                     <div className="absolute left-0.5 top-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform peer-checked:translate-x-5"></div>
                   </div>
-                  <span className="text-sm font-medium group-hover:text-foreground transition-colors">Enable retention cleanup</span>
+                  <span className="text-sm font-medium group-hover:text-foreground transition-colors">Configure a retention policy</span>
                 </label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={previewCleanupMut.isPending || runCleanupMut.isPending || !retentionEnabled || retentionIsDirty}
-                  onClick={() => previewCleanupMut.mutate()}
-                  className="inline-flex items-center gap-2"
-                  title={retentionIsDirty ? 'Save retention settings before running cleanup' : 'Preview cleanup job'}
-                >
-                  <Play className="h-4 w-4" />
-                  {previewCleanupMut.isPending ? 'Previewing...' : runCleanupMut.isPending ? 'Running...' : 'Run Cleanup'}
-                </Button>
               </div>
 
               {retentionEnabled && (
@@ -499,7 +449,7 @@ export default function OptionsPage() {
                     <svg className="h-4 w-4 text-accent" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                       <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                     </svg>
-                    Retention Summary
+                    Policy Summary
                   </p>
                   <p className="text-muted-foreground mt-2 leading-relaxed">
                     {dailyWindow > 0 && <span className="inline-flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-blue-400"></span> {dailyWindow} daily backups</span>}
@@ -510,7 +460,7 @@ export default function OptionsPage() {
                     {dailyWindow === 0 && weeklyWindow === 0 && monthlyWindow === 0 && 'No retention rules configured — all backups will be kept.'}
                   </p>
                   <p className="text-muted-foreground mt-2 text-xs">
-                    A backup can satisfy multiple tiers. Cleanup runs after each backup and nightly at 3 AM.
+                    A backup can satisfy multiple tiers.
                   </p>
                 </div>
               )}

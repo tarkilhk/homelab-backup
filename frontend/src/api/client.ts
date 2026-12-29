@@ -172,6 +172,7 @@ export type SettingsUpdate = {
 }
 
 export type RetentionPreviewResult = {
+  suspension_reason: string
   targets_processed?: number
   keep_count: number
   delete_count: number
@@ -196,6 +197,7 @@ export type MaintenanceJob = {
 }
 
 export type MaintenanceRunResult = {
+  suspension_reason?: string
   targets_processed?: number
   deleted_count?: number
   kept_count?: number

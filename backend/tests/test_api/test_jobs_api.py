@@ -10,6 +10,11 @@ from sqlalchemy.orm import Session
 
 from app.core.plugins.base import BackupContext, BackupPlugin, RestoreContext
 from app.core.plugins.sidecar import write_backup_sidecar
+from app.models import Job as JobModel
+from app.models import Run as RunModel
+from app.models import Tag as TagModel
+from app.models import TargetRun as TargetRunModel
+from app.services import TargetService
 
 
 def wait_for_run_completion(
@@ -125,12 +130,42 @@ def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPat
     assert r.status_code == 200
     assert r.json()["id"] == run_id
 
-    # Delete job
+    # Deleting a job with linked run history must be temporarily refused (409)
     r = client.delete(f"/api/v1/jobs/{job_id}")
+    assert r.status_code == 409
+    assert r.json()["detail"]
+
+    # Job, run ownership, and target schedule ownership remain intact
+    r = client.get(f"/api/v1/jobs/{job_id}")
+    assert r.status_code == 200
+    assert r.json()["enabled"] is True
+
+    r = client.get(f"/api/v1/runs/{run_id}")
+    assert r.status_code == 200
+    assert r.json()["job_id"] == job_id
+
+    r = client.get(f"/api/v1/targets/{target_id}/schedules")
+    assert r.status_code == 200
+    assert r.json() == ["Nightly Backup"]
+
+    # Deleting a job without history still succeeds (204)
+    r = client.post(
+        "/api/v1/jobs/",
+        json={
+            "tag_id": tag_id,
+            "name": "Unused Job",
+            "schedule_cron": "0 4 * * *",
+            "enabled": True,
+        },
+    )
+    assert r.status_code == 201
+    clean_job_id = r.json()["id"]
+
+    r = client.delete(f"/api/v1/jobs/{clean_job_id}")
     assert r.status_code == 204
 
     # 404 after delete
-    r = client.get(f"/api/v1/jobs/{job_id}")
+    r = client.get(f"/api/v1/jobs/{clean_job_id}")
     assert r.status_code == 404
 
 
@@ -191,3 +226,119 @@ def test_failure_triggers_email_notifier(client: TestClient, monkeypatch: object
     )
     assert run["status"] == "failed"
     assert sent["called"] == 1
+
+
+def test_delete_job_safeguards_with_and_without_history(
+    client: TestClient,
+    db_session_override: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    removed_job_ids: list[int] = []
+    monkeypatch.setattr(
+        "app.core.scheduler.remove_job",
+        lambda job_id: removed_job_ids.append(job_id) or True,
+    )
+
+    # Seed target via service so this safeguard test exercises the Jobs API
+    # independently of TargetCreate schema changes
+    target = TargetService(db_session_override).create(
+        name="History Target",
+        plugin_name="dummy",
+        plugin_config_json="{}",
+    )
+    target_id = target.id
+
+    r = client.get("/api/v1/tags/")
+    assert r.status_code == 200
+    tag_id = next(t["id"] for t in r.json() if t["display_name"] == "History Target")
+
+    # Create two enabled jobs on the target's tag
+    r = client.post(
+        "/api/v1/jobs/",
+        json={
+            "tag_id": tag_id,
+            "name": "Job With History",
+            "schedule_cron": "0 2 * * *",
+            "enabled": True,
+        },
+    )
+    assert r.status_code == 201
+    job_with_history_id = r.json()["id"]
+
+    r = client.post(
+        "/api/v1/jobs/",
+        json={
+            "tag_id": tag_id,
+            "name": "Job Without History",
+            "schedule_cron": "0 3 * * *",
+            "enabled": True,
+        },
+    )
+    assert r.status_code == 201
+    job_without_history_id = r.json()["id"]
+
+    # Seed linked run + target_run history for the first job
+    run = RunModel(job_id=job_with_history_id, status="success", operation="backup")
+    db_session_override.add(run)
+    db_session_override.commit()
+    db_session_override.refresh(run)
+
+    target_run = TargetRunModel(
+        run_id=run.id,
+        target_id=target_id,
+        status="success",
+        operation="backup",
+        artifact_path="/backups/history-target/2026-01-01/dump.bin",
+    )
+    db_session_override.add(target_run)
+    db_session_override.commit()
+    db_session_override.refresh(target_run)
+
+    # Deleting job WITH history returns 409 and preserves DB + scheduler ownership
+    r = client.delete(f"/api/v1/jobs/{job_with_history_id}")
+    assert r.status_code == 409
+    assert "history" in r.json()["detail"].lower()
+    assert removed_job_ids == []
+
+    r = client.get(f"/api/v1/jobs/{job_with_history_id}")
+    assert r.status_code == 200
+    assert r.json()["enabled"] is True
+
+    r = client.get(f"/api/v1/runs/{run.id}")
+    assert r.status_code == 200
+    assert r.json()["job_id"] == job_with_history_id
+
+    r = client.get(f"/api/v1/targets/{target_id}/schedules")
+    assert r.status_code == 200
+    assert r.json() == ["Job With History", "Job Without History"]
+
+    r = client.get("/api/v1/jobs/upcoming")
+    assert r.status_code == 200
+    assert any(item["job_id"] == job_with_history_id for item in r.json())
+
+    # No archive sentinel tag/job created
+    assert (
+        db_session_override.query(TagModel).filter(TagModel.slug == "archived").first() is None
+    )
+    assert db_session_override.query(JobModel).filter(JobModel.name == "N/A").first() is None
+
+    # Deleting job WITHOUT history succeeds (204), removes from scheduler, creates no sentinel
+    r = client.delete(f"/api/v1/jobs/{job_without_history_id}")
+    assert r.status_code == 204
+    assert removed_job_ids == [job_without_history_id]
+
+    r = client.get(f"/api/v1/jobs/{job_without_history_id}")
+    assert r.status_code == 404
+
+    r = client.get(f"/api/v1/targets/{target_id}/schedules")
+    assert r.status_code == 200
+    assert r.json() == ["Job With History"]
+
+    assert (
+        db_session_override.query(TagModel).filter(TagModel.slug == "archived").first() is None
+    )
+    assert db_session_override.query(JobModel).filter(JobModel.name == "N/A").first() is None
+
+    # Deleting unknown job still returns 404
+    r = client.delete("/api/v1/jobs/999999")
+    assert r.status_code == 404

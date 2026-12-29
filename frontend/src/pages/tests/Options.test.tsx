@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
-import { ConfirmProvider } from '../../components/ConfirmProvider'
 import OptionsPage from '../Options'
 
 const policy = JSON.stringify({
@@ -27,9 +26,7 @@ function renderPage() {
   })
   return render(
     <QueryClientProvider client={client}>
-      <ConfirmProvider>
-        <OptionsPage />
-      </ConfirmProvider>
+      <OptionsPage />
     </QueryClientProvider>,
   )
 }
@@ -46,37 +43,18 @@ describe('Options retention cleanup', () => {
         removeEventListener: vi.fn(),
       }),
     })
+    let savedPolicy = policy
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = input.toString()
-      if (url.endsWith('/settings/') && !init?.method) {
-        return response({
-          id: 1,
-          global_retention_policy_json: policy,
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
+      if (input.toString() !== '/api/v1/settings/') return new Response('not found', { status: 404 })
+      if (init?.method === 'PUT') {
+        savedPolicy = JSON.parse(String(init.body)).global_retention_policy_json
       }
-      if (url.endsWith('/settings/retention/preview') && init?.method === 'POST') {
-        return response({
-          targets_processed: 2,
-          keep_count: 8,
-          delete_count: 2,
-          deleted_paths: ['/backups/a/old.tar', '/backups/b/old.tar'],
-          failed_count: 0,
-          failed_paths: [],
-        })
-      }
-      if (url.endsWith('/settings/retention/run?confirmed=true') && init?.method === 'POST') {
-        return response({
-          targets_processed: 2,
-          keep_count: 8,
-          delete_count: 2,
-          deleted_paths: ['/backups/a/old.tar', '/backups/b/old.tar'],
-          failed_count: 0,
-          failed_paths: [],
-        })
-      }
-      return new Response('not found', { status: 404 })
+      return response({
+        id: 1,
+        global_retention_policy_json: savedPolicy,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
     }))
   })
 
@@ -85,36 +63,32 @@ describe('Options retention cleanup', () => {
     vi.unstubAllGlobals()
   })
 
-  it('previews cleanup and requires confirmation before deletion', async () => {
+  it('warns that cleanup is suspended and storage may fill even with a saved policy', async () => {
     renderPage()
-    const runButton = await screen.findByRole('button', { name: 'Run Cleanup' })
+    await screen.findAllByRole('spinbutton')
 
-    fireEvent.click(runButton)
-
-    await screen.findByRole('dialog', { name: 'Confirm retention cleanup' })
-    expect(screen.getByText(/permanently delete 2 backups/i)).toBeInTheDocument()
-    expect(fetch).not.toHaveBeenCalledWith(
-      expect.stringContaining('/settings/retention/run'),
-      expect.anything(),
-    )
-
-    fireEvent.click(screen.getByRole('button', { name: 'Delete 2 backups' }))
-
-    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
-      '/api/v1/settings/retention/run?confirmed=true',
-      expect.objectContaining({ method: 'POST' }),
-    ))
+    const warning = screen.getByRole('note')
+    expect(warning).toHaveTextContent(/cleanup is suspended/i)
+    expect(warning).toHaveTextContent(/storage may fill/i)
+    expect(screen.queryByRole('button', { name: /cleanup/i })).not.toBeInTheDocument()
+    expect(screen.queryByText(/cleanup runs after each backup/i)).not.toBeInTheDocument()
+    expect(fetch).toHaveBeenCalledTimes(1)
   })
 
-  it('disables cleanup while displayed retention settings are unsaved', async () => {
+  it('saves a policy change without requesting a preview or cleanup', async () => {
     renderPage()
     const inputs = await screen.findAllByRole('spinbutton')
-    const runButton = screen.getByRole('button', { name: 'Run Cleanup' })
-
-    expect(runButton).toBeEnabled()
     fireEvent.change(inputs[0], { target: { value: '8' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Retention Settings' }))
 
-    expect(runButton).toBeDisabled()
-    expect(runButton).toHaveAttribute('title', 'Save retention settings before running cleanup')
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(3))
+    const updatedPolicy = JSON.parse(policy)
+    updatedPolicy.rules[0].window = 8
+    expect(fetch).toHaveBeenCalledWith('/api/v1/settings/', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ global_retention_policy_json: JSON.stringify(updatedPolicy) }),
+    }))
+    expect(vi.mocked(fetch).mock.calls.every(([url]) => url === '/api/v1/settings/')).toBe(true)
+    expect(screen.getByRole('note')).toHaveTextContent(/cleanup is suspended/i)
   })
 })

@@ -1,19 +1,27 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.db import Base
 from app.core.plugins.base import BackupContext, BackupPlugin, RestoreContext
 from app.core.plugins.sidecar import write_backup_sidecar
-from app.core.scheduler import _perform_target_run, scheduled_tick_with_session
+from app.core.scheduler import (
+    _perform_target_run,
+    nightly_retention_cleanup,
+    scheduled_dispatch,
+    scheduled_tick_with_session,
+)
 from app.core.target_locks import get_target_operation_lock
-from app.domain.enums import RunStatus, TargetRunStatus
-from app.models import Job, Run, Tag, Target, TargetRun, TargetTag
+from app.domain.enums import MaintenanceJobType, RunStatus, TargetRunStatus
+from app.models import Job, MaintenanceJob, MaintenanceRun, Run, Tag, Target, TargetRun, TargetTag
 from app.services.jobs import _get_job_lock
 
 
@@ -39,6 +47,86 @@ class _ArtifactPlugin(BackupPlugin):
 
     async def get_status(self, context: BackupContext) -> dict[str, Any]:
         return {"status": "ready"}
+
+
+@pytest.mark.parametrize("entry", ["post_capture", "maintenance", "nightly"])
+def test_scheduler_respects_retention_suspension(
+    entry, db_session, tmp_path, monkeypatch, caplog
+) -> None:
+    """Use the real retention service against an otherwise expired backup."""
+    plugin = _ArtifactPlugin(tmp_path)
+    target = Target(
+        name="Billing", slug="billing", plugin_name=plugin.name, plugin_config_json="{}"
+    )
+    job = Job(
+        tag=Tag(display_name="invoices"),
+        name="Billing backup",
+        schedule_cron="0 2 * * *",
+        retention_policy_json='{"rules":[{"unit":"day","window":7,"keep":1}]}',
+    )
+    maintenance = MaintenanceJob(
+        key="retention_cleanup_nightly",
+        job_type=MaintenanceJobType.RETENTION_CLEANUP.value,
+        name="Nightly cleanup",
+        schedule_cron="0 3 * * *",
+    )
+    db_session.add_all([target, job, maintenance])
+    db_session.flush()
+    db_session.add(TargetTag(target_id=target.id, tag_id=job.tag_id, origin="DIRECT"))
+    old = tmp_path / "old.backup"
+    old.write_bytes(b"old invoice")
+    write_backup_sidecar(
+        str(old),
+        plugin,
+        BackupContext(
+            job_id=str(job.id),
+            target_id=str(target.id),
+            config={},
+            metadata={"target_slug": target.slug},
+        ),
+    )
+    sidecar = tmp_path / "old.backup.meta.json"
+    metadata = sidecar.read_bytes()
+    cut = datetime.now(timezone.utc) - timedelta(days=10)
+    history = TargetRun(
+        run=Run(job_id=job.id, status="success", started_at=cut),
+        target_id=target.id,
+        status="success",
+        started_at=cut,
+        artifact_path=str(old),
+    )
+    db_session.add(history)
+    db_session.commit()
+    history_id = history.id
+    monkeypatch.setattr("app.core.db.get_session", lambda: iter([db_session]))
+    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+
+    if entry == "post_capture":
+        with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
+            result = scheduled_tick_with_session(db_session, job.id)
+        assert result["results"][0]["status"] == TargetRunStatus.SUCCESS.value
+        assert (
+            db_session.query(Run).order_by(Run.id.desc()).first().status == RunStatus.SUCCESS.value
+        )
+        assert "suspended" in caplog.text.lower()
+    else:
+        if entry == "maintenance":
+            scheduled_dispatch("maintenance", maintenance.id)
+        else:
+            nightly_retention_cleanup()
+        run = db_session.query(MaintenanceRun).one()
+        assert run.status == RunStatus.SKIPPED.value
+        assert run.finished_at is not None
+        result = json.loads(run.result_json)
+        assert result["deleted_count"] == 0
+        assert result["suspension_reason"] == run.message
+        assert "suspended" in run.message.lower()
+        assert "storage" in run.message.lower()
+
+    db_session.expire_all()
+    assert db_session.get(TargetRun, history_id) is not None
+    assert old.read_bytes() == b"old invoice"
+    assert sidecar.read_bytes() == metadata
 
 
 def test_scheduled_multi_target_run_persists_every_result(

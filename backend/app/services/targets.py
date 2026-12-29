@@ -8,9 +8,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.plugins import loader as plugins_loader
-from app.models import Group, Job, Tag, Target, TargetTag, slugify
+from app.models import Group, Job, Tag, Target, TargetRun, TargetTag, slugify
 
 logger = logging.getLogger(__name__)
+
+
+class TargetDeletionConflictError(RuntimeError):
+    """Raised when deleting a target is refused because linked run history exists."""
 
 
 class TargetService:
@@ -180,6 +184,15 @@ class TargetService:
         target = self.db.get(Target, target_id)
         if target is None:
             raise KeyError("target_not_found")
+        has_history = (
+            self.db.query(TargetRun.id).filter(TargetRun.target_id == target.id).first()
+            is not None
+        )
+        if has_history:
+            raise TargetDeletionConflictError(
+                "Cannot delete target with linked run history; target deletion with history is "
+                "temporarily disabled to preserve backup history"
+            )
         self.db.delete(target)
         self.db.commit()
 

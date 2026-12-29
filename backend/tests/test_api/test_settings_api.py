@@ -162,7 +162,7 @@ class TestRetentionPreview:
         assert "keep_count" in data
         assert "delete_count" in data
         assert "deleted_paths" in data
-        assert "kept_paths" in data
+        assert "suspended" in data["suspension_reason"]
 
     def test_preview_all_without_pair(self, app_with_db):
         """The global cleanup flow can preview every eligible pair."""
@@ -172,7 +172,9 @@ class TestRetentionPreview:
         response = client.post("/settings/retention/preview")
 
         assert response.status_code == 200
-        assert response.json() == {
+        data = response.json()
+        assert "suspended" in data.pop("suspension_reason")
+        assert data == {
             "targets_processed": 0,
             "keep_count": 0,
             "delete_count": 0,
@@ -220,8 +222,8 @@ class TestRetentionRun:
         client = _test_client(app)
         response = client.post("/settings/retention/run?confirmed=true")
 
-        # Should succeed (even if no backups to clean)
-        assert response.status_code in [200, 500]  # 500 if no backups exist, 200 if successful
+        assert response.status_code == 200
+        assert "suspended" in response.json()["suspension_reason"]
 
         # Check that MaintenanceRun was created
         db = SessionLocal()
@@ -230,16 +232,23 @@ class TestRetentionRun:
             .filter(MaintenanceRunModel.maintenance_job_id == job_id)
             .all()
         )
-        db.close()
 
         # At least one run should exist
         assert len(runs) >= 1
         latest_run = runs[-1]
-        assert latest_run.status in [RunStatus.SUCCESS.value, RunStatus.FAILED.value]
-        assert latest_run.started_at is not None
+        assert latest_run.status == RunStatus.SKIPPED.value
+        assert latest_run.message == response.json()["suspension_reason"]
+        from app.schemas.maintenance import MaintenanceRun
 
-    def test_run_retention_specific_pair_legacy_behavior(self, app_with_db):
-        """Running retention for specific job_id/target_id uses legacy behavior."""
+        assert (
+            MaintenanceRun.from_orm_with_result(latest_run).result.suspension_reason
+            == latest_run.message
+        )
+        assert latest_run.started_at is not None
+        db.close()
+
+    def test_run_retention_specific_pair_suspended(self, app_with_db):
+        """Pair-specific requests must enforce the same suspension."""
         app, SessionLocal = app_with_db
 
         # Create settings
@@ -253,14 +262,14 @@ class TestRetentionRun:
         db.close()
 
         client = _test_client(app)
-        # Legacy behavior: specific job_id and target_id
         response = client.post("/settings/retention/run?job_id=1&target_id=1&confirmed=true")
 
         # Should return retention result (even if empty)
         assert response.status_code == 200
         data = response.json()
         assert "keep_count" in data
-        assert "delete_count" in data
+        assert data["delete_count"] == 0
+        assert "suspended" in data["suspension_reason"]
 
     def test_run_requires_explicit_confirmation(self, app_with_db):
         """Destructive retention cannot be invoked without an explicit gate."""

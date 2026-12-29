@@ -1,8 +1,8 @@
 # Plan 024 · Homelab Backup v2
 
-**TODO · P0 · XL · high risk** · Planning baseline 2026-12-29, application
-`eea3d13` (0.4.4), infrastructure `f9348c08`. No implementation milestone
-has started. This plan proposes a clean break. It grants no access, downtime,
+**IN PROGRESS · P0 · XL · high risk** · Planning baseline 2026-12-29, application
+`eea3d13` (0.4.4), infrastructure `f9348c08`. M0
+is active. This plan proposes a clean break. It grants no access, downtime,
 deployment or production restore authority.
 
 ## What we are building
@@ -184,6 +184,8 @@ recovery decisions into the product milestones. The temporary deletion
 suspension trades storage capacity for protection until M0.1c.
 
 ## Execution record
+
+[Implementation results and commands](evidence.md)
 
 **Planning baseline · eea3d13.** The commands in the [retention](features/retention.md)
 and [probe](features/probes.md) pages passed six backend and two frontend

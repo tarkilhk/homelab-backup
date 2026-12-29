@@ -361,7 +361,14 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         # Apply retention cleanup for this job/target after successful backup
         try:
             retention_result = apply_retention(db, job.id, target_id)
-            if retention_result.get("delete_count", 0) > 0:
+            if reason := retention_result.get("suspension_reason"):
+                _log_event(
+                    "retention_post_backup_suspended",
+                    job_id=job.id,
+                    target_id=target_id,
+                    reason=reason,
+                )
+            elif retention_result.get("delete_count", 0) > 0:
                 _log_event(
                     "retention_post_backup",
                     job_id=job.id,
@@ -836,20 +843,23 @@ def execute_maintenance_job(maintenance_job_id: int) -> None:
         try:
             if job.job_type == MaintenanceJobType.RETENTION_CLEANUP.value:
                 result = apply_retention_all(db)
-                # Update run with success
                 run.finished_at = datetime.now(timezone.utc)
-                run.status = RunStatus.SUCCESS.value
-                run.message = f"Retention cleanup completed: {result.get('targets_processed', 0)} targets processed"
+                reason = result.get("suspension_reason")
+                run.status = RunStatus.SKIPPED.value if reason else RunStatus.SUCCESS.value
+                run.message = reason or (
+                    f"Retention cleanup completed: {result.get('targets_processed', 0)} targets processed"
+                )
                 run.result_json = json.dumps(
                     {
                         "targets_processed": result.get("targets_processed", 0),
                         "deleted_count": result.get("delete_count", 0),
                         "kept_count": result.get("keep_count", 0),
                         "deleted_paths": result.get("deleted_paths", []),
+                        "suspension_reason": reason,
                     }
                 )
                 _log_event(
-                    "maintenance_run_success",
+                    "maintenance_run_skipped" if reason else "maintenance_run_success",
                     maintenance_job_id=job.id,
                     maintenance_run_id=run.id,
                     targets_processed=result.get("targets_processed", 0),
@@ -898,31 +908,16 @@ def scheduled_dispatch(kind: str, job_id: int) -> None:
 
 
 def nightly_retention_cleanup() -> None:
-    """Legacy nightly retention cleanup (deprecated - use MaintenanceJob instead).
-
-    This function is kept for backward compatibility but should be replaced
-    by the MaintenanceJob with key='retention_cleanup_nightly'.
-    """
+    """Dispatch the configured nightly job only when enabled."""
     from app.core.db import get_session
     from app.services.maintenance import MaintenanceService
 
     db = next(get_session())
     try:
-        # Try to find the nightly maintenance job and execute it
         svc = MaintenanceService(db)
         job = svc.get_job_by_key("retention_cleanup_nightly")
         if job and job.enabled:
             execute_maintenance_job(job.id)
-        else:
-            # Fallback to old behavior if job doesn't exist
-            _log_event("nightly_retention_start")
-            result = apply_retention_all(db)
-            _log_event(
-                "nightly_retention_done",
-                targets=result.get("targets_processed", 0),
-                deleted=result.get("delete_count", 0),
-                kept=result.get("keep_count", 0),
-            )
     except Exception as exc:
         _log_event("nightly_retention_error", error=str(exc))
     finally:

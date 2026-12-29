@@ -354,3 +354,25 @@ def test_execute_maintenance_job_handles_failure(db_session: Session):
 
         result = json.loads(run.result_json)
         assert "error" in result
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["absent", "disabled"])
+def test_nightly_cleanup_never_bypasses_maintenance_job(db_session, monkeypatch, disabled):
+    from app.core.scheduler import nightly_retention_cleanup
+
+    if disabled:
+        db_session.add(
+            MaintenanceJobModel(
+                key="retention_cleanup_nightly",
+                job_type=MaintenanceJobType.RETENTION_CLEANUP.value,
+                name="Nightly cleanup",
+                schedule_cron="0 3 * * *",
+                enabled=False,
+            )
+        )
+        db_session.commit()
+    monkeypatch.setattr("app.core.db.get_session", lambda: iter([db_session]))
+    with patch("app.core.scheduler.apply_retention_all") as cleanup:
+        nightly_retention_cleanup()
+    cleanup.assert_not_called()
+    assert db_session.query(MaintenanceRunModel).count() == 0

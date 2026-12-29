@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -569,207 +570,82 @@ class TestApplyRetention:
             assert result["delete_count"] == 0
             assert os.path.exists(artifact)
 
-    def test_deletes_artifact_and_sidecar(self, db_session: Session):
-        """Retention deletes artifact file and sidecar metadata."""
-        # Create settings with aggressive retention
-        settings = SettingsModel(
-            id=1,
-            global_retention_policy_json='{"rules": [{"unit": "day", "window": 1, "keep": 1}]}',
+    @pytest.mark.parametrize("damaged", [False, True])
+    @pytest.mark.parametrize("scope", ["pair", "global"])
+    @pytest.mark.parametrize("preview", [True, False])
+    def test_suspend_cleanup(self, db_session, tmp_path, damaged, scope, preview):
+        now = datetime(2026, 12, 29, 12, tzinfo=SERVER_TZ)
+        job = _create_job(
+            db_session, _create_tag(db_session), '{"rules":[{"unit":"day","window":7,"keep":1}]}'
         )
-        db_session.add(settings)
-        db_session.commit()
-
-        tag = _create_tag(db_session)
         target = _create_target(db_session)
-        job = _create_job(db_session, tag)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            # Create old artifact (outside retention window)
-            old_artifact = os.path.join(tmpdir, "old_backup.tar.gz")
-            old_sidecar = f"{old_artifact}.meta.json"
-            with open(old_artifact, "w") as f:
-                f.write("old backup data")
-            with open(old_sidecar, "w") as f:
-                f.write('{"plugin": "test"}')
-
-            # Create recent artifact (within retention window)
-            recent_artifact = os.path.join(tmpdir, "recent_backup.tar.gz")
-            with open(recent_artifact, "w") as f:
-                f.write("recent backup data")
-
-            now = datetime.now(SERVER_TZ)
-            _, tr_old = _create_run_with_target_run(
-                db_session,
-                job,
-                target,
-                now - timedelta(days=5),
-                old_artifact,
-            )
-            _, tr_recent = _create_run_with_target_run(
-                db_session,
-                job,
-                target,
-                now - timedelta(hours=1),
-                recent_artifact,
-            )
-
-            result = apply_retention(db_session, job.id, target.id)
-
-            # Old artifact should be deleted
-            assert result["delete_count"] == 1
-            assert not os.path.exists(old_artifact)
-            assert not os.path.exists(old_sidecar)
-
-            # Recent artifact should remain
-            assert result["keep_count"] == 1
-            assert os.path.exists(recent_artifact)
-
-    def test_deletes_db_rows(self, db_session: Session):
-        """Retention deletes TargetRun and orphaned Run from DB."""
-        settings = SettingsModel(
-            id=1,
-            global_retention_policy_json='{"rules": [{"unit": "day", "window": 1, "keep": 1}]}',
+        artifact = tmp_path / "old.bin"
+        artifact.write_bytes(b"only complete copy")
+        sidecar = tmp_path / "old.bin.meta.json"
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        metadata = json.dumps(
+            {
+                "artifact_path": str(artifact),
+                "artifact_bytes": artifact.stat().st_size,
+                "sha256": digest,
+                "target_slug": target.slug,
+                "plugin_name": target.plugin_name,
+                "created_at": (now - timedelta(days=10)).isoformat(),
+            }
         )
-        db_session.add(settings)
-        db_session.commit()
-
-        tag = _create_tag(db_session)
-        target = _create_target(db_session)
-        job = _create_job(db_session, tag)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            old_artifact = os.path.join(tmpdir, "old.tar.gz")
-            with open(old_artifact, "w") as f:
-                f.write("data")
-
-            now = datetime.now(SERVER_TZ)
-            run_old, tr_old = _create_run_with_target_run(
-                db_session,
-                job,
-                target,
-                now - timedelta(days=10),
-                old_artifact,
-            )
-            run_old_id = run_old.id
-            tr_old_id = tr_old.id
-
-            _, tr_recent = _create_run_with_target_run(
-                db_session,
-                job,
-                target,
-                now - timedelta(hours=1),
-                os.path.join(tmpdir, "recent.tar.gz"),
-            )
-            with open(tr_recent.artifact_path, "w") as f:
-                f.write("recent")
-
-            apply_retention(db_session, job.id, target.id)
-
-            # Old TargetRun should be deleted
-            assert db_session.get(TargetRunModel, tr_old_id) is None
-            # Old Run should be deleted (no remaining TargetRuns)
-            assert db_session.get(RunModel, run_old_id) is None
-            # Recent should remain
-            assert db_session.get(TargetRunModel, tr_recent.id) is not None
-
-    def test_dry_run_does_not_delete(self, db_session: Session):
-        """Dry run computes but does not delete."""
-        settings = SettingsModel(
-            id=1,
-            global_retention_policy_json='{"rules": [{"unit": "day", "window": 1, "keep": 1}]}',
+        sidecar.write_text(metadata)
+        run, tr = _create_run_with_target_run(
+            db_session, job, target, now - timedelta(days=10), str(artifact)
         )
-        db_session.add(settings)
+        tr.artifact_bytes = artifact.stat().st_size
+        tr.sha256 = digest
         db_session.commit()
+        if damaged:
+            for days, name in [(1, "missing"), (2, "truncated")]:
+                _create_run_with_target_run(
+                    db_session, job, target, now - timedelta(days=days), str(tmp_path / name)
+                )
+            (tmp_path / "truncated").write_bytes(b"x")
 
-        tag = _create_tag(db_session)
-        target = _create_target(db_session)
-        job = _create_job(db_session, tag)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            old_artifact = os.path.join(tmpdir, "old.tar.gz")
-            with open(old_artifact, "w") as f:
-                f.write("data")
-
-            now = datetime.now(SERVER_TZ)
-            _, tr_old = _create_run_with_target_run(
-                db_session,
-                job,
-                target,
-                now - timedelta(days=10),
-                old_artifact,
-            )
-
-            result = apply_retention(db_session, job.id, target.id, dry_run=True)
-
-            # Should report deletion but not actually delete
-            assert result["delete_count"] == 1
-            assert os.path.exists(old_artifact)  # File still exists
-            assert db_session.get(TargetRunModel, tr_old.id) is not None  # DB row still exists
-
-    def test_preserves_history_when_artifact_deletion_fails(self, db_session: Session):
-        """A filesystem failure must not erase the only record of an artifact."""
-        settings = SettingsModel(
-            id=1,
-            global_retention_policy_json='{"rules": [{"unit": "day", "window": 1, "keep": 1}]}',
-        )
-        db_session.add(settings)
-        db_session.commit()
-
-        tag = _create_tag(db_session)
-        target = _create_target(db_session)
-        job = _create_job(db_session, tag)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifact = os.path.join(tmpdir, "old.tar.gz")
-            with open(artifact, "w") as handle:
-                handle.write("data")
-
-            run, target_run = _create_run_with_target_run(
-                db_session,
-                job,
-                target,
-                datetime.now(SERVER_TZ) - timedelta(days=10),
-                artifact,
-            )
-            run_id = run.id
-            target_run_id = target_run.id
-
-            with patch("app.services.retention._delete_artifact", return_value=False):
-                result = apply_retention(db_session, job.id, target.id)
-
-            assert result["delete_count"] == 0
-            assert result["failed_count"] == 1
-            assert result["failed_paths"] == [artifact]
-            assert db_session.get(TargetRunModel, target_run_id) is not None
-            assert db_session.get(RunModel, run_id) is not None
+        ids = run.id, tr.id
+        service = RetentionService(db_session)
+        with (
+            patch("app.services.retention.datetime", wraps=datetime) as clock,
+            patch("os.remove") as remove,
+        ):
+            clock.now.return_value = now
+            if scope == "global":
+                result = service.apply_all(dry_run=preview)
+            elif preview:
+                result = service.preview(job.id, target.id)
+            else:
+                result = service.apply_for_job_target(job.id, target.id)
+            assert result["delete_count"] == result["failed_count"] == 0
+            assert "suspended" in result["suspension_reason"]
+            remove.assert_not_called()
+        db_session.expire_all()
+        assert db_session.get(RunModel, ids[0]) is not None
+        assert db_session.get(TargetRunModel, ids[1]) is not None
+        assert artifact.read_bytes() == b"only complete copy"
+        assert sidecar.read_text() == metadata
 
 
-class TestRetentionService:
-    """Tests for RetentionService class."""
+def test_group_removal_preserves_tag_owned_by_job(db_session, tmp_path):
+    from app.services.groups import GroupService
 
-    def test_preview_returns_dry_run_result(self, db_session: Session):
-        """preview() returns dry-run result without deleting."""
-        settings = SettingsModel(
-            id=1,
-            global_retention_policy_json='{"rules": [{"unit": "day", "window": 1, "keep": 1}]}',
-        )
-        db_session.add(settings)
-        db_session.commit()
-
-        tag = _create_tag(db_session)
-        target = _create_target(db_session)
-        job = _create_job(db_session, tag)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            artifact = os.path.join(tmpdir, "backup.tar.gz")
-            with open(artifact, "w") as f:
-                f.write("data")
-
-            now = datetime.now(SERVER_TZ)
-            _create_run_with_target_run(db_session, job, target, now - timedelta(days=10), artifact)
-
-            svc = RetentionService(db_session)
-            result = svc.preview(job.id, target.id)
-
-            assert result["delete_count"] == 1
-            assert os.path.exists(artifact)  # Not actually deleted
+    groups = GroupService(db_session)
+    group = groups.create("shared")
+    tag = db_session.query(TagModel).filter_by(slug="shared").one()
+    job = _create_job(db_session, tag)
+    run, tr = _create_run_with_target_run(
+        db_session,
+        job,
+        _create_target(db_session),
+        datetime.now(timezone.utc),
+        str(tmp_path / "backup"),
+    )
+    ids = tag.id, job.id, run.id, tr.id
+    assert groups.delete(group.id)
+    db_session.expire_all()
+    for model, key in zip((TagModel, JobModel, RunModel, TargetRunModel), ids):
+        assert db_session.get(model, key) is not None
