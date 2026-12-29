@@ -40,7 +40,7 @@ class Tag(Base):
     target_tags: Mapped[list[TargetTag]] = relationship(
         back_populates="tag", cascade="all, delete-orphan"
     )
-    jobs: Mapped[list[Job]] = relationship(back_populates="tag", cascade="all, delete-orphan")
+    jobs: Mapped[list[Job]] = relationship(back_populates="tag", passive_deletes="all")
 
     @validates("display_name")
     def _validate_and_sync_names(self, key: str, value: str) -> str:  # noqa: D401

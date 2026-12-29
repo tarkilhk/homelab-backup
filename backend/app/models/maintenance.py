@@ -29,9 +29,7 @@ class MaintenanceJob(Base):
     updated_at: Mapped[datetime] = mapped_column(nullable=False, default=_utcnow, onupdate=_utcnow)
 
     # Relationships
-    runs: Mapped[list[MaintenanceRun]] = relationship(
-        back_populates="job", cascade="all, delete-orphan"
-    )
+    runs: Mapped[list[MaintenanceRun]] = relationship(back_populates="job")
 
     def __repr__(self) -> str:
         return f"<MaintenanceJob(id={self.id}, key='{self.key}', job_type='{self.job_type}', enabled={self.enabled})>"
@@ -52,7 +50,7 @@ class MaintenanceRun(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     maintenance_job_id: Mapped[int] = mapped_column(
-        ForeignKey("maintenance_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("maintenance_jobs.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     started_at: Mapped[datetime] = mapped_column(
         nullable=False, default=lambda: datetime.now(timezone.utc), index=True

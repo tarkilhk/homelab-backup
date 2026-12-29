@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import MaintenanceJob as MaintenanceJobModel, MaintenanceRun as MaintenanceRunModel
@@ -112,8 +113,8 @@ def test_maintenance_job_runs_relationship(db: Session):
     assert {r.status for r in job.runs} == {RunStatus.SUCCESS.value, RunStatus.FAILED.value}
 
 
-def test_maintenance_run_cascade_delete(db: Session):
-    """Test that deleting MaintenanceJob cascades to MaintenanceRun."""
+def test_maintenance_job_cannot_delete_run_history(db: Session):
+    """Deleting a maintenance job must preserve its runs."""
     job = MaintenanceJobModel(
         key="test_job",
         job_type=MaintenanceJobType.RETENTION_CLEANUP.value,
@@ -132,10 +133,10 @@ def test_maintenance_run_cascade_delete(db: Session):
     db.commit()
     run_id = run.id
     
-    # Delete job
+    job_id = job.id
     db.delete(job)
-    db.commit()
-    
-    # Run should be deleted
-    deleted_run = db.get(MaintenanceRunModel, run_id)
-    assert deleted_run is None
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+    assert db.get(MaintenanceRunModel, run_id).maintenance_job_id == job_id
+    assert db.get(MaintenanceJobModel, job_id) is not None

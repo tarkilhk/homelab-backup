@@ -29,11 +29,12 @@ class Job(Base):
     schedule_cron: Mapped[str] = mapped_column(String(100), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     retention_policy_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(nullable=True)
     created_at: Mapped[datetime] = mapped_column(nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(nullable=False, default=_utcnow, onupdate=_utcnow)
 
     tag: Mapped[Tag] = relationship(back_populates="jobs")
-    runs: Mapped[list[Run]] = relationship(back_populates="job", cascade="all, delete-orphan")
+    runs: Mapped[list[Run]] = relationship(back_populates="job", passive_deletes="all")
 
     def __repr__(self) -> str:  # noqa: D401
         return (

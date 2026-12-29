@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, String, Text
+from sqlalchemy import Boolean, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base
@@ -34,9 +34,7 @@ class Run(Base):
 
     # Relationships
     job: Mapped[Job | None] = relationship(back_populates="runs")
-    target_runs: Mapped[list[TargetRun]] = relationship(
-        back_populates="run", cascade="all, delete-orphan"
-    )
+    target_runs: Mapped[list[TargetRun]] = relationship(back_populates="run", passive_deletes="all")
 
     def __repr__(self) -> str:
         """String representation of the Run model."""
@@ -48,10 +46,10 @@ class TargetRun(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
     run_id: Mapped[int] = mapped_column(
-        ForeignKey("runs.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("runs.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     target_id: Mapped[int] = mapped_column(
-        ForeignKey("targets.id", ondelete="CASCADE"), nullable=False, index=True
+        ForeignKey("targets.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     started_at: Mapped[datetime] = mapped_column(
         nullable=False, default=lambda: datetime.now(timezone.utc)
@@ -67,6 +65,12 @@ class TargetRun(Base):
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_identity_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     logs_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    generation_id: Mapped[str | None] = mapped_column(Text)
+    proven_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    held: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    deletion_intent: Mapped[str | None] = mapped_column(Text)
+    expired_at: Mapped[datetime | None] = mapped_column(nullable=True)
 
     run: Mapped[Run] = relationship(back_populates="target_runs")
     target: Mapped[Target] = relationship()

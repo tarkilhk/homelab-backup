@@ -4,23 +4,21 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import tempfile
 from pathlib import Path
-from typing import Generator
-from unittest.mock import MagicMock, patch
+from time import monotonic
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import event, text
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session
 
 from app.core.db import (
-    DB_DIR,
     DEFAULT_DB_FILENAME,
-    Base,
     _build_sqlite_url,
     _ensure_dir,
-    _migrate_runs_job_id_nullable,
     _resolve_sql_echo,
     bootstrap_db,
     get_engine,
@@ -154,7 +152,7 @@ def test_get_engine_caches_engine_instance(mock_db_dir):
     assert engine1 is engine2
 
 
-def test_get_engine_handles_directory_creation_failure(monkeypatch):
+def test_get_engine_handles_directory_creation_failure(monkeypatch, mock_db_dir):
     """Test that get_engine handles directory creation failures gracefully."""
 
     # Mock _ensure_dir to fail
@@ -459,53 +457,182 @@ def test_database_directory_permissions(mock_db_dir):
     assert os.access(mock_db_dir, os.X_OK)  # Executable for directory access
 
 
-def test_historical_runs_migration_makes_job_nullable_without_data_loss():
-    """The documented restore migration must transform an existing SQLite DB."""
-    engine = create_engine("sqlite://", poolclass=StaticPool)
-    with engine.begin() as conn:
-        conn.exec_driver_sql("PRAGMA foreign_keys=ON")
-        conn.exec_driver_sql("CREATE TABLE jobs (id INTEGER PRIMARY KEY)")
-        conn.exec_driver_sql("CREATE TABLE targets (id INTEGER PRIMARY KEY)")
-        conn.exec_driver_sql(
+@pytest.fixture
+def current_db(mock_db_dir):
+    """Populate the last unversioned release with both kinds of run and a maintenance job."""
+    path = Path(mock_db_dir) / DEFAULT_DB_FILENAME
+    schema = Path(__file__).with_name("fixtures") / "schema_005.sql"
+    with sqlite3.connect(path) as conn:
+        conn.executescript(schema.read_text())
+        conn.executescript(
             """
-            CREATE TABLE runs (
-                id INTEGER PRIMARY KEY,
-                job_id INTEGER NOT NULL REFERENCES jobs(id),
-                started_at DATETIME NOT NULL,
-                finished_at DATETIME,
-                status VARCHAR(20) NOT NULL,
-                operation VARCHAR(20) NOT NULL DEFAULT 'backup',
-                message TEXT,
-                logs_text TEXT
-            )
-            """
+            PRAGMA foreign_keys=ON;
+            INSERT INTO tags VALUES (1, 'work', 'Work', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+            INSERT INTO jobs VALUES (2, 1, 'Nightly', '0 3 * * *', 1, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+            INSERT INTO targets VALUES (3, 'Work', 'work', NULL, NULL, NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+            INSERT INTO runs VALUES (4, 2, CURRENT_TIMESTAMP, NULL, 'success', 'backup', 'done', 'backup log');
+            INSERT INTO runs VALUES (5, NULL, CURRENT_TIMESTAMP, NULL, 'success', 'restore', NULL, 'restore log');
+            INSERT INTO target_runs VALUES (6, 4, 3, CURRENT_TIMESTAMP, NULL, 'success', 'backup', 'done',
+                'file.bin', 7, 'digest', '{"db":"work"}', 'copy log');
+            INSERT INTO target_runs VALUES (7, 5, 3, CURRENT_TIMESTAMP, NULL, 'success', 'restore',
+                NULL, NULL, NULL, NULL, NULL, 'read log');
+            INSERT INTO maintenance_jobs VALUES (8, 'retention_cleanup_nightly', 'retention_cleanup',
+                'Custom name', '1 3 * * *', 0, NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+            INSERT INTO maintenance_runs VALUES (9, 8, CURRENT_TIMESTAMP, NULL, 'success', NULL, '{}');
+        """
         )
-        conn.exec_driver_sql(
-            """
-            CREATE TABLE target_runs (
-                id INTEGER PRIMARY KEY,
-                run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-                target_id INTEGER NOT NULL REFERENCES targets(id) ON DELETE CASCADE
-            )
-            """
-        )
-        conn.exec_driver_sql("INSERT INTO jobs (id) VALUES (1)")
-        conn.exec_driver_sql("INSERT INTO targets (id) VALUES (1)")
-        conn.exec_driver_sql(
-            "INSERT INTO runs (id, job_id, started_at, status, operation) "
-            "VALUES (1, 1, CURRENT_TIMESTAMP, 'success', 'backup')"
-        )
-        conn.exec_driver_sql("INSERT INTO target_runs (id, run_id, target_id) VALUES (1, 1, 1)")
+    return path
 
-    _migrate_runs_job_id_nullable(engine)
 
-    with engine.begin() as conn:
-        columns = {row[1]: row for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}
-        assert columns["job_id"][3] == 0
-        assert conn.exec_driver_sql("SELECT COUNT(*) FROM runs").scalar_one() == 1
-        assert conn.exec_driver_sql("SELECT COUNT(*) FROM target_runs").scalar_one() == 1
-        conn.exec_driver_sql(
-            "INSERT INTO runs (id, job_id, started_at, status, operation) "
-            "VALUES (2, NULL, CURRENT_TIMESTAMP, 'success', 'restore')"
-        )
-        assert list(conn.exec_driver_sql("PRAGMA foreign_key_check")) == []
+def _snapshot(path: Path) -> tuple[int, list[str]]:
+    with sqlite3.connect(path) as conn:
+        return conn.execute("PRAGMA user_version").fetchone()[0], list(conn.iterdump())
+
+
+def test_preserves_existing_history_and_restarts_without_reapplying(current_db):
+    from app.models import Job, MaintenanceJob, MaintenanceRun, Run, Target, TargetRun
+
+    init_db()
+    upgraded = _snapshot(current_db)
+    assert upgraded[0] == 6
+    init_db()
+    assert _snapshot(current_db) == upgraded
+    with Session(get_engine()) as session:
+        assert session.get(Target, 3).archived_at is None
+        assert session.get(Job, 2).archived_at is None
+        assert session.get(Run, 4).job_id == 2
+        assert session.get(Run, 5).job_id is None
+        copy = session.get(TargetRun, 6)
+        assert (copy.run_id, copy.target_id, copy.operation) == (4, 3, "backup")
+        assert (copy.artifact_path, copy.artifact_bytes, copy.sha256) == ("file.bin", 7, "digest")
+        assert copy.source_identity_json == '{"db":"work"}'
+        assert copy.logs_text == "copy log"
+        assert copy.held is False and copy.deletion_intent is None
+        assert copy.proven_at is None and copy.expired_at is None and copy.generation_id is None
+        restore = session.get(TargetRun, 7)
+        assert (restore.run_id, restore.target_id, restore.operation) == (5, 3, "restore")
+        assert session.get(MaintenanceJob, 8).enabled is False
+        assert session.get(MaintenanceRun, 9).maintenance_job_id == 8
+        assert not session.execute(text("PRAGMA foreign_key_check")).all()
+
+
+def test_orphan_aborts_before_changing_schema_or_data(current_db):
+    with sqlite3.connect(current_db) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("UPDATE target_runs SET target_id=999 WHERE id=6")
+    before = _snapshot(current_db)
+    with pytest.raises(RuntimeError, match="foreign.key"):
+        init_db()
+    assert _snapshot(current_db) == before
+
+
+def test_interrupted_upgrade_rolls_back_ddl_data_and_version(current_db):
+    engine = get_engine()
+    before = _snapshot(current_db)
+
+    def interrupt(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("PRAGMA user_version") and "=" in statement:
+            raise RuntimeError("interrupted")
+
+    event.listen(engine, "after_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            init_db()
+    finally:
+        event.remove(engine, "after_cursor_execute", interrupt)
+    assert _snapshot(current_db) == before
+    init_db()
+    assert _snapshot(current_db)[0] == 6
+
+
+def test_unknown_version_is_left_untouched(current_db):
+    with sqlite3.connect(current_db) as conn:
+        conn.execute("PRAGMA user_version=99")
+    before = _snapshot(current_db)
+    with pytest.raises(RuntimeError, match="version"):
+        init_db()
+    assert _snapshot(current_db) == before
+
+
+def test_history_cannot_be_unlinked_or_reparented(current_db):
+    from app.models import Job, Run, Target, TargetRun
+
+    init_db()
+    with Session(get_engine()) as session:
+        for model, key in ((Job, 2), (Target, 3), (Run, 4)):
+            job = session.get(Job, 2)
+            assert job.runs[0].target_runs[0].id == 6
+            session.delete(session.get(model, key))
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+        session.get(Job, 2).runs.clear()
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+        for statement in (
+            "UPDATE runs SET job_id=NULL WHERE id=4",
+            "UPDATE runs SET job_id=2 WHERE id=5",
+            "UPDATE target_runs SET run_id=5 WHERE id=6",
+            "DELETE FROM maintenance_jobs WHERE id=8",
+        ):
+            with pytest.raises(IntegrityError):
+                session.execute(text(statement))
+            session.rollback()
+        assert session.get(Run, 4).job_id == 2
+        assert session.get(TargetRun, 6).run_id == 4
+        assert session.get(TargetRun, 6).target_id == 3
+
+
+def test_fresh_database_seeds_jobs_and_enforces_foreign_keys_on_pooled_connections(mock_db_dir):
+    init_db()
+    engine = get_engine()
+    with engine.connect() as first, engine.connect() as second:
+        assert first.exec_driver_sql("PRAGMA user_version").scalar_one() == 6
+        assert set(first.exec_driver_sql("SELECT key FROM maintenance_jobs").scalars()) == {
+            "retention_cleanup_nightly",
+            "retention_cleanup_manual",
+        }
+        assert first.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+        assert second.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+    with engine.connect() as pooled:
+        with pytest.raises(IntegrityError):
+            pooled.exec_driver_sql(
+                "INSERT INTO runs(job_id,started_at,status,operation) VALUES (999,CURRENT_TIMESTAMP,'failed','backup')"
+            )
+
+
+def test_contended_writer_times_out_then_can_retry(mock_db_dir, monkeypatch):
+    monkeypatch.setattr("app.core.db.BUSY_TIMEOUT_MS", 80)
+    init_db()
+    with get_engine().connect() as writer, get_engine().connect() as competing:
+        writer.exec_driver_sql("BEGIN IMMEDIATE")
+        assert competing.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 80
+        started = monotonic()
+        with pytest.raises(OperationalError, match="database is locked"):
+            competing.exec_driver_sql("UPDATE maintenance_jobs SET enabled=0")
+        assert monotonic() - started < 2
+        competing.rollback()
+        writer.rollback()
+        assert competing.exec_driver_sql("UPDATE maintenance_jobs SET enabled=0").rowcount == 2
+        competing.commit()
+
+
+def test_unexpected_history_trigger_stops_upgrade_without_discarding_it(current_db):
+    with sqlite3.connect(current_db) as conn:
+        conn.execute("CREATE TRIGGER audit AFTER UPDATE ON target_runs BEGIN SELECT 'audit'; END")
+    before = _snapshot(current_db)
+    with pytest.raises(RuntimeError, match="trigger"):
+        init_db()
+    assert _snapshot(current_db) == before
+
+
+def test_schema_version_alone_does_not_establish_history_safety(current_db):
+    with sqlite3.connect(current_db) as conn:
+        conn.execute("PRAGMA user_version=6")
+    before = _snapshot(current_db)
+    with pytest.raises(RuntimeError, match="history"):
+        init_db()
+    assert _snapshot(current_db) == before
