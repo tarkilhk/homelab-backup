@@ -21,3 +21,8 @@ groups:
           or homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="docker"} <= 0
           or time() - homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="docker"} > 25 * 60
         labels: *routing
+
+      # A source-local textfile outlives loss of the initiating SSH client.
+      - alert: HomelabBackupWriterResumeUnconfirmed
+        expr: time() > homelab_backup_resume_deadline_seconds
+        labels: *routing

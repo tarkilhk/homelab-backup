@@ -91,3 +91,27 @@ tests:
       - series: 'homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="tarkilnas"}'
         values: '0+60x5'
     alert_rule_test: *both
+
+  - name: Source recovery deadline expires during central host loss and clears on verified recovery
+    interval: 1m
+    input_series:
+      - series: 'homelab_backup_resume_deadline_seconds{instance="dmz",service="speakr"}'
+        values: '305x10 stale'
+      - series: 'homelab_backup_resume_deadline_seconds{instance="nas",service="vaultwarden"}'
+        values: '305x4 stale'
+    alert_rule_test:
+      - alertname: HomelabBackupWriterResumeUnconfirmed
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: HomelabBackupWriterResumeUnconfirmed
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels:
+              instance: dmz
+              service: speakr
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupWriterResumeUnconfirmed
+        eval_time: 15m
+        exp_alerts: []

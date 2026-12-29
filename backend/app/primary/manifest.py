@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .restic import Store
 from .sidecar import Sidecar
 
 MAX_BYTES = 128 * 1024 * 1024
@@ -69,3 +70,20 @@ class Manifest(Plan):
         if m.encode() != raw or any(getattr(m, k) != getattr(plan, k) for k in Plan.model_fields):
             raise ValueError("Unexpected source, key version or image")
         return m
+
+
+class _CaptureID(BaseModel):
+    capture_id: UUID
+
+
+def find_capture(store: Store, generation: str, digest: str) -> tuple[str, bytes] | None:
+    """Find one exact publication after a lost reply, across the shared repository."""
+    found = None
+    for sid in store.snapshots():
+        raw = store.read(sid, "manifest.json", 1024 * 1024)
+        if str(_CaptureID.model_validate_json(raw).capture_id) != generation:
+            continue
+        if found or hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError("Ambiguous publication")
+        found = sid, raw
+    return found

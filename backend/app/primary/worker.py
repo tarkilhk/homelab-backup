@@ -24,7 +24,7 @@ from app.services.jobs import ACTIVE_RUN_STATES, job_dispatch, pilot_binding
 
 from .artifacts import cleanup_abandoned
 from .billing import IMAGES, capture, lab_plan
-from .manifest import Manifest
+from .manifest import Manifest, find_capture
 from .reader import inspect_snapshot, verify_members
 from .restic import Store
 
@@ -250,14 +250,12 @@ class BillingPilot:
             cleanup_abandoned(
                 self.scratch, scratch_id=self.marker, capture_id=UUID(pending.generation_id)
             )
-        match = None
-        for sid in self.store.snapshots():
-            raw = self.store.read(sid, "manifest.json", 1024 * 1024)
-            if str(Manifest.model_validate_json(raw).capture_id) != pending.generation_id:
-                continue
-            manifest = Manifest.decode(raw, lab_plan(self.key))
-            if manifest.digest != pending.sha256 or match:
-                raise ValueError("Ambiguous publication")
-            verify_members(manifest, lambda name, limit: self.store.read(sid, name, limit))
-            match = (sid, manifest)
-        return match
+        if not pending.generation_id or not pending.sha256:
+            raise ValueError("Missing publication identity")
+        found = find_capture(self.store, pending.generation_id, pending.sha256)
+        if not found:
+            return None
+        sid, raw = found
+        manifest = Manifest.decode(raw, lab_plan(self.key))
+        verify_members(manifest, lambda name, limit: self.store.read(sid, name, limit))
+        return sid, manifest
