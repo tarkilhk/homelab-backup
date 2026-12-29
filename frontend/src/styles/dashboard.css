@@ -1,0 +1,63 @@
+.protection { container-type: inline-size; font-size: .9rem; }
+.tools, .tools [role=group] { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem; }
+.tools { justify-content: space-between; gap: .75rem; margin-bottom: 1rem; }
+.tools button {
+  border-radius: .5rem;
+  padding: .6rem .75rem;
+  color: hsl(var(--muted-foreground));
+  font-weight: 500;
+}
+.tools button:hover { background: hsl(var(--muted)); }
+.tools button[aria-pressed=true] { color: var(--action); background: var(--accent-soft); }
+.tools button span { margin-left: .25rem; font-variant-numeric: tabular-nums; }
+.protection table {
+  width: 100%; table-layout: fixed; text-align: left; overflow-wrap: anywhere;
+  border-spacing: 0; border-collapse: separate; border-radius: .85rem;
+  overflow: hidden; background: var(--card-surface); border: 1px solid hsl(var(--border));
+}
+.protection thead { background: hsl(var(--muted) / .7); }
+.protection th, .protection td { padding: 1.1rem 1rem; vertical-align: top; }
+.protection thead th, .step-label {
+  font-size: .785rem; color: hsl(var(--muted-foreground)); font-weight: 600; padding-block: .85rem;
+}
+.protection thead th:first-child { width: 23%; }
+.protection thead th:last-child { width: 26%; }
+.protection tbody :is(th,td) { border-top: 1px solid hsl(var(--border)); }
+.protection tbody tr:hover { background: hsl(var(--muted) / .24); }
+.protection :is(a,button,summary):hover { text-decoration: underline; text-underline-offset: 3px; }
+.work {
+  color: var(--action); font-size: .73rem; text-transform: uppercase; letter-spacing: .08em;
+  font-weight: 600; display: flex; align-items: center; gap: .35rem; margin-bottom: .25rem;
+}
+.stamp { font-size: .775rem; margin-top: .25rem; color: hsl(var(--muted-foreground)); font-variant-numeric: tabular-nums; }
+.next-step > strong { display: block; font-weight: 600; }
+.next-step > strong.flex { display: flex; }
+.next-step p { color: hsl(var(--muted-foreground)); font-size: .83rem; margin-top: .18rem; }
+.next-step :is(a,button) { display: inline-block; padding-top: .45rem; color: var(--action); font-weight: 600; }
+.activity { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-block: .65rem; font-size: .9rem; overflow-wrap: anywhere; }
+.activity:hover { text-decoration: underline; }
+.activity small { display: block; color: hsl(var(--muted-foreground)); font-variant-numeric: tabular-nums; }
+.step-label { display: none; }
+@container (max-width: 900px) {
+  .protection table, .protection tbody { display: block; background: transparent; border: none; overflow: visible; }
+  .protection thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .protection tbody tr {
+    display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); border: 1px solid hsl(var(--border));
+    border-radius: .8rem; background: var(--card-surface); margin-bottom: 1rem; padding-inline: 1rem;
+  }
+  .protection tbody tr:hover { background: var(--card-surface); }
+  .protection tbody th, .protection td { padding: .85rem .25rem; }
+  .protection tbody th { grid-column: 1 / -1; border: none; }
+  .step-label { display: block; padding: 0 0 .5rem; }
+  .next-step { grid-column: 1 / -1; }
+  .next-step :is(a,button) { padding-block: .65rem; }
+  .tools label { flex-grow: 1; }
+}
+@container (max-width: 500px) {
+  .tools [role=group] { width: 100%; display: grid; grid-template-columns: 1fr 1fr; }
+  .tools button { padding: .65rem .35rem; font-size: .85rem; }
+  .protection tbody tr { display: block; padding-inline: .875rem; }
+  .protection tbody td:not(.next-step) { display: grid; grid-template-columns: 40% 60%; padding-block: .75rem; }
+  .step-label { grid-row: 1 / 4; padding: 0; font-size: .825rem; }
+  .stamp { margin-top: .12rem; }
+}

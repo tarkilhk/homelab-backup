@@ -39,7 +39,7 @@ vi.stubGlobal('fetch', vi.fn(async (url: string) => {
           artifact_path: '/backups/pihole/2025-08-10/pihole.zip',
           artifact_bytes: 12345,
           sha256: '0f' + 'a'.repeat(62),
-          message: 'Run completed successfully',
+
         },
       ],
     }), { status: 200 })
@@ -63,6 +63,8 @@ vi.stubGlobal('fetch', vi.fn(async (url: string) => {
 const fetchSpy = global.fetch as unknown as ReturnType<typeof vi.fn>
 
 beforeEach(() => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  HTMLDialogElement.prototype.close = function () { this.open = false }
   nowIso = new Date().toISOString()
   fetchSpy.mockClear()
 })
@@ -84,12 +86,34 @@ describe('RunsPage', () => {
   it('renders runs table', async () => {
     render(wrapper(<RunsPage />))
     await screen.findAllByText('Past Runs')
-    await screen.findByText('success')
+    expect(await screen.findByRole('row', { name: /Daily pihole backup/ })).toHaveTextContent('success')
     const restored = await screen.findByRole('row', { name: /Secondary Pihole Restore/ })
     fireEvent.click(within(restored).getByRole('button', { name: 'View' }))
-    expect(screen.getByText('Historical import result')).toBeInTheDocument()
+    expect(screen.getByRole('dialog')).toHaveTextContent('Historical import result')
     expect(screen.getByText('restore')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /restore/i })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('shows the actual queued status and includes queued runs in filters', async () => {
+    fetchSpy.mockResolvedValueOnce(Response.json([
+      { id: 5, job_id: 7, status: 'queued', started_at: nowIso, display_job_name: 'Pilot' },
+    ]))
+    render(wrapper(<RunsPage />))
+    const row = await screen.findByRole('row', { name: /Pilot/ })
+    expect(row).toHaveTextContent(/queued/i)
+    fireEvent.change(screen.getByLabelText('Status'), { target: { value: 'queued' } })
+    await waitFor(() => expect(fetchSpy.mock.calls.some(([url]) => url.includes('/runs/?status=queued'))).toBe(true))
+  })
+
+  it('makes older history available after the first twenty runs', async () => {
+    fetchSpy.mockResolvedValueOnce(Response.json(Array.from({ length: 21 }, (_, id) => ({
+      id, status: 'success', started_at: nowIso, display_job_name: 'Schedule ' + id,
+    }))))
+    render(wrapper(<RunsPage />))
+    fireEvent.click(await screen.findByRole('button', { name: 'Show older runs' }))
+    expect(screen.getByText('Schedule 20')).toBeInTheDocument()
   })
 
   it('applies filters and calls API with query', async () => {
@@ -117,6 +141,10 @@ describe('RunsPage', () => {
     await waitFor(() => {
       expect(startInput.value).toBe('2024-01-02')
       expect(endInput.value).toBe('2024-01-03')
+      const url = fetchSpy.mock.calls.map(([url]) => String(url)).find((url) => url.includes('end_date'))
+      const params = new URL(url!, 'http://localhost').searchParams
+      expect(params.get('start_date')).toBe(new Date('2024-01-02T00:00:00').toISOString())
+      expect(params.get('end_date')).toBe(new Date('2024-01-03T23:59:59.999').toISOString())
     })
   })
 

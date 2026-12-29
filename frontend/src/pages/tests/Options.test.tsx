@@ -107,6 +107,13 @@ describe('Options retention cleanup', () => {
     vi.unstubAllGlobals()
   })
 
+  it('shows unavailable retention settings when policy lookup fails', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })))
+    renderPage()
+    expect(await screen.findByRole('alert')).toHaveTextContent(/retention settings/i)
+    expect(screen.queryByRole('button', { name: 'Save Retention Settings' })).toBeNull()
+  })
+
   it('replaces static suspension with protected floor guidance and displays full preview details', async () => {
     const fetchMock = stubRetentionFetch()
     renderPage()

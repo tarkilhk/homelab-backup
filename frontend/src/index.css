@@ -1,8 +1,22 @@
 @import "tailwindcss";
 @import "./styles/theme.css";
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 
-/* Map CSS variables to Tailwind v4 design tokens so utilities like border-border work */
+@font-face {
+  font-family: 'IBM Plex Sans';
+  font-weight: 100 700;
+  font-display: swap;
+  src: url('@fontsource-variable/ibm-plex-sans/files/ibm-plex-sans-latin-wght-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-display: swap;
+  src: url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+
 @theme {
+  --font-sans: 'IBM Plex Sans', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', monospace;
   --color-background: hsl(var(--bg));
   --color-foreground: hsl(var(--foreground));
   --color-muted: hsl(var(--muted));
@@ -10,126 +24,16 @@
   --color-border: hsl(var(--border));
   --color-accent: hsl(var(--accent));
 }
-
 @layer base {
   * { @apply border-border; }
   html, body, #root { height: 100%; }
   body { @apply bg-background text-foreground; }
-  /* Ensure all interactive buttons show pointer cursor (hand) */
-  button:not(:disabled),
-  [role="button"]:not([aria-disabled="true"]) {
-    @apply cursor-pointer;
-  }
-  /* When the theme attribute changes, let the accent smoothly adapt */
-  :root, [data-theme] {
-    transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
-  }
-  /* Global card surface effect */
-  .surface-card {
-    /* Fallback-friendly mix: background with a ~30% accent tint + soft radial glows */
-    background:
-      radial-gradient(1200px 500px at -10% -10%, hsl(var(--accent) / var(--card-glow-1)), transparent 45%),
-      radial-gradient(900px 400px at 110% 110%, hsl(var(--accent) / var(--card-glow-2)), transparent 40%),
-      linear-gradient(0deg, hsl(var(--accent) / var(--card-overlay-alpha)), hsl(var(--accent) / var(--card-overlay-alpha))),
-      hsl(var(--bg));
-  }
-}
-
-@layer utilities {
-  .container-app {
-    @apply max-w-6xl mx-auto px-4 py-6;
-  }
-  /* Polished, larger nav link styles */
-  .nav-link {
-    @apply relative text-base md:text-lg font-medium text-foreground/80 hover:text-foreground transition-colors; 
-    padding: 0.25rem 0; /* custom vertical padding to make hovers feel bigger */
-  }
-  .nav-link::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: -8px;
-    height: 2px;
-    background: linear-gradient(135deg, hsl(var(--accent)) 0%, hsl(var(--accent) / 0.6) 100%);
-    transform: scaleX(0);
-    transform-origin: left;
-    transition: transform 200ms ease;
-  }
-  .nav-link:hover::after {
-    transform: scaleX(1);
-  }
-  .nav-link-active {
-    @apply text-foreground;
-  }
-  .nav-link-active::after {
-    transform: scaleX(1);
-  }
+  button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
+  :focus-visible { outline: 2px solid hsl(var(--accent)); outline-offset: 2px; }
+  .surface-card { background: var(--card-surface); }
   .btn-primary {
-    background-image: linear-gradient(135deg, hsl(var(--accent)) 0%, hsl(var(--accent) / 0.7) 100%);
+    background: color-mix(in srgb, hsl(var(--accent)) 69%, #102139);
     color: white;
   }
-  .text-accent { color: hsl(var(--accent)); }
-  .ring-accent { --tw-ring-color: hsl(var(--accent)); }
-
-  /* Sidebar styles */
-  .sidebar-active {
-    background-color: hsl(var(--accent) / 0.12);
-  }
-  /* Stronger selected bg with subtle left-to-right gradient */
-  .sidebar-selected {
-    background-image: linear-gradient(90deg, hsl(var(--accent) / 0.20), hsl(var(--accent) / 0.08));
-  }
-  /* Lighter hover for non-active */
-  .sidebar-hover:hover {
-    background-color: hsl(var(--accent) / 0.08);
-  }
-
-  /* Subtle gradient background for the left sidebar */
-  .sidebar-surface {
-    background:
-      /* very soft accent glow in the top-left */
-      radial-gradient(800px 400px at -10% -10%, hsl(var(--accent) / 0.12), transparent 60%),
-      /* faint balancing glow bottom-right */
-      radial-gradient(600px 400px at 120% 120%, hsl(var(--accent) / 0.06), transparent 55%),
-      /* gentle top-to-bottom tint that fades into app background */
-      linear-gradient(
-        180deg,
-        color-mix(in oklab, hsl(var(--bg)) 86%, hsl(var(--accent)) 14%),
-        hsl(var(--bg))
-      );
-  }
-
-  /* The default OS selection color inside <select multiple> looks out of place.
-     Normalize option selection to use our theme accent with accessible contrast. */
-  select[multiple] {
-    /* Ensure background inherits from theme, not OS */
-    background-color: hsl(var(--bg));
-    color: hsl(var(--foreground));
-    /* Remove native styling so our colors are used consistently */
-    appearance: none;
-    -webkit-appearance: none;
-    -moz-appearance: none;
-  }
-  select[multiple] option { 
-    background-color: hsl(var(--bg));
-  }
-  select[multiple] option:checked {
-    background-color: hsl(var(--accent) / 0.22) !important;
-    color: hsl(var(--accent-foreground)) !important;
-  }
-  /* Improve focus outline to align with theme */
-  select[multiple]:focus {
-    outline: 2px solid hsl(var(--accent));
-    outline-offset: 2px;
-  }
-  /* Some engines reapply native highlight when focused; force theme color */
-  select[multiple]:focus option:checked {
-    background-color: hsl(var(--accent) / 0.22) !important;
-    color: hsl(var(--accent-foreground)) !important;
-  }
-  /* Hover feedback */
-  select[multiple] option:hover { 
-    background-color: hsl(var(--accent) / 0.10) !important;
-  }
+  .sidebar-active, select[multiple] option:checked { background: var(--accent-soft); color: inherit; }
 }

@@ -246,6 +246,8 @@ describe('DashboardPage', () => {
 
   it('warns when the reported next run has already passed and offers a fresh check', async () => {
     const stale: TargetProtectionSummary = {
+      work: true, latest_verified_target_run_id: 29, last_verification_at: '2000-01-01T03:01:30Z',
+      latest_export_at: '2000-01-01T03:01:00Z', latest_verified_at: '2000-01-01T03:01:00Z', last_restore_test_at: null, last_restore_target_run_id: null,
       target_id: 4, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
       covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2000-01-02T03:00:00Z' }],
       latest_attempt: { run_id: 19, target_run_id: 29, status: 'success', started_at: '2000-01-01T03:00:00Z', finished_at: '2000-01-01T03:01:00Z', message: null },
@@ -335,6 +337,8 @@ describe('DashboardPage', () => {
       covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2099-01-02T03:00:00Z' }],
       latest_attempt: { run_id: 19, target_run_id: 29, status: 'success', started_at: '2026-08-13T03:00:00Z', finished_at: '2026-08-13T03:01:00Z', message: null },
       latest_success: { run_id: 19, target_run_id: 29, finished_at: '2026-08-13T03:01:00Z', artifact_path: '/redacted', artifact_bytes: 128, sha256: 'a'.repeat(64), age_seconds: 3540 },
+      work: true, latest_verified_target_run_id: 29, last_verification_at: observed, latest_export_at: '2026-08-13T03:01:00Z',
+      latest_verified_at: '2026-08-13T03:01:00Z', last_restore_test_at: null, last_restore_target_run_id: null,
       next_run_at: '2099-01-02T03:00:00Z', consecutive_failures: 0,
       gap_reason: null, evidence_status: status, observed_at: observed, next_action: null,
     }])
@@ -361,5 +365,47 @@ describe('DashboardPage', () => {
     expect(row).toHaveTextContent('Evidence unavailable')
     expect(row).toHaveTextContent(/check.*repository/i)
     expect(row).not.toHaveTextContent(/no gap|30s old|unknown_reason/i)
+  })
+})
+
+describe('Recovery evidence', () => {
+  afterEach(cleanup)
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60000).toISOString()
+  const target: TargetProtectionSummary = {
+    target_id: 1, target_name: 'Invoice Ninja', target_slug: 'billing', work: true,
+    plugin_name: 'invoiceninja_composite', latest_success: null,
+    latest_attempt: { status: 'failed', message: 'Billing capture failed', started_at: ago(5), finished_at: ago(3), target_run_id: 8, run_id: 10 },
+    covering_jobs: [{ job_id: 1, name: 'Hourly', schedule_cron: '0 * * * *', next_run_at: ago(-10) }],
+    next_run_at: ago(-10), consecutive_failures: 1, gap_reason: 'evidence_unavailable',
+    evidence_status: 'receipt_only', observed_at: null, next_action: null,
+    latest_export_at: ago(15), latest_verified_at: ago(120), last_verification_at: ago(20),
+    latest_verified_target_run_id: 6, last_restore_test_at: ago(10), last_restore_target_run_id: 4,
+  }
+  it('puts work first and keeps the failed attempt and the older restore separate from the verified cut', async () => {
+    vi.mocked(api.listProtection).mockResolvedValue([
+      { ...target, target_id: 2, work: false, target_name: 'Audio library' }, target,
+    ])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Invoice Ninja/ })
+    expect(screen.getAllByRole('row')[1]).toBe(row)
+    expect(within(row).getByText('Billing capture failed')).toBeVisible()
+    expect(within(row).getByText('2h ago')).toBeVisible()
+    expect(within(row).getByText('15m ago')).toBeVisible()
+    expect(within(row).getByText('Earlier backup')).toBeVisible()
+    expect(within(row).getByText(/worker readback/i)).toBeVisible()
+    expect(within(row).getByRole('link', { name: 'Review last run' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Work / }))
+    expect(screen.queryByText('Audio library')).toBeNull()
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'unmatched' } })
+    expect(screen.getByText('No matching services.')).toBeVisible()
+  })
+  it('never claims a future test or a missing readback as evidence', async () => {
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      ...target, last_restore_test_at: ago(-5), last_restore_target_run_id: 6, last_verification_at: null,
+    }])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Invoice Ninja/ })
+    expect(row).not.toHaveTextContent(/2h ago|latest backup tested/i)
+    expect(row).toHaveTextContent(/unavailable/i)
   })
 })

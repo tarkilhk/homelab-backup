@@ -21,6 +21,7 @@ from app.core.db import bootstrap_db, get_engine, get_session, init_db
 from app.core.logging import setup_logging
 from app.core.profiles import ProfileError
 from app.core.scheduler import get_scheduler, schedule_jobs_on_startup
+from app.services.jobs import PilotConflict
 
 
 async def observe_storage() -> None:
@@ -181,6 +182,13 @@ async def serve_favicon() -> Response:
 
 
 # Global exception handlers
+@app.exception_handler(PilotConflict)
+async def invalid_pilot_job(_request: Request, exc: PilotConflict) -> JSONResponse:
+    return JSONResponse(
+        status_code=409, content={"detail": "Pilot requires its dedicated job and target"}
+    )
+
+
 @app.exception_handler(IntegrityError)
 async def handle_integrity_error(_request: Request, exc: IntegrityError) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": "Conflicting record"})

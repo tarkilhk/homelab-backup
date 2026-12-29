@@ -44,7 +44,7 @@ from app.models import MaintenanceRun as MaintenanceRunModel
 from app.models import Run as RunModel
 from app.models import Target as TargetModel
 from app.models import TargetRun as TargetRunModel
-from app.services.jobs import run_job_for_tag
+from app.services.jobs import PilotConflict, job_dispatch, pilot_binding, run_job_for_tag
 from app.services.retention import apply_retention, apply_retention_all
 
 logger = logging.getLogger(__name__)
@@ -414,6 +414,27 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         operation_lock.release()
 
 
+def _queue_pilot_request(db: Session, job: JobModel) -> RunModel | None:
+    owner = job_dispatch(db, job)
+    if owner == "web":
+        return None
+    if owner == "blocked":
+        raise PilotConflict
+
+    # Serialize double-clicks and the worker's scheduled claim in SQLite.
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    run = (
+        db.query(RunModel)
+        .filter(RunModel.job_id == job.id, RunModel.status.in_(("queued", "running")))
+        .first()
+    )
+    if run is None:
+        run = RunModel(job_id=job.id, status=RunStatus.QUEUED.value)
+        db.add(run)
+    db.commit()
+    return run
+
+
 def run_job_immediately(db: Session, job_id: int, triggered_by: str = "manual") -> RunModel:
     """Execute the job immediately and return the created Run row.
 
@@ -425,6 +446,8 @@ def run_job_immediately(db: Session, job_id: int, triggered_by: str = "manual") 
     if job is None or job.archived_at is not None:
         _log_event("manual_job_missing", job_id=job_id)
         raise ValueError("Job not found")
+    if queued := _queue_pilot_request(db, job):
+        return queued
     # Create parent run and perform per-target runs
     run = _create_run(db, job, triggered_by)
     from app.services.jobs import resolve_tag_to_targets
@@ -580,6 +603,8 @@ def trigger_job_async(db: Session, job_id: int, triggered_by: str = "manual") ->
     if job is None or job.archived_at is not None:
         _log_event("manual_job_missing", job_id=job_id)
         raise ValueError("Job not found")
+    if queued := _queue_pilot_request(db, job):
+        return queued
     run = _create_run(db, job, triggered_by)
     try:
         session_factory = _session_factory_for(db)
@@ -612,6 +637,7 @@ def scheduled_tick_with_session(
     job_id: int,
     *,
     billing_runner: Callable[[Session, RunModel, int], dict] | None = None,
+    queued_run: RunModel | None = None,
 ) -> dict:
     """Execute scheduler tick for a job using an existing DB session.
 
@@ -619,8 +645,10 @@ def scheduled_tick_with_session(
     """
     _log_event("scheduled_tick_start", job_id=job_id)
     job = db.get(JobModel, job_id)
-    if job is None or job.archived_at is not None or not job.enabled:
+    if job is None or job.archived_at is not None or (not job.enabled and queued_run is None):
         _log_event("job_missing", job_id=job_id)
+        return {"started": False, "results": []}
+    if billing_runner is None and job_dispatch(db, job) != "web":
         return {"started": False, "results": []}
     if not job.tag_id:
         _log_event("job_missing_tag", job_id=job_id)
@@ -632,7 +660,13 @@ def scheduled_tick_with_session(
     first_failures: dict[int, str] = {}
 
     def start_run() -> None:
-        run = _create_run(db, job, triggered_by="scheduler")
+        if queued_run is None:
+            run = _create_run(db, job, triggered_by="scheduler")
+        else:
+            run = queued_run
+            run.status = RunStatus.RUNNING.value
+            run.started_at = datetime.now(timezone.utc)
+            db.commit()
         run_holder["run"] = run
         run_holder["run_id"] = int(run.id)
 
@@ -716,7 +750,7 @@ def scheduled_tick_with_session(
             "run_finished",
             job_id=job.id,
             run_id=run.id,
-            triggered_by="scheduler",
+            triggered_by="manual" if queued_run else "scheduler",
             finished_at=run.finished_at,
             status=run.status,
             duration_sec=duration_sec,
@@ -906,17 +940,20 @@ def reconcile_interrupted_runs(
 ) -> dict[str, int]:
     """Make attempts abandoned by an earlier process terminal and truthful.
 
-    The scheduler executes in this backend process, so a row that is still
-    ``running`` when a new process starts cannot still have a live worker. Leaving
-    it active would hide missed scheduled backups and make the run ledger lie.
+    Only the web scheduler's own attempts can be considered abandoned here.
+    An isolated billing worker can outlive a console restart.
     """
 
     observed_at = finished_at or datetime.now(timezone.utc)
     interrupted_message = "Interrupted by application restart"
-    target_runs = (
-        db.query(TargetRunModel).filter(TargetRunModel.status == RunStatus.RUNNING.value).all()
-    )
-    runs = db.query(RunModel).filter(RunModel.status == RunStatus.RUNNING.value).all()
+    targets_query = db.query(TargetRunModel).filter_by(status=RunStatus.RUNNING.value)
+    runs_query = db.query(RunModel).filter_by(status=RunStatus.RUNNING.value)
+    if binding := pilot_binding(db):
+        # Only the worker holding the scratch lock can reconcile pilot runs.
+        targets_query = targets_query.filter(~TargetRunModel.run.has(job_id=binding[0]))
+        runs_query = runs_query.filter(RunModel.job_id.is_distinct_from(binding[0]))
+    target_runs = targets_query.all()
+    runs = runs_query.all()
     maintenance_runs = (
         db.query(MaintenanceRunModel)
         .filter(MaintenanceRunModel.status == RunStatus.RUNNING.value)
@@ -979,7 +1016,8 @@ def schedule_jobs_on_startup(scheduler: AsyncIOScheduler, db: Session) -> None:
     # Adapt both types to ScheduledItem
     scheduled_items: list[ScheduledItem] = []
     for job in enabled_backup_jobs:
-        scheduled_items.append(ScheduledItem.from_backup_job(job))
+        if job_dispatch(db, job) == "web":
+            scheduled_items.append(ScheduledItem.from_backup_job(job))
     for maintenance_job in enabled_maintenance_jobs:
         scheduled_items.append(ScheduledItem.from_maintenance_job(maintenance_job))
 

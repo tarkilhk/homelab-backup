@@ -1,12 +1,13 @@
-import { Activity, CalendarClock, Rocket, ShieldCheck, Puzzle } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import AppCard from '../components/ui/AppCard'
+import { BriefcaseBusiness, CheckCircle2, CircleDashed, RefreshCw, Search, TriangleAlert } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
+import AppCard from '../components/ui/AppCard'
 import StatCard from '../components/StatCard'
-import { api, type TargetProtectionSummary } from '../api/client'
-import { formatLocalDateTime } from '../lib/dates'
+import { api, type TargetProtectionSummary as Target } from '../api/client'
+import { formatLocalDateTime, formatLocalDateTimeShort, parsePossiblyNaiveUtc } from '../lib/dates'
 import { Button } from '../components/ui/button'
+import '../styles/dashboard.css'
 
 function overdueDescription(consecutiveFailures: number): string {
   if (consecutiveFailures === 1) {
@@ -30,84 +31,142 @@ const repositoryWarnings = new Map([
   ['error', 'Repository scan failed'],
 ])
 
-function ProtectionStatus({ target, now, refresh }: {
-  target: TargetProtectionSummary
-  now: number
-  refresh: () => void
-}) {
-  const { gap_reason: reason, latest_success: backup, latest_attempt: attempt } = target
-  const review = (
-    <Link className="block font-medium underline underline-offset-2" to="/runs" state={{ openRunId: attempt?.run_id }}>
-      {attempt ? 'Review last run' : 'Review runs'}
-    </Link>
-  )
-  const observed = target.observed_at && Number.isFinite(Date.parse(target.observed_at))
-    ? target.observed_at : null
-  const storageWarning = target.evidence_status === 'ok' && observed
-    ? null : repositoryWarnings.get(target.evidence_status) ?? 'Evidence unavailable'
-  const guidance = target.next_action?.trim()
-  let label = storageWarning ?? 'Evidence unavailable'
-  let detail = guidance || 'Check the repository mount and the latest scan.'
-  let action = review
-  let warning = true
+function past(value: string | null, now: number) {
+  if (!value) return null
+  const time = parsePossiblyNaiveUtc(value).getTime()
+  return time <= now ? time : null
+}
 
-  switch (reason) {
+function age(time: number, now: number) {
+  const m = Math.floor((now - time) / 60000)
+  if (m < 1) return 'Just now'
+  if (m < 60) return m + 'm ago'
+  if (m < 1440) return Math.floor(m / 60) + 'h ago'
+  return Math.floor(m / 1440) + 'd ago'
+}
+
+function progress(t: Target, now: number) {
+  const receipt = t.evidence_status === 'receipt_only'
+  const observed = past(t.observed_at, now)
+  const scan = observed != null && ['ok', 'full', 'read_only'].includes(t.evidence_status)
+  const exported = past(t.latest_export_at, now)
+  const checked = past(t.last_verification_at, now)
+  const cut = past(t.latest_verified_at, now)
+  const file = t.latest_success
+  const verified = cut != null && checked != null && checked >= cut && t.latest_verified_target_run_id &&
+    (receipt || (scan && file && file.artifact_bytes > 0 && file.target_run_id === t.latest_verified_target_run_id &&
+      past(file.finished_at, now) === cut && checked === observed)) ? cut : null
+  const tested = t.last_restore_target_run_id ? past(t.last_restore_test_at, now) : null
+  const testedLatest = tested != null && verified != null && tested >= verified &&
+    t.last_restore_target_run_id === t.latest_verified_target_run_id
+  const failed = ['failed', 'partial'].includes(t.latest_attempt?.status ?? '')
+  const waiting = exported != null && (verified == null || exported > verified)
+  const warning = t.evidence_status === 'ok' && scan ? null :
+    receipt && verified != null ? 'Current availability unknown' :
+    repositoryWarnings.get(t.evidence_status) ?? 'Evidence unavailable'
+  const next = t.next_run_at ? parsePossiblyNaiveUtc(t.next_run_at).getTime() : NaN
+  let label = warning ?? 'Evidence unavailable'
+  let detail = t.next_action || 'Check the repository mount and the latest scan.'
+  let stale = false
+  switch (t.gap_reason) {
     case 'not_scheduled':
       label = 'Not scheduled'
-      detail = 'No active job covers this target.'
-      action = <Link className="block font-medium underline underline-offset-2" to={`/targets/${target.target_id}/jobs`}>Set up a schedule</Link>
+      detail = t.next_action || 'No active job covers this target.'
       break
     case 'never_succeeded':
       label = 'No verified backup'
-      detail = guidance || 'Check the target configuration and verify the backup files.'
-      action = <Link className="block font-medium underline underline-offset-2" to={`/targets/${target.target_id}/jobs`}>Review jobs</Link>
+      detail = t.next_action || 'Check the target configuration and verify the backup files.'
       break
     case 'scheduled_backup_missing':
       label = 'Backup overdue'
-      detail = overdueDescription(target.consecutive_failures)
-      break
-    case 'evidence_unavailable':
+      detail = overdueDescription(t.consecutive_failures)
       break
     case null:
-      if (
-        !storageWarning && observed && backup && backup.artifact_bytes > 0
-        && Date.parse(backup.finished_at) <= Date.parse(observed)
-        && target.covering_jobs.length && target.next_run_at && Number.isFinite(Date.parse(target.next_run_at))
-      ) {
-        if (Date.parse(target.next_run_at) > now) {
-          warning = false
+      if (!warning && verified != null && t.covering_jobs.length && Number.isFinite(next)) {
+        stale = next <= now
+        if (stale) {
+          label = 'Schedule information is stale'
+          detail = 'The reported next run has passed. Check for a newer result.'
+        } else if (waiting) {
+          label = 'Awaiting verification'
+          detail = 'Check the next repository scan.'
+        } else {
           label = 'Backup recorded'
-          detail = guidance || ''
-          break
+          detail = testedLatest ? '' : 'Test this backup in isolation.'
         }
-        label = 'Schedule information is stale'
-        detail = 'The reported next run has passed. Check for a newer result.'
-        action = <button type="button" className="font-medium underline underline-offset-2" onClick={refresh}>Refresh protection</button>
       }
   }
+  const attention = failed || label !== 'Backup recorded'
+  return { observed, exported, verified, tested, checked, testedLatest, receipt, warning, failed, label, detail, stale, attention }
+}
 
-  return (
-    <div className="max-w-64 space-y-1">
-      <strong className={warning ? 'text-red-700 dark:text-red-400' : 'font-medium'}>{label}</strong>
-      {detail && <p className="text-xs text-muted-foreground">{detail}</p>}
-      {storageWarning && storageWarning !== label && (
-        <p className="text-xs font-medium text-red-700 dark:text-red-400">{storageWarning}</p>
-      )}
-      {guidance && guidance !== detail && <p className="text-xs text-muted-foreground">{guidance}</p>}
-      {observed && (
-        <p className="text-xs text-muted-foreground">
-          Repository check <time dateTime={observed}>{formatLocalDateTime(observed)}</time>
-        </p>
-      )}
-      {action}
+function Evidence({ label, time, now, note, empty, highlight }: {
+  label: string, time: number | null, now: number, note?: string, empty: string, highlight?: boolean
+}) {
+  return <td>
+    <span className="step-label">{label}</span>
+    <div className="flex items-center gap-1.5">
+      {time != null ? <CheckCircle2 aria-hidden size={16} className="shrink-0 text-[var(--good)]" />
+        : <CircleDashed aria-hidden size={16} className="shrink-0 text-muted-foreground" />}
+      {time != null ? <time className={highlight ? 'font-semibold' : ''} dateTime={new Date(time).toISOString()}>
+        {age(time, now)}
+      </time> : <span className="text-muted-foreground">{empty}</span>}
     </div>
-  )
+    {time != null && <div className="stamp">{formatLocalDateTimeShort(time)}</div>}
+    {note && <div className="mt-1 text-xs text-muted-foreground">{note}</div>}
+  </td>
+}
+
+function ServiceRow({ target: t, facts: f, now, refresh }: {
+  target: Target, facts: ReturnType<typeof progress>, now: number, refresh: () => void
+}) {
+  const attempt = t.latest_attempt
+  const jobs = t.gap_reason === 'not_scheduled' || (t.gap_reason === 'never_succeeded' && !f.failed)
+  return <tr>
+    <th scope="row" className="font-normal">
+      {t.work && <span className="work"><BriefcaseBusiness size={13} aria-hidden />Work</span>}
+      <Link to="/targets" className="block font-semibold text-base">{t.target_name}</Link>
+      {t.covering_jobs.map(job => <Link key={job.job_id} to="/jobs" state={{ openJobId: job.job_id }}
+        className="block text-muted-foreground">{job.name}</Link>)}
+      {t.next_run_at && <div className="stamp">Next {formatLocalDateTimeShort(t.next_run_at)}</div>}
+      <details className="mt-1 text-xs text-muted-foreground">
+        <summary className="cursor-pointer py-1">Run details</summary>
+        <p>{t.plugin_name ?? 'No plugin'}</p>
+        <p>{attempt ? 'Last attempt · ' + attempt.status + ' · ' + formatLocalDateTime(attempt.started_at) : 'No attempts'}</p>
+        <p>Consecutive failures <span>{t.consecutive_failures}</span></p>
+        {f.observed != null && <p>Repository check <time dateTime={t.observed_at!}>{formatLocalDateTime(f.observed)}</time></p>}
+        {f.verified != null && <p>Verified {formatLocalDateTime(f.checked!)}</p>}
+      </details>
+    </th>
+    <Evidence label="Exported" time={f.exported} now={now} empty="No record" />
+    <Evidence label="Verified backup" time={f.verified} now={now} highlight empty={f.warning ? 'Unavailable' : 'Pending'}
+      note={f.receipt && f.verified != null ? 'Worker readback' : undefined} />
+    <Evidence label="Restore tested" time={f.tested} now={now} empty={t.last_restore_test_at ? 'Unavailable' : 'No test recorded'}
+      note={f.tested == null ? undefined : f.testedLatest ? 'Latest verified backup' : f.verified == null ? 'Historical test' : 'Earlier backup'} />
+    <td className="next-step">
+      {f.failed && <strong className="flex items-start gap-1.5 text-[var(--danger)]">
+        <TriangleAlert size={16} className="mt-0.5 shrink-0" aria-hidden />
+        <span>{attempt?.message || 'Latest backup failed'}</span>
+      </strong>}
+      {attempt?.status === 'running' && <strong>Backup in progress</strong>}
+      {(!f.failed || f.label !== 'Backup recorded') &&
+        <strong className={f.attention ? 'text-[var(--warn)]' : 'text-[var(--good)]'}>{f.label}</strong>}
+      {f.warning && f.warning !== f.label && <p className="text-[var(--warn)]">{f.warning}</p>}
+      {f.detail && (!f.failed || f.label !== 'Backup recorded') && <p>{f.detail}</p>}
+      {t.next_action && f.detail !== t.next_action && <p>{t.next_action}</p>}
+      {f.stale ? <button onClick={refresh}>Refresh protection</button> :
+        jobs ? <Link to={'/targets/' + t.target_id + '/jobs'}>{t.gap_reason === 'not_scheduled' ? 'Set up a schedule' : 'Review jobs'}</Link> :
+        <Link to="/runs" state={{ openRunId: attempt?.run_id }}>{attempt ? 'Review last run' : 'Review runs'}</Link>}
+    </td>
+  </tr>
 }
 
 export default function DashboardPage() {
   const navigate = useNavigate()
-  // Age the schedule displayed in an open tab without polling the repository.
+  const client = useQueryClient()
   const [now, setNow] = useState(Date.now)
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState('All')
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 60_000)
     return () => window.clearInterval(timer)
@@ -116,20 +175,17 @@ export default function DashboardPage() {
   const targets = targetsQuery.data
   const { data: jobs } = useQuery({ queryKey: ['jobs'], queryFn: api.listJobs })
   const { data: plugins } = useQuery({ queryKey: ['plugins'], queryFn: api.listPlugins })
-  const {
-    data: protection,
-    isLoading: protectionLoading,
-    isError: protectionError,
-    refetch: retryProtection,
-    isFetching: refreshingProtection,
-  } = useQuery({
-    queryKey: ['protection'],
-    queryFn: api.listProtection,
+  const summary = useQuery({
+    queryKey: ['protection'], queryFn: api.listProtection, refetchInterval: 60_000,
   })
-
+  const { data: protection, isError: protectionError } = summary
+  function refresh() {
+    setNow(Date.now())
+    void client.invalidateQueries({ type: 'active' })
+  }
   const reportedIds = new Set(protection?.map((item) => item.target_id))
   const missing = targets?.filter((target) => !reportedIds.has(target.id)) ?? []
-  const pending = protectionLoading || targetsQuery.isPending
+  const pending = summary.isPending || targetsQuery.isPending
   const unavailable = protectionError || targetsQuery.isError
 
   const { data: runs24 } = useQuery({
@@ -141,203 +197,94 @@ export default function DashboardPage() {
     },
   })
 
-  // Recent runs (latest N)
-  const RECENT_RUNS_LIMIT = 5
-  const { data: recentRuns, isError: historyError, isPending: loadingHistory } = useQuery({ queryKey: ['runs', 'recent'], queryFn: () => api.listRuns() })
-  const topRecentRuns = useMemo(() => (recentRuns ?? []).slice(0, RECENT_RUNS_LIMIT), [recentRuns])
+  const recent = useQuery({ queryKey: ['runs', 'recent'], queryFn: () => api.listRuns() })
+  const schedule = useQuery({ queryKey: ['jobs', 'upcoming'], queryFn: api.upcomingJobs })
+  const successCount = runs24?.filter(r => r.status === 'success').length ?? 0
+  const updated = Math.max(now, summary.dataUpdatedAt)
+  const all = (protection ?? []).map(target => ({ target, facts: progress(target, updated) }))
+    .sort((a, b) => Number(b.target.work) - Number(a.target.work) || Number(b.facts.attention) - Number(a.facts.attention))
+  const views = {
+    All: all,
+    Work: all.filter(row => row.target.work),
+    'Needs attention': all.filter(row => row.facts.attention),
+    'Untested': all.filter(row => !row.facts.testedLatest),
+  }
+  const shown = views[filter as keyof typeof views].filter(({ target }) =>
+    target.target_name.toLowerCase().includes(search.toLowerCase().trim()))
 
-  // Upcoming jobs (next N from scheduler)
-  const UPCOMING_JOBS_LIMIT = 5
-  const { data: upcomingAll, isError: scheduleError, isPending: loadingSchedule } = useQuery({ queryKey: ['jobs', 'upcoming'], queryFn: api.upcomingJobs })
-  const upcoming = useMemo(() => (upcomingAll ?? []).slice(0, UPCOMING_JOBS_LIMIT), [upcomingAll])
-
-  const metrics = useMemo(() => {
-    const targetsCount = targets?.length ?? undefined
-    const jobsCount = jobs?.length ?? undefined
-    const runsCount = runs24?.length ?? undefined
-    const successCount = runs24?.filter((r) => r.status === 'success').length ?? 0
-    const totalRuns = runs24?.length ?? 0
-    const successRate = totalRuns > 0 ? Math.round((successCount / totalRuns) * 100) : undefined
-    const pluginsCount = plugins?.length ?? undefined
-    return { targetsCount, jobsCount, runsCount, successRate, pluginsCount }
-  }, [targets, jobs, runs24, plugins])
-
-  return (
-    <div className="space-y-6">
-      <div className="relative overflow-hidden rounded-2xl p-6 border surface-card">
-        <h1 className="text-2xl font-semibold">Dashboard</h1>
-        <p className="text-sm text-muted-foreground">Overview of your homelab backups.</p>
+  return <div className="space-y-5">
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h1 className="text-[26px] sm:text-3xl font-semibold tracking-tight">Backup protection</h1>
+        <p className="mt-1 text-sm text-muted-foreground">Work services first · Times in {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
       </div>
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-        <StatCard label="Plugins" value={metrics.pluginsCount ?? '—'} icon={Puzzle} />
-        <StatCard label="Targets" value={metrics.targetsCount ?? '—'} icon={Rocket} onClick={() => navigate('/targets')} />
-        <StatCard label="Jobs" value={metrics.jobsCount ?? '—'} icon={CalendarClock} onClick={() => navigate('/jobs')} />
-        <StatCard label="Runs (24h)" value={metrics.runsCount ?? '—'} icon={Activity} onClick={() => navigate('/runs')} />
-        <StatCard label="Run success (24h)" value={metrics.successRate != null ? `${metrics.successRate}%` : '—'} icon={ShieldCheck} onClick={() => navigate('/runs')} />
+      <div className="flex items-center gap-3">
+        {!!summary.dataUpdatedAt && !protectionError && <span className="text-sm text-muted-foreground">
+          Updated {formatLocalDateTime(summary.dataUpdatedAt).slice(-8)}
+        </span>}
+        <Button variant="outline" className="gap-2 surface-card" onClick={refresh} disabled={summary.isFetching}>
+          <RefreshCw size={15} />Refresh
+        </Button>
       </div>
-      <AppCard>
-        <div className="mb-4">
-          <h2 className="text-lg font-semibold">Backup protection</h2>
-          <p className="text-sm text-muted-foreground">
-            Check schedule gaps and the last recorded backup. A successful run alone cannot prove recovery.
-          </p>
+    </header>
+    {pending && <p role="status">Loading protection facts…</p>}
+    {!pending && (unavailable || missing.length > 0) &&
+      <div role="alert" className="flex flex-wrap justify-between gap-3 rounded-lg border border-red-500/40 p-4 text-sm wrap-anywhere">
+        <div>
+          <strong>{unavailable ? 'Protection facts could not be loaded.' : 'Protection evidence missing for ' + missing.map(t => t.name).join(', ') + '.'}</strong>
+          <p>Check the API and repository scan, then retry.</p>
         </div>
-        {pending && <p className="text-sm text-muted-foreground">Loading protection facts…</p>}
-        {!pending && (unavailable || missing.length > 0) && (
-          <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/40 p-3 text-sm">
-            <div className="min-w-0">
-              <p className="font-medium">
-                {unavailable ? 'Protection facts could not be loaded.' : `Protection evidence missing for ${missing.map((target) => target.name).join(', ')}.`}
-              </p>
-              <p className="text-muted-foreground">Check the API and repository scan, then retry.</p>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={refreshingProtection || targetsQuery.isFetching}
-              onClick={() => { void targetsQuery.refetch(); void retryProtection() }}
-            >
-              Retry
-            </Button>
-          </div>
-        )}
-        {!pending && !unavailable && !targets?.length && !protection?.length && (
-          <p className="text-sm text-muted-foreground">No targets configured.</p>
-        )}
-        {!pending && !protectionError && !!protection?.length && (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[1080px] text-left text-sm">
-              <thead className="border-b text-xs uppercase tracking-wide text-muted-foreground">
-                <tr>
-                  <th className="pb-2 pr-4 font-medium">Target</th>
-                  <th className="pb-2 pr-4 font-medium">Status and next step</th>
-                  <th className="pb-2 pr-4 font-medium">Schedule</th>
-                  <th className="pb-2 pr-4 font-medium">Last attempt</th>
-                  <th className="pb-2 pr-4 font-medium">Last recorded backup</th>
-                  <th className="pb-2 pr-4 font-medium">Next run</th>
-                  <th className="pb-2 pr-4 text-center font-medium">Failures</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {protection.map((target) => (
-                  <tr key={target.target_id} className="align-top">
-                    <td className="py-3 pr-4">
-                      <button
-                        type="button"
-                        className="text-left font-medium hover:text-[hsl(var(--accent))]"
-                        onClick={() => navigate('/targets')}
-                      >
-                        {target.target_name}
-                      </button>
-                      <div className="text-xs text-muted-foreground">{target.plugin_name ?? 'No plugin'}</div>
-                    </td>
-                    <td className="py-3 pr-4">
-                      <ProtectionStatus target={target} now={now} refresh={() => void retryProtection()} />
-                    </td>
-                    <td className="py-3 pr-4">
-                      {target.covering_jobs.length ? (
-                        <div className="space-y-1">
-                          {target.covering_jobs.map((job) => (
-                            <button
-                              type="button"
-                              key={job.job_id}
-                              className="block text-left hover:text-[hsl(var(--accent))]"
-                              onClick={() => navigate('/jobs', { state: { openJobId: job.job_id } })}
-                            >
-                              {job.name}
-                            </button>
-                          ))}
-                        </div>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </td>
-                    <td className="py-3 pr-4">
-                      {target.latest_attempt ? (
-                        <>
-                          <div className="capitalize">{target.latest_attempt.status}</div>
-                          <div className="text-xs text-muted-foreground">
-                            {formatLocalDateTime(target.latest_attempt.started_at)}
-                          </div>
-                        </>
-                      ) : (
-                        <span className="text-muted-foreground">Never</span>
-                      )}
-                    </td>
-                    <td className="py-3 pr-4">
-                      {target.latest_success
-                        ? formatLocalDateTime(target.latest_success.finished_at)
-                        : <span className="text-muted-foreground">No evidence</span>}
-                    </td>
-                    <td className="py-3 pr-4 tabular-nums">
-                      {target.next_run_at ? formatLocalDateTime(target.next_run_at) : '—'}
-                    </td>
-                    <td className="py-3 pr-4 text-center font-mono tabular-nums">
-                      {target.consecutive_failures}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </AppCard>
-      <div className="grid gap-6 lg:grid-cols-2">
-        <AppCard title="Recent Runs" description={`Last ${RECENT_RUNS_LIMIT} runs`} onTitleClick={() => navigate('/runs')}>
-          {historyError ? (
-            <p className="text-sm">Run history unavailable. Check the API and reload the dashboard.</p>
-          ) : loadingHistory ? (
-            <p className="text-sm text-muted-foreground">Loading run history…</p>
-          ) : topRecentRuns.length === 0 ? (
-            <div className="text-sm text-muted-foreground">No recent runs.</div>
-          ) : (
-            <ul className="divide-y divide-border">
-              {topRecentRuns.map((r) => (
-                <li key={r.id} className="py-3 flex items-center justify-between text-sm cursor-pointer" onClick={() => navigate('/runs', { state: { openRunId: r.id } })}>
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className={
-                      'h-2.5 w-2.5 rounded-full ' +
-                      (r.status === 'success' ? 'bg-green-500' : r.status === 'failed' ? 'bg-red-500' : 'bg-yellow-500')
-                    } />
-                    <div className="flex-1 min-w-0">
-                      <div className="truncate font-medium">{r.job?.name ?? `Job ${r.job_id}`}</div>
-                      <div className="text-muted-foreground">{formatLocalDateTime(r.started_at)}</div>
-                    </div>
-                  </div>
-                  <span className={
-                    'ml-4 shrink-0 rounded-full px-2 py-0.5 text-xs ' +
-                    (r.status === 'success' ? 'bg-green-500/10 text-green-500' : r.status === 'failed' ? 'bg-red-500/10 text-red-500' : 'bg-yellow-500/10 text-yellow-500')
-                  }>
-                    {r.status}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </AppCard>
-        <AppCard title="Upcoming Jobs" description={`Next ${UPCOMING_JOBS_LIMIT} scheduled jobs`} onTitleClick={() => navigate('/jobs')}>
-          {scheduleError ? (
-            <p className="text-sm">Upcoming schedule unavailable. Check the scheduler and reload the dashboard.</p>
-          ) : loadingSchedule ? (
-            <p className="text-sm text-muted-foreground">Loading upcoming jobs…</p>
-          ) : upcoming.length > 0 ? (
-            <ul className="divide-y divide-border">
-              {upcoming.map((u) => (
-                <li key={u.job_id} className="py-3 flex items-center justify-between text-sm cursor-pointer" onClick={() => navigate(`/jobs`, { state: { openJobId: u.job_id } })}>
-                  <div className="truncate font-medium">{u.name}</div>
-                  <span
-                    className="ml-4 shrink-0 rounded-full border border-[hsl(var(--accent)/.35)] bg-[hsl(var(--accent)/.12)] text-[hsl(var(--accent))] px-2 py-0.5 text-xs font-mono tabular-nums"
-                  >
-                    {formatLocalDateTime(u.next_run_at)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="text-sm text-muted-foreground">No upcoming jobs reported.</div>
-          )}
-        </AppCard>
+        <Button variant="outline" disabled={summary.isFetching || targetsQuery.isFetching} onClick={refresh}>Retry</Button>
+      </div>}
+    {!pending && !unavailable && !targets?.length && !protection?.length &&
+      <section className="surface-card p-6 rounded-xl border">
+        <h2 className="font-semibold mb-3">No targets configured.</h2>
+        <Button asChild><Link to="/targets">Add a target</Link></Button>
+      </section>}
+    {!pending && !protectionError && !!protection?.length && <section className="protection">
+      <div className="tools">
+        <div role="group" aria-label="Filter services">
+          {Object.entries(views).map(([name, rows]) =>
+            <button key={name} aria-pressed={name === filter} onClick={() => setFilter(name)}>
+              {name} <span>{rows.length}</span>
+            </button>)}
+        </div>
+        <label className="flex items-center gap-2 border rounded-lg px-3 text-sm surface-card">
+          <Search size={16} aria-hidden className="text-muted-foreground" />
+          <input type="search" className="h-10 min-w-0 w-full" placeholder="Find a service" aria-label="Find a service"
+            value={search} onChange={event => setSearch(event.target.value)} />
+        </label>
       </div>
+      {shown.length ? <table aria-label="Service recovery evidence">
+        <thead><tr>{['Service & schedule', 'Exported', 'Verified backup', 'Restore tested', 'Status & next step'].map(title =>
+          <th scope="col" key={title}>{title}</th>)}</tr></thead>
+        <tbody>{shown.map(row => <ServiceRow key={row.target.target_id} {...row} now={updated} refresh={refresh} />)}</tbody>
+      </table> : <p role="status" className="p-6 text-center">No matching services.</p>}
+    </section>}
+    <h2 className="text-xl font-semibold tracking-tight pt-3">Activity</h2>
+    <div className="grid grid-cols-2 gap-4 sm:grid-cols-5 border-y py-4">
+      <StatCard label="Targets" value={targets?.length ?? '—'} to="/targets" />
+      <StatCard label="Jobs" value={jobs?.length ?? '—'} to="/jobs" />
+      <StatCard label="Plugins" value={plugins?.length ?? '—'} />
+      <StatCard label="Runs (24h)" value={runs24?.length ?? '—'} to="/runs" />
+      <StatCard label="Run success (24h)" value={runs24?.length ? Math.round(successCount / runs24.length * 100) + '%' : '—'} to="/runs" />
     </div>
-  )
+    <div className="grid gap-5 lg:grid-cols-2">
+      <AppCard title="Recent Runs" onTitleClick={() => navigate('/runs')}>
+        {recent.isError ? 'Run history unavailable. Check the API and reload the dashboard.' :
+          recent.isPending ? 'Loading run history…' : !recent.data.length ? 'No recent runs.' :
+          recent.data.slice(0, 5).map(r => <Link key={r.id} to="/runs" state={{ openRunId: r.id }} className="activity">
+            <span>{r.job?.name ?? r.display_job_name}<small>{formatLocalDateTime(r.started_at)}</small></span>
+            <span className={r.status === 'failed' ? 'text-[var(--danger)]' : ''}>{r.status}</span>
+          </Link>)}
+      </AppCard>
+      <AppCard title="Upcoming Jobs" onTitleClick={() => navigate('/jobs')}>
+        {schedule.isError ? 'Upcoming schedule unavailable. Check the scheduler and reload the dashboard.' :
+          schedule.isPending ? 'Loading upcoming jobs…' : !schedule.data.length ? 'No upcoming jobs reported.' :
+          schedule.data.slice(0, 5).map(job => <Link key={job.job_id} to="/jobs" state={{ openJobId: job.job_id }} className="activity">
+            {job.name}<small>{formatLocalDateTimeShort(job.next_run_at)}</small>
+          </Link>)}
+      </AppCard>
+    </div>
+  </div>
 }

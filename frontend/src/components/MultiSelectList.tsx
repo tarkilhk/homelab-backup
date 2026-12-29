@@ -23,21 +23,32 @@ export default function MultiSelectList({ options, values, onChange, className, 
       aria-multiselectable={true}
       aria-label={ariaLabel}
       className={cn('border rounded bg-background min-h-[8rem] max-h-64 overflow-auto p-1 focus:outline-none focus-visible:ring-2 ring-[hsl(var(--accent))]', className)}
-      tabIndex={0}
     >
-      {options.map((opt) => {
+      {options.map((opt, index) => {
         const selected = values.includes(opt.value)
         return (
           <div
             key={opt.value}
             role="option"
             aria-selected={selected}
-            tabIndex={-1}
+            tabIndex={index === 0 ? 0 : -1}
+            onKeyDown={event => {
+              const item = event.currentTarget
+              switch (event.key) {
+                case " ": case "Enter": toggle(opt.value); break
+                case "ArrowDown": (item.nextElementSibling as HTMLElement)?.focus(); break
+                case "ArrowUp": (item.previousElementSibling as HTMLElement)?.focus(); break
+                case "Home": (item.parentElement?.firstElementChild as HTMLElement)?.focus(); break
+                case "End": (item.parentElement?.lastElementChild as HTMLElement)?.focus(); break
+                default: return
+              }
+              event.preventDefault()
+            }}
             onClick={() => toggle(opt.value)}
             onDoubleClick={() => onItemDoubleClick?.(opt.value)}
             className={cn(
-              'px-3 py-2 rounded cursor-pointer select-none',
-              selected ? 'bg-[hsl(var(--accent)/.22)] text-[hsl(var(--accent-foreground))]' : 'hover:bg-[hsl(var(--accent)/.10)]'
+              'px-3 py-2.5 rounded wrap-anywhere cursor-pointer select-none',
+              selected ? 'bg-[hsl(var(--accent)/.22)] text-foreground font-semibold' : 'hover:bg-[hsl(var(--accent)/.10)]'
             )}
           >
             {opt.label}

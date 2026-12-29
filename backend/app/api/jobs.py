@@ -1,7 +1,7 @@
 """Jobs API router."""
 
 import logging
-from typing import List
+from typing import List, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -11,15 +11,22 @@ from app.models import Job as JobModel
 from app.models import Run as RunModel
 from app.schemas import Job, JobCreate, JobUpdate, Run, UpcomingJob
 from app.services import JobService, RunService
+from app.services.jobs import job_dispatch
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 logger = logging.getLogger(__name__)
 
 
-@router.get("/", response_model=List[Job])
-def list_jobs(db: Session = Depends(get_session)) -> List[JobModel]:
-    svc = JobService(db)
-    return svc.list()
+class JobListing(Job):
+    schedule_owner: Literal["web", "worker", "blocked"]
+
+
+@router.get("/")
+def list_jobs(db: Session = Depends(get_session)) -> list[JobListing]:
+    return [
+        JobListing(**Job.model_validate(job).model_dump(), schedule_owner=job_dispatch(db, job))
+        for job in JobService(db).list()
+    ]
 
 
 # NOTE: Define static paths before dynamic `/{job_id}` to avoid path conflicts
@@ -56,6 +63,8 @@ def update_job(job_id: int, payload: JobUpdate, db: Session = Depends(get_sessio
     update_data = payload.model_dump(exclude_unset=True)
     try:
         return svc.update(job_id, **update_data)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid job fields") from None
     except KeyError as exc:
         key = str(exc).strip("'")
         if key == "job_not_found":

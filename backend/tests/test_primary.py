@@ -96,7 +96,8 @@ def setup(root, store, source, key):
         job = Job(name="Invoice pilot", tag=tag, schedule_cron="*/15 * * * *")
         db.add_all([job, TargetTag(target=target, tag=tag, origin="DIRECT")])
         db.commit()
-        return BillingPilot(engine, job.id, target.id, store, source, key, scratch, marker)
+        catalog = engine.execution_options(billing_pilot=(job.id, target.id))
+        return BillingPilot(catalog, job.id, target.id, store, source, key, scratch, marker)
 
 
 @pytest.fixture
@@ -269,3 +270,135 @@ def test_publisher_retains_worker_lock_until_process_exit(pilot, monkeypatch):
             child.kill()
             child.wait()
     assert pilot.tick()["results"][0]["status"] == "success"
+
+
+@pytest.fixture
+def console(pilot, proxy_headers, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.core.db import get_session
+    from app.main import app
+
+    engine = create_engine(
+        pilot.engine.url, execution_options={"billing_pilot": (pilot.job_id, pilot.target_id)}
+    )
+
+    def catalog():
+        with Session(engine) as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, catalog)
+    # Route-only app. The worker and web startup are exercised independently.
+    yield TestClient(app, headers=proxy_headers, backend_options={"use_uvloop": True})
+    engine.dispose()
+
+
+def test_console_queues_one_manual_capture_for_restarted_worker(pilot, console, tmp_path):
+    from dataclasses import replace
+    from threading import Event
+
+    from apscheduler.events import EVENT_JOB_EXECUTED
+
+    job = f"/api/v1/jobs/{pilot.job_id}"
+    tag = console.get(job).json()["tag_id"]
+    assert console.put(job, json={"enabled": False}).status_code == 200
+    assert console.post(job + "/run", headers={"X-HB-Role": "viewer"}).status_code == 403
+    queued = console.post(job + "/run").json()
+    assert queued["status"] == "queued"
+    assert console.post(f"/api/v1/jobs/by-tag/{tag}/run").json()[0]["id"] == queued["id"]
+    assert not pilot.store.points and not pilot.source.count
+
+    timer = replace(pilot).scheduler(tmp_path)
+    done = Event()
+    timer.add_listener(
+        lambda e: done.set() if e.job_id == "heartbeat" else None, EVENT_JOB_EXECUTED
+    )
+    timer.start()
+    try:
+        assert done.wait(5)
+    finally:
+        timer.shutdown()
+    run = console.get(f"/api/v1/runs/{queued['id']}").json()
+    assert run["status"] == "success" and run["target_runs"][0]["status"] == "success"
+    assert len(console.get("/api/v1/runs/").json()) == pilot.source.count == 1
+
+
+def test_web_restart_and_tick_leave_live_worker_alone(pilot):
+    from unittest.mock import Mock
+
+    from app.core.scheduler import schedule_jobs_on_startup, scheduled_tick_with_session
+
+    with Session(pilot.engine) as db:
+        run = Run(job_id=pilot.job_id, status="running")
+        db.add(TargetRun(run=run, target_id=pilot.target_id, status="running"))
+        db.commit()
+        scheduler = Mock()
+        schedule_jobs_on_startup(scheduler, db)
+        scheduler.add_job.assert_not_called()
+        assert not scheduled_tick_with_session(db, pilot.job_id)["started"]
+        assert db.query(Run).one().status == "running"
+        assert db.query(TargetRun).one().status == "running"
+
+
+def test_worker_reloads_utc_cron_and_suppresses_stale_fires(pilot, console, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from unittest.mock import Mock
+
+    web_schedule = Mock()
+    monkeypatch.setattr("app.core.scheduler.reschedule_job", web_schedule)
+    job = f"/api/v1/jobs/{pilot.job_id}"
+    timer = pilot.scheduler(tmp_path)
+    timer.start(paused=True)
+    try:
+        stale = timer.get_job("billing")
+        assert console.get("/api/v1/jobs/").json()[0]["schedule_owner"] == "worker"
+        assert console.put(job, json={"schedule_cron": "90 * * * *"}).status_code == 422
+        assert console.put(job, json={"schedule_cron": "0 3 * * *"}).status_code == 200
+        web_schedule.assert_not_called()
+        assert not stale.func(*stale.args, **stale.kwargs)["started"]
+        pulse = timer.get_job("heartbeat")
+        pulse.func(*pulse.args, **pulse.kwargs)
+        upcoming = console.get("/api/v1/jobs/upcoming").json()
+        next_run = datetime.fromisoformat(upcoming[0]["next_run_at"])
+        assert next_run.astimezone(timezone.utc).hour == 3
+        assert timer.get_job("billing").next_run_time == next_run
+        assert console.put(job, json={"enabled": False}).status_code == 200
+        pulse.func(*pulse.args, **pulse.kwargs)
+        assert timer.get_job("billing") is None
+        assert console.get("/api/v1/jobs/upcoming").json() == []
+        assert not pilot.tick()["started"] and not pilot.source.count
+        assert console.put(job, json={"enabled": True}).status_code == 200
+        pulse.func(*pulse.args, **pulse.kwargs)
+        assert timer.get_job("billing").next_run_time == next_run
+    finally:
+        timer.shutdown()
+
+
+def test_mixed_pilot_tag_blocks_queued_and_scheduled_capture(pilot, console):
+    job = f"/api/v1/jobs/{pilot.job_id}"
+    queued = console.post(job + "/run").json()
+    with Session(pilot.engine) as db:
+        tag_id = db.get(Job, pilot.job_id).tag_id
+        db.add(TargetTag(target=Target(name="Other"), tag_id=tag_id, origin="DIRECT"))
+        db.commit()
+    assert console.post(job + "/run").status_code == 409
+    assert console.get("/api/v1/jobs/").json()[0]["schedule_owner"] == "blocked"
+    assert console.get("/api/v1/jobs/upcoming").json() == []
+    assert not pilot.tick()["started"]
+    assert console.get(f"/api/v1/runs/{queued['id']}").json()["status"] == "failed"
+    assert not pilot.source.count
+
+
+def test_only_bound_job_can_request_a_cut_and_due_tick_claims_it_once(pilot, console):
+    from concurrent.futures import ThreadPoolExecutor
+
+    job = f"/api/v1/jobs/{pilot.job_id}"
+    tag = console.get(job).json()["tag_id"]
+    duplicate = {"name": "Other job", "tag_id": tag, "schedule_cron": "0 1 * * *"}
+    assert console.post("/api/v1/jobs/", json=duplicate).status_code == 409
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        first, second = clients.map(console.post, [job + "/run", job + "/run"])
+    assert first.json()["id"] == second.json()["id"]
+    assert pilot.tick()["results"][0]["status"] == "success"
+    assert not pilot.tick(manual_only=True)["started"]
+    assert len(console.get("/api/v1/runs/").json()) == pilot.source.count == 1

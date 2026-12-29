@@ -1,7 +1,8 @@
-import { useParams, useLocation } from 'react-router-dom'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import '../styles/operations.css'
+import { Link, useParams, useLocation } from 'react-router-dom'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient, useQueries } from '@tanstack/react-query'
-import { api, type JobCreate, type Job, type Tag, type TagTargetAttachment, type RetentionRule, type RetentionPolicy } from '../api/client'
+import { api, type JobCreate, type JobUpdate, type Job, type Tag, type TagTargetAttachment, type RetentionRule, type RetentionPolicy } from '../api/client'
 import { formatLocalDateTime } from '../lib/dates'
 import { Button } from '../components/ui/button'
 import { useConfirm } from '../components/confirm-context'
@@ -9,8 +10,6 @@ import {
   Archive,
   Pencil,
   Play,
-  Check,
-  X,
   Plus,
   Target as TargetIcon,
   Sparkles,
@@ -18,6 +17,12 @@ import {
 } from 'lucide-react'
 import AppCard from '../components/ui/AppCard'
 import IconButton from '../components/IconButton'
+
+const scheduleLabels = {
+  worker: 'Billing worker · UTC',
+  web: 'Web scheduler · Asia/Singapore',
+  blocked: 'Blocked · Check tag membership',
+}
 
 export default function JobsPage() {
   const confirm = useConfirm()
@@ -42,7 +47,7 @@ export default function JobsPage() {
   }, [tags])
 
   // Jobs listing for table below
-  const { data: jobs } = useQuery({
+  const { data: jobs, isLoading, isError } = useQuery({
     queryKey: ['jobs'],
     queryFn: api.listJobs,
   })
@@ -57,7 +62,7 @@ export default function JobsPage() {
   // Fetch target lists per tag for all tags present in jobs (used for counts + hover tooltips)
   const tagTargetsQueries = useQueries({
     queries: jobTagIds.map((tid) => ({
-      queryKey: ['tag', tid, 'targets'],
+      queryKey: ['tags', tid, 'targets'],
       queryFn: () => api.listTargetsForTag(tid),
       staleTime: 30_000,
     })),
@@ -90,6 +95,7 @@ export default function JobsPage() {
   })
 
   // Retention override state
+  const [retentionChanged, setRetentionChanged] = useState(false)
   const [retentionOverride, setRetentionOverride] = useState<'global' | 'custom'>('global')
   const [retentionDaily, setRetentionDaily] = useState<number>(7)
   const [retentionWeekly, setRetentionWeekly] = useState<number>(4)
@@ -108,16 +114,15 @@ export default function JobsPage() {
 
   // Parse retention policy from job
   const loadRetentionFromJob = (job: Job) => {
+    setRetentionChanged(false)
     if (job.retention_policy_json) {
       try {
         const policy: RetentionPolicy = JSON.parse(job.retention_policy_json)
         if (policy.rules && policy.rules.length > 0) {
           setRetentionOverride('custom')
-          for (const rule of policy.rules) {
-            if (rule.unit === 'day') setRetentionDaily(rule.window)
-            else if (rule.unit === 'week') setRetentionWeekly(rule.window)
-            else if (rule.unit === 'month') setRetentionMonthly(rule.window)
-          }
+          setRetentionDaily(policy.rules.find((r) => r.unit === 'day')?.window ?? 0)
+          setRetentionWeekly(policy.rules.find((r) => r.unit === 'week')?.window ?? 0)
+          setRetentionMonthly(policy.rules.find((r) => r.unit === 'month')?.window ?? 0)
           return
         }
       } catch { /* ignore */ }
@@ -130,6 +135,7 @@ export default function JobsPage() {
 
   // Reset retention state
   const resetRetentionState = useCallback(() => {
+    setRetentionChanged(false)
     setRetentionOverride('global')
     setRetentionDaily(7)
     setRetentionWeekly(4)
@@ -142,15 +148,12 @@ export default function JobsPage() {
 
   // Edit/Archive state (edit happens via the top form)
   const [editingId, setEditingId] = useState<number | null>(null)
+  const owner = editingId ? jobs?.find(job => job.id === editingId)?.schedule_owner : 'web'
   // Controls visibility of the create/edit card; hidden by default
   const [showEditor, setShowEditor] = useState<boolean>(false)
 
-  // Transient per-job status after clicking Run Now: pending/success/error
-  const [runStatusByJobId, setRunStatusByJobId] = useState<
-    Partial<Record<number, 'success' | 'error'>>
-  >({})
-  const [runPendingByJobId, setRunPendingByJobId] = useState<
-    Partial<Record<number, boolean>>
+  const [runRequests, setRunRequests] = useState<
+    Partial<Record<number, 'pending' | 'error' | { id: number; status: string }>>
   >({})
 
   // Filters for jobs table
@@ -162,8 +165,8 @@ export default function JobsPage() {
 
   // No date or name filters currently
 
-  const filteredJobs: Job[] = useMemo(() => {
-    return ((jobs ?? []) as Job[])
+  const filteredJobs = useMemo(() => {
+    return (jobs ?? [])
       .filter((j) => (filters.status ? String(j.enabled) === filters.status : true))
       .filter((j) => (filters.tagId ? j.tag_id === filters.tagId : true))
   }, [jobs, filters])
@@ -203,9 +206,9 @@ export default function JobsPage() {
       return `Every day at ${formatAmPm(hour, min)}`
     }
 
-    // weekly - single day-of-week 0-6 or 7
-    if (min !== null && hour !== null && domS === '*' && monS === '*' && /^(?:[0-7]|[0-7]-[0-7]|[0-7](?:,[0-7])*)$/.test(dowS)) {
-      const dayMap = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+    // APScheduler numbers weekdays from Monday (0) to Sunday (6).
+    if (min !== null && hour !== null && domS === '*' && monS === '*' && /^(?:[0-6]|[0-6]-[0-6]|[0-6](?:,[0-6])*)$/.test(dowS)) {
+      const dayMap = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
       let dayText = dowS
       if (/^\d+$/.test(dowS)) dayText = dayMap[Number(dowS)]
       else if (/^\d-\d$/.test(dowS)) {
@@ -285,7 +288,7 @@ export default function JobsPage() {
 
   // Update defaults when a specific target page is used
   useLayoutEffect(() => {
-    if (Number.isFinite(targetId as number) && target) {
+    if (Number.isFinite(targetId as number) && target && editingId === null) {
       setForm((prev) => ({
         ...prev,
         name: prev.name || `${target.name} Backup`,
@@ -294,7 +297,7 @@ export default function JobsPage() {
       // Reset suggestion state when auto-seeding from target
       setNameSuggested(false)
     }
-  }, [target?.name, targetId, target])
+  }, [targetId, target, editingId])
 
   // Auto-suggest name when cron or tag changes, but only if the name is empty
   // or the user explicitly opted-in by clicking the sparkles button.
@@ -310,12 +313,11 @@ export default function JobsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.schedule_cron, selectedTagId])
 
-  // (Removed per new behavior; handled by combined effect above.)
-
   const createMut = useMutation({
     mutationFn: (payload: JobCreate) => api.createJob(payload),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['jobs'] })
+      qc.invalidateQueries({ queryKey: ['protection'] })
       // Reset the form after creation
       if (Number.isFinite(targetId as number) && target) {
         setForm({ name: `${target.name} Backup`, schedule_cron: '0 2 * * *', enabled: 'true' })
@@ -329,11 +331,12 @@ export default function JobsPage() {
   })
 
   const updateMut = useMutation({
-    mutationFn: ({ id, body }: { id: number; body: { name: string; schedule_cron: string; enabled: boolean; tag_id?: number; retention_policy_json?: string | null } }) =>
+    mutationFn: ({ id, body }: { id: number; body: JobUpdate }) =>
       api.updateJob(id, body),
     onSuccess: () => {
       setEditingId(null)
       qc.invalidateQueries({ queryKey: ['jobs'] })
+      qc.invalidateQueries({ queryKey: ['protection'] })
       resetRetentionState()
       setShowEditor(false)
     },
@@ -347,28 +350,35 @@ export default function JobsPage() {
     },
   })
 
-  // If navigated with openJobId, preload the edit form with that job
-  useEffect(() => {
-    if (!preselectJobId || !Array.isArray(jobs)) return
-    const j = (jobs as Job[]).find((it) => it.id === preselectJobId)
-    if (j) {
-      setEditingId(j.id)
-      setForm({ name: j.name, schedule_cron: j.schedule_cron, enabled: String(j.enabled) as 'true' | 'false' })
-      loadRetentionFromJob(j)
-      if (!Number.isFinite(targetId as number)) {
-        setSelectedTagId(j.tag_id)
-      }
-      setShowEditor(true)
-    }
-  }, [preselectJobId, jobs, targetId])
+  const editJob = useCallback((job: Job) => {
+    setEditingId(job.id)
+    setNameSuggested(false)
+    setForm({ name: job.name, schedule_cron: job.schedule_cron, enabled: String(job.enabled) })
+    loadRetentionFromJob(job)
+    setSelectedTagId(job.tag_id)
+    setShowEditor(true)
+  }, [])
 
-  // Trigger a manual run for a job
+  // Consume a dashboard selection once. Refetching jobs must not reopen a saved editor.
+  const openedJobId = useRef<number | null>(null)
+  useEffect(() => {
+    if (!preselectJobId || openedJobId.current === preselectJobId) return
+    const job = jobs?.find((item) => item.id === preselectJobId)
+    if (job) {
+      openedJobId.current = job.id
+      editJob(job)
+    }
+  }, [preselectJobId, jobs, editJob])
+
   const runNowMut = useMutation({
     mutationFn: (id: number) => api.runJobNow(id),
-    onSuccess: () => {
-      // Refresh runs if anyone is observing them
+    onMutate: (id) => setRunRequests((prev) => ({ ...prev, [id]: 'pending' })),
+    onSuccess: (run, id) => {
+      setRunRequests((prev) => ({ ...prev, [id]: { id: run.id, status: run.status } }))
       qc.invalidateQueries({ queryKey: ['runs'] })
+      qc.invalidateQueries({ queryKey: ['protection'] })
     },
+    onError: (_, id) => setRunRequests((prev) => ({ ...prev, [id]: 'error' })),
   })
 
   // If on a target-specific page, find its AUTO tag to use as default tag selection
@@ -382,35 +392,24 @@ export default function JobsPage() {
     enabled: Number.isFinite(targetId as number),
   })
 
-  // For the form panel, compute the current tag whose targets will be affected
-  const currentFormTagId = useMemo(() => {
-    return Number.isFinite(targetId as number) ? (autoTagId ?? null) : (selectedTagId === '' ? null : (selectedTagId as number))
-  }, [autoTagId, selectedTagId, targetId])
+  const targetScoped = Number.isFinite(targetId)
+  const currentFormTagId = targetScoped && !editingId ? autoTagId : selectedTagId || null
 
   // Fetch dynamic target count for the currently selected tag in the form
-  const { data: currentFormTagTargets } = useQuery({
-    queryKey: ['tag', currentFormTagId, 'targets'],
+  const { data: currentFormTagTargets, isLoading: loadingTargets } = useQuery({
+    queryKey: ['tags', currentFormTagId, 'targets'],
     queryFn: async () => await api.listTargetsForTag(currentFormTagId as number),
     enabled: Number.isFinite(currentFormTagId as unknown as number),
     staleTime: 15_000,
   })
-  const currentFormTagTargetCount = (currentFormTagTargets ?? []).length
   const currentFormTagTargetNames = (currentFormTagTargets ?? []).map((t) => t.target.name)
 
   useEffect(() => {
-    // When viewing jobs scoped to a target, always reflect that target's AUTO tag
-    if (Number.isFinite(targetId as number) && autoTagId) {
-      setSelectedTagId(autoTagId as number)
-      setFilters((f) => ({ ...f, tagId: autoTagId as number }))
-    }
-  }, [autoTagId, targetId])
-
-  // When landing on a target-scoped Jobs page from Targets, open the editor panel by default
-  useEffect(() => {
-    if (Number.isFinite(targetId as number) && autoTagId && !showEditor && editingId === null) {
+    if (targetScoped && autoTagId) {
+      setFilters((f) => ({ ...f, tagId: autoTagId }))
       setShowEditor(true)
     }
-  }, [targetId, autoTagId, showEditor, editingId])
+  }, [autoTagId, targetScoped])
 
   // Cancel editing helper (used by Cancel button and Escape key)
   const cancelEditing = useCallback((): void => {
@@ -439,173 +438,83 @@ export default function JobsPage() {
   }, [cancelEditing, editingId, showEditor])
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="operations space-y-6">
+      <header>
         <div>
           <h1 className="text-2xl font-semibold">Jobs</h1>
           <p className="text-sm text-muted-foreground">
             {Number.isFinite(targetId as number)
               ? 'Create a job for this target.'
-              : 'Pick a target and create a job.'}
+              : 'Schedule backups by tag or run a job now.'}
           </p>
         </div>
         <IconButton
           variant="accent"
           aria-label="Add Job"
           onClick={() => {
-            setEditingId(null)
-            setForm({ name: '', schedule_cron: '', enabled: 'true' })
-            setSelectedTagId('')
-            setNameSuggested(false)
-            resetRetentionState()
+            cancelEditing()
             setShowEditor(true)
           }}
         >
           <Plus className="h-4 w-4" aria-hidden="true" /> Add Job
         </IconButton>
-      </div>
+      </header>
 
       {(showEditor || editingId !== null) && (
         <AppCard title={editingId ? 'Update Job' : (Number.isFinite(targetId as number) ? (target ? target.name : 'Target') : 'New Job')}>
         <form
-          className="grid gap-4 sm:grid-cols-2"
+          key={editingId}
+          className="grid gap-4 items-start sm:grid-cols-2"
           onSubmit={(e) => {
             e.preventDefault()
-            if (editingId) {
-              updateMut.mutate({
-                id: editingId,
-                body: {
-                  name: form.name,
-                  schedule_cron: form.schedule_cron,
-                  enabled: form.enabled === 'true',
-                  tag_id: Number.isFinite(targetId as number) ? (autoTagId ?? undefined) : (selectedTagId as number),
-                  retention_policy_json: buildRetentionPolicyJson(),
-                },
-              })
-            } else {
-              const tagToUse = Number.isFinite(targetId as number)
-                ? (autoTagId as number | null)
-                : (selectedTagId as number)
-              if (!tagToUse) return
-              const payload: JobCreate = {
-                tag_id: tagToUse,
-                name: form.name,
-                schedule_cron: form.schedule_cron,
-                enabled: form.enabled === 'true',
-                retention_policy_json: buildRetentionPolicyJson(),
-              }
-              createMut.mutate(payload)
+            if (!currentFormTagId) return
+            const body: JobCreate = {
+              name: form.name,
+              schedule_cron: form.schedule_cron,
+              enabled: form.enabled === 'true',
+              tag_id: currentFormTagId,
             }
+            if (!editingId || retentionChanged) body.retention_policy_json = buildRetentionPolicyJson()
+            if (editingId) updateMut.mutate({ id: editingId, body })
+            else createMut.mutate(body)
           }}
         >
-          {(!Number.isFinite(targetId as number)) ? (
-            // Global Jobs page: render Tag and Cron with aligned input row
-            <div className="sm:col-span-2 grid gap-x-4">
-              {/* Label row */}
-              <div className="grid sm:grid-cols-2 gap-x-4">
-                <label className="text-sm" htmlFor="job-tag-select">Tag</label>
-                <label className="text-sm" htmlFor="cron-input">Cron</label>
-              </div>
-              {/* Input row (aligned) */}
-              <div className="grid sm:grid-cols-2 gap-x-4">
-                <div>
-                  <select
-                    id="job-tag-select"
-                    className="border rounded px-3 py-2 bg-background w-full"
-                    value={selectedTagId}
-                    onChange={(e) => setSelectedTagId(e.target.value === '' ? '' : Number(e.target.value))}
-                    aria-label="Tag"
-                    required
-                  >
-                    <option value="" disabled>Select a tag…</option>
-                    {(tags ?? []).map((t: Tag) => (
-                      <option key={t.id} value={t.id}>{t.display_name}</option>
-                    ))}
-                  </select>
-                  {currentFormTagId && (
-                    <div
-                      className="mt-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-muted-foreground"
-                      title={(currentFormTagTargetNames.length ? currentFormTagTargetNames.join('\n') : '')}
-                    >
-                      <TargetIcon className="h-3.5 w-3.5" />
-                      <span>{currentFormTagTargetCount || '—'}</span>
-                      <span className="opacity-75">targets</span>
-                    </div>
-                  )}
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      id="cron-input"
-                      className="border rounded px-3 py-2 font-mono w-44"
-                      placeholder="0 2 * * *"
-                      value={form.schedule_cron}
-                      onChange={(e) => setForm({ ...form, schedule_cron: e.target.value })}
-                      required
-                    />
-                    <span className="text-sm md:text-base text-gray-500 whitespace-nowrap" aria-live="polite">
-                      {humanCron ?? '—'}
-                    </span>
-                  </div>
-                  <span className="block mt-1 text-xs text-gray-500">Use standard 5-field crontab, e.g., 0 2 * * * for 2:00 AM daily.</span>
-                </div>
-              </div>
-            </div>
-          ) : (
-            // Target-specific page: show fixed Tag (AUTO) and Cron fields aligned like the global layout
-            <div className="sm:col-span-2 grid gap-x-4">
-              {/* Label row */}
-              <div className="grid sm:grid-cols-2 gap-x-4">
-                <label className="text-sm" htmlFor="job-tag-select">Tag</label>
-                <label className="text-sm" htmlFor="cron-input">Cron</label>
-              </div>
-              {/* Input row */}
-              <div className="grid sm:grid-cols-2 gap-x-4">
-                <div>
-                  <select
-                    id="job-tag-select"
-                    className="border rounded px-3 py-2 bg-muted/50 w-full"
-                    value={currentFormTagId ?? ''}
-                    onChange={() => { /* Tag is fixed to AUTO for the target */ }}
-                    aria-label="Tag"
-                    disabled
-                  >
-                    <option value="">Select a tag…</option>
-                    {(tags ?? []).map((t: Tag) => (
-                      <option key={t.id} value={t.id}>{t.display_name}</option>
-                    ))}
-                  </select>
-                  {currentFormTagId && (
-                    <div
-                      className="mt-2 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-muted-foreground"
-                      title={(currentFormTagTargetNames.length ? currentFormTagTargetNames.join('\n') : '')}
-                    >
-                      <TargetIcon className="h-3.5 w-3.5" />
-                      <span>{currentFormTagTargetCount || '—'}</span>
-                      <span className="opacity-75">targets</span>
-                    </div>
-                  )}
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      id="cron-input"
-                      className="border rounded px-3 py-2 font-mono w-44"
-                      placeholder="0 2 * * *"
-                      value={form.schedule_cron}
-                      onChange={(e) => setForm({ ...form, schedule_cron: e.target.value })}
-                      required
-                    />
-                    <span className="text-sm md:text-base text-gray-500 whitespace-nowrap" aria-live="polite">
-                      {humanCron ?? '—'}
-                    </span>
-                  </div>
-                  <span className="block mt-1 text-xs text-gray-500">Use standard 5-field crontab, e.g., 0 2 * * * for 2:00 AM daily.</span>
-                </div>
-              </div>
-            </div>
-          )}
-          <div className="grid gap-1 sm:col-start-1 sm:row-start-2">
+          <div className="grid gap-1">
+            <label className="text-sm" htmlFor="job-tag-select">Tag</label>
+            <select
+              id="job-tag-select"
+              className="border rounded px-3 py-2 bg-background"
+              value={currentFormTagId ?? ''}
+              onChange={(e) => setSelectedTagId(Number(e.target.value))}
+              disabled={targetScoped}
+              required
+            >
+              <option value="" disabled>Select a tag…</option>
+              {tags?.map((t) => <option key={t.id} value={t.id}>{t.display_name}</option>)}
+            </select>
+            {currentFormTagId && (
+              <p className="text-xs text-muted-foreground">
+                {loadingTargets ? 'Loading targets…' : !currentFormTagTargets ? 'Target list unavailable'
+                  : currentFormTagTargetNames.length ? currentFormTagTargetNames.join(', ') : 'No targets'}
+              </p>
+            )}
+          </div>
+          <div className="grid gap-1">
+            <label className="text-sm" htmlFor="cron-input">Cron</label>
+            <input
+              id="cron-input"
+              autoFocus
+              className="border rounded px-3 py-2 font-mono"
+              placeholder="0 2 * * *"
+              value={form.schedule_cron}
+              onChange={(e) => setForm({ ...form, schedule_cron: e.target.value })}
+              required
+            />
+            <p className="text-sm text-muted-foreground" aria-live="polite">{humanCron}</p>
+            <p className="text-sm">{owner ? scheduleLabels[owner] : 'Scheduler unavailable'}</p>
+            <p className="text-xs text-muted-foreground">Use five fields. Monday is 0.</p>
+          </div>
+          <div className="grid gap-1">
             <label className="text-sm" htmlFor="name-input">Job Name</label>
             <div className="flex items-center gap-2">
               <button
@@ -628,6 +537,7 @@ export default function JobsPage() {
                 className="border rounded px-3 py-2 flex-1"
                 value={form.name}
                 onChange={(e) => {
+                  setNameSuggested(false)
                   setForm({ ...form, name: e.target.value })
                 }}
                 required
@@ -641,15 +551,16 @@ export default function JobsPage() {
               value={form.enabled}
               onChange={(e) => setForm({ ...form, enabled: e.target.value })}
             >
-              <option value="true">true</option>
-              <option value="false">false</option>
+              <option value="true">Yes</option>
+              <option value="false">No</option>
             </select>
           </label>
 
           {/* Retention Override Section */}
-          <div className="sm:col-span-2 space-y-3 border-t pt-4 mt-2">
+          {owner === 'worker' ? <p className="sm:col-span-2 text-sm">Expiry is disabled for the billing pilot.</p> :
+          <div className="sm:col-span-2 space-y-3 border-t pt-4 mt-2" onChange={() => setRetentionChanged(true)}>
             <div className="text-sm font-medium">Retention Policy</div>
-            <div className="flex gap-4">
+            <div className="flex flex-wrap gap-4">
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="radio"
@@ -671,16 +582,17 @@ export default function JobsPage() {
             </div>
 
             {retentionOverride === 'custom' && (
-              <div className="grid gap-3 sm:grid-cols-3 bg-muted/30 rounded-lg p-3">
+              <div className="grid gap-3 lg:grid-cols-3 bg-muted/30 rounded-lg p-3">
                 <div className="space-y-1">
-                  <label className="text-xs font-medium">Daily</label>
+                  <label htmlFor="job-daily" className="text-xs font-medium">Daily</label>
                   <div className="flex items-center gap-1 text-xs">
                     <span>Keep 1/day for</span>
                     <input
+                      id="job-daily"
                       type="number"
                       min={0}
                       max={365}
-                      className="w-12 border rounded px-1 py-0.5 text-xs"
+                      className="w-16 border rounded px-1 py-2 text-sm"
                       value={retentionDaily}
                       onChange={(e) => setRetentionDaily(Math.max(0, parseInt(e.target.value) || 0))}
                     />
@@ -688,14 +600,15 @@ export default function JobsPage() {
                   </div>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs font-medium">Weekly</label>
+                  <label htmlFor="job-weekly" className="text-xs font-medium">Weekly</label>
                   <div className="flex items-center gap-1 text-xs">
                     <span>Keep 1/week for</span>
                     <input
+                      id="job-weekly"
                       type="number"
                       min={0}
                       max={52}
-                      className="w-12 border rounded px-1 py-0.5 text-xs"
+                      className="w-16 border rounded px-1 py-2 text-sm"
                       value={retentionWeekly}
                       onChange={(e) => setRetentionWeekly(Math.max(0, parseInt(e.target.value) || 0))}
                     />
@@ -703,14 +616,15 @@ export default function JobsPage() {
                   </div>
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs font-medium">Monthly</label>
+                  <label htmlFor="job-monthly" className="text-xs font-medium">Monthly</label>
                   <div className="flex items-center gap-1 text-xs">
                     <span>Keep 1/month for</span>
                     <input
+                      id="job-monthly"
                       type="number"
                       min={0}
                       max={120}
-                      className="w-12 border rounded px-1 py-0.5 text-xs"
+                      className="w-16 border rounded px-1 py-2 text-sm"
                       value={retentionMonthly}
                       onChange={(e) => setRetentionMonthly(Math.max(0, parseInt(e.target.value) || 0))}
                     />
@@ -719,10 +633,10 @@ export default function JobsPage() {
                 </div>
               </div>
             )}
-          </div>
+          </div>}
 
-          <div className="sm:col-span-2 flex items-center gap-2">
-            <Button type="submit" disabled={createMut.isPending || updateMut.isPending}>
+          <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+            <Button type="submit" disabled={!currentFormTagId || createMut.isPending || updateMut.isPending}>
               {editingId ? (updateMut.isPending ? 'Saving…' : 'Save') : (createMut.isPending ? 'Creating…' : 'Create Job')}
             </Button>
             <Button
@@ -741,10 +655,10 @@ export default function JobsPage() {
       )}
 
       {/* Jobs table */}
-      <AppCard title="Existing Jobs" className="overflow-x-auto">
+      <AppCard title="Existing Jobs">
         <div className="space-y-3">
           {/* Filters */}
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid grid-cols-2 items-end gap-3 md:grid-cols-[1fr_1fr_auto]">
             <div className="grid gap-1">
               <label className="text-sm" htmlFor="jobs-filter-status">Status</label>
               <select
@@ -772,7 +686,7 @@ export default function JobsPage() {
                 ))}
               </select>
             </div>
-            <div className="md:col-span-3">
+            <div className="col-span-2 md:col-span-1 md:pb-2">
               <button
                 type="button"
                 className="text-sm underline"
@@ -783,7 +697,7 @@ export default function JobsPage() {
             </div>
           </div>
 
-           <table className="w-full text-sm">
+          <table className="w-full text-sm">
             <thead>
               <tr className="text-left">
                 <th className="px-4 py-2 w-[28%]">Name</th>
@@ -796,8 +710,16 @@ export default function JobsPage() {
               </tr>
             </thead>
             <tbody>
-              {filteredJobs
-                .map((j) => (
+              {filteredJobs.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-4 text-muted-foreground">
+                    {isError ? 'Could not load jobs.' : isLoading ? 'Loading jobs…' : 'No matching jobs.'}
+                  </td>
+                </tr>
+              )}
+              {filteredJobs.map((j) => {
+                const request = runRequests[j.id]
+                return (
                   <tr
                     key={j.id}
                     className="border-t align-top hover:bg-muted/30 cursor-pointer"
@@ -822,18 +744,12 @@ export default function JobsPage() {
                         // Selection cleanup is best-effort.
                       }
                       window.setTimeout(() => row.classList.remove('select-none'), 300)
-                      setEditingId(j.id)
-                      setForm({ name: j.name, schedule_cron: j.schedule_cron, enabled: String(j.enabled) as 'true' | 'false' })
-                      loadRetentionFromJob(j)
-                      if (!Number.isFinite(targetId as number)) {
-                        setSelectedTagId(j.tag_id)
-                      }
-                      setShowEditor(true)
+                      editJob(j)
                     }}
                   >
-                    <td className="px-4 py-2">{j.name}</td>
-                    <td className="px-4 py-2">{tagIdToName.get(j.tag_id) ?? '—'}</td>
-                     <td className="px-4 py-2">
+                    <td className="row-title px-4 py-2">{j.name}</td>
+                    <td data-label="Tag" className="px-4 py-2">{tagIdToName.get(j.tag_id) ?? '—'}</td>
+                     <td data-label="Targets" className="px-4 py-2">
                        <div
                          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs text-muted-foreground"
                          title={(tagIdToTargetNames.get(j.tag_id)?.join('\n')) || ''}
@@ -842,81 +758,31 @@ export default function JobsPage() {
                          <span>{tagIdToTargetCount.get(j.tag_id) ?? '—'}</span>
                        </div>
                      </td>
-                    <td className="px-4 py-2 font-mono">{j.schedule_cron}</td>
-                    <td className="px-4 py-2">{j.enabled ? 'true' : 'false'}</td>
-                    <td className="px-4 py-2">{formatLocalDateTime(j.created_at)}</td>
+                    <td data-label="Cron" className="px-4 py-2">
+                      <span className="font-mono">{j.schedule_cron}</span>
+                      <div className="text-xs text-muted-foreground">{scheduleLabels[j.schedule_owner]}</div>
+                    </td>
+                    <td data-label="Enabled" className="px-4 py-2">{j.enabled ? 'Yes' : 'No'}</td>
+                    <td data-label="Created" className="px-4 py-2">{formatLocalDateTime(j.created_at)}</td>
                     <td className="px-4 py-2 text-right">
-                      <div className="flex justify-end gap-2">
+                      <div className="row-actions">
                         <button
                           aria-label="Edit"
-                          className="p-2 rounded hover:bg-muted cursor-pointer"
-                          onClick={() => {
-                            setEditingId(j.id)
-                            setForm({ name: j.name, schedule_cron: j.schedule_cron, enabled: String(j.enabled) as 'true' | 'false' })
-                            loadRetentionFromJob(j)
-                            if (!Number.isFinite(targetId as number)) {
-                              setSelectedTagId(j.tag_id)
-                            }
-                            setShowEditor(true)
-                          }}
+                          title="Edit"
+                          className="p-2 hover:bg-muted"
+                          onClick={() => editJob(j)}
                         >
-                          <Pencil className="h-4 w-4" />
+                          <Pencil className="h-4 w-4" /><span>Edit</span>
                         </button>
                         <button
                           aria-label="Run now"
-                          className="p-2 rounded hover:bg-muted cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                          onClick={async () => {
-                            try {
-                              setRunPendingByJobId((prev) => ({ ...prev, [j.id]: true }))
-                              await runNowMut.mutateAsync(j.id)
-                              setRunStatusByJobId((prev) => ({ ...prev, [j.id]: 'success' }))
-                            } catch {
-                              setRunStatusByJobId((prev) => ({ ...prev, [j.id]: 'error' }))
-                            } finally {
-                              setRunPendingByJobId((prev) => ({ ...prev, [j.id]: false }))
-                              // Revert icon after 1.3 seconds
-                              setTimeout(() => {
-                                setRunStatusByJobId((prev) => {
-                                  const next = { ...prev }
-                                  delete next[j.id]
-                                  return next
-                                })
-                              }, 1300)
-                            }
-                          }}
-                          disabled={Boolean(runPendingByJobId[j.id])}
                           title="Run now"
+                          className="p-2 text-accent hover:bg-muted disabled:opacity-60"
+                          onClick={() => runNowMut.mutate(j.id)}
+                          disabled={request === 'pending' || j.schedule_owner === 'blocked'}
                         >
-                          <span className="relative inline-flex h-4 w-4">
-                            {/* Pending */}
-                            <Loader2
-                              className={
-                                `absolute inset-0 h-4 w-4 text-green-600 transition-all duration-200 ease-out animate-spin ` +
-                                `${runPendingByJobId[j.id] ? 'opacity-100 scale-100' : 'opacity-0 scale-75'}`
-                              }
-                            />
-                            {/* Play (idle) */}
-                            <Play
-                              className={
-                                `absolute inset-0 h-4 w-4 text-green-600 transition-all duration-200 ease-out ` +
-                                `${runStatusByJobId[j.id] || runPendingByJobId[j.id] ? 'opacity-0 scale-75' : 'opacity-100 scale-100'}`
-                              }
-                            />
-                            {/* Success */}
-                            <Check
-                              className={
-                                `absolute inset-0 h-4 w-4 text-green-600 transition-all duration-200 ease-out ` +
-                                `${runStatusByJobId[j.id] === 'success' ? 'opacity-100 scale-100' : 'opacity-0 scale-75'}`
-                              }
-                            />
-                            {/* Error */}
-                            <X
-                              className={
-                                `absolute inset-0 h-4 w-4 text-red-600 transition-all duration-200 ease-out ` +
-                                `${runStatusByJobId[j.id] === 'error' ? 'opacity-100 scale-100' : 'opacity-0 scale-75'}`
-                              }
-                            />
-                          </span>
+                          {request === 'pending' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                          <span>Run now</span>
                         </button>
                         <button
                           aria-label={`Archive job ${j.name}`}
@@ -933,12 +799,24 @@ export default function JobsPage() {
                             if (ok) archiveMut.mutate(j.id)
                           }}
                         >
-                          <Archive className="h-4 w-4" />
+                          <Archive className="h-4 w-4" /><span>Archive</span>
                         </button>
                       </div>
+                      {request && (
+                        <p role="status" className="mt-2 text-sm">
+                          {request === 'pending' ? 'Requesting run…' : request === 'error' ? (
+                            <>Run unconfirmed. Check <Link className="underline" to="/runs">Past Runs</Link>.</>
+                          ) : (
+                            <Link className="underline" to="/runs" state={{ openRunId: request.id }}>
+                              Run #{request.id} · {request.status}
+                            </Link>
+                          )}
+                        </p>
+                      )}
                     </td>
                   </tr>
-                ))}
+                )
+              })}
             </tbody>
           </table>
         </div>

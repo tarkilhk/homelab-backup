@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.orm import Session
 
+from app.core.capture import Failure
 from app.domain.enums import (
     ProtectionGapReason,
     RunOperation,
@@ -14,7 +15,7 @@ from app.domain.enums import (
     TargetRunOperation,
     TargetRunStatus,
 )
-from app.models import Job, Run, Tag, Target, TargetRun, TargetTag
+from app.models import Group, Job, Run, Tag, Target, TargetRun, TargetTag
 from app.services import storage
 from app.services.protection import ProtectionSummaryService
 
@@ -522,3 +523,181 @@ def test_busy_retry_preserves_original_failure(db_session):
     assert summary.latest_attempt.target_run_id == failed.id
     assert summary.latest_attempt.status == "failed"
     assert summary.consecutive_failures == 1
+
+
+def test_work_priority_uses_explicit_tags_and_audited_service_plugins(db_session: Session) -> None:
+    work = Tag(display_name="Work")
+    group = Group(name="Client systems")
+    db_session.add_all([work, group])
+    db_session.flush()
+    for origin in ("DIRECT", "GROUP", "AUTO"):
+        target = _target(db_session, origin)
+        db_session.add(
+            TargetTag(
+                target=target,
+                tag=work,
+                origin=origin,
+                source_group_id=group.id if origin == "GROUP" else None,
+            )
+        )
+    plugins = {"invoiceninja", "invoiceninja_composite", "calcom", "gitea", "hindsight", "sftpgo"}
+    for plugin in plugins | {"mysql", "postgresql"}:
+        _target(db_session, plugin).plugin_name = plugin
+    db_session.commit()
+
+    summaries = ProtectionSummaryService(db_session).list_targets(observation=None)
+    assert {s.target_name for s in summaries if s.work} == plugins | {"DIRECT", "GROUP"}
+    assert [s.work for s in summaries] == [True] * 8 + [False] * 3
+
+
+def test_export_verification_restore_and_failure_are_independent(db_session: Session) -> None:
+    now = datetime(2026, 8, 14, 12, tzinfo=timezone.utc)
+    target = _target(db_session, "Files")
+    job = _job_covering(db_session, target, cron="0 0 * * *", name="Daily")
+    older, verified, pending = [
+        _attempt(
+            db_session,
+            job=job,
+            target=target,
+            when=now - timedelta(minutes=n),
+            status=TargetRunStatus.SUCCESS,
+            valid_artifact=True,
+        )
+        for n in (8, 6, 4)
+    ]
+    older.proven_at = now - timedelta(minutes=2)
+    verified.proven_at = now - timedelta(minutes=5)
+    pending.proven_at = now + timedelta(seconds=1)
+    failed = _attempt(
+        db_session,
+        job=job,
+        target=target,
+        when=now - timedelta(minutes=1),
+        status=TargetRunStatus.FAILED,
+    )
+    failed.message = Failure.ACCESS.value
+    failed.logs_text = "private details"
+    db_session.commit()
+
+    service = ProtectionSummaryService(db_session)
+    observed = now - timedelta(minutes=5)
+    obs = _fresh_observation(observed, verified_ids=(older.id, verified.id))
+    summary = service.list_targets(now=now, observation=obs)[0]
+    assert summary.latest_export_at == now - timedelta(minutes=4)
+    assert summary.latest_verified_at == now - timedelta(minutes=6)
+    assert summary.latest_verified_target_run_id == verified.id
+    assert summary.last_verification_at == observed
+    assert summary.last_restore_test_at == now - timedelta(minutes=2)
+    assert summary.last_restore_target_run_id == older.id
+    assert summary.latest_attempt.message == Failure.ACCESS.value
+    assert "private details" not in summary.model_dump_json()
+
+    failed.message += " private details"
+    older.expired_at = now
+    verified.deletion_intent = "pending"
+    db_session.commit()
+    summary = service.list_targets(now=now, observation=obs)[0]
+    assert summary.latest_attempt.message is None
+    assert summary.latest_verified_at is summary.last_verification_at is None
+    assert summary.last_restore_test_at is summary.last_restore_target_run_id is None
+
+
+def test_future_or_stale_observer_cannot_verify_export(db_session: Session) -> None:
+    now = datetime(2026, 8, 14, 12, tzinfo=timezone.utc)
+    target = _target(db_session, "Reports")
+    job = _job_covering(db_session, target, cron="0 0 * * *", name="Reports")
+    valid, future = [
+        _attempt(
+            db_session,
+            job=job,
+            target=target,
+            when=now + timedelta(seconds=n),
+            status=TargetRunStatus.SUCCESS,
+            valid_artifact=True,
+        )
+        for n in (-15, 10)
+    ]
+    db_session.commit()
+    for offset in (-7200, -30, 1):
+        obs = _fresh_observation(
+            now + timedelta(seconds=offset), verified_ids=(valid.id, future.id)
+        )
+        summary = ProtectionSummaryService(db_session).list_targets(now=now, observation=obs)[0]
+        assert summary.latest_export_at == now - timedelta(seconds=15)
+        assert summary.latest_verified_at is summary.latest_success is None
+        assert summary.last_verification_at is None
+
+
+def test_billing_receipt_reports_original_cut_without_live_storage_claim(
+    db_session: Session,
+) -> None:
+    now = datetime(2026, 8, 14, 12, tzinfo=timezone.utc)
+    target = _target(db_session, "Billing")
+    target.plugin_name = "invoiceninja_composite"
+    job = _job_covering(db_session, target, cron="0 0 * * *", name="Billing")
+    db_session.get_bind().update_execution_options(billing_pilot=(job.id, target.id))
+    row = _attempt(
+        db_session,
+        job=job,
+        target=target,
+        when=now - timedelta(minutes=1),
+        status=TargetRunStatus.SUCCESS,
+    )
+    row.artifact_bytes = 128
+    row.sha256 = "a" * 64
+    row.generation_id = "2924f5ad-83be-4bbe-bd41-cfcd7b4d157b"
+    cut = now - timedelta(hours=3)
+    receipt = dict(
+        repository="b" * 64,
+        snapshot_id="c" * 64,
+        cut=cut.isoformat(),
+        key_versions=["app-" + "d" * 64],
+    )
+    row.source_identity_json = json.dumps(receipt)
+    db_session.commit()
+
+    obs = _fresh_observation(now, verified_ids=(row.id,))
+    service = ProtectionSummaryService(db_session)
+    summary = service.list_targets(now=now, observation=obs)[0]
+    assert summary.latest_success is None
+    assert summary.latest_verified_at == summary.latest_export_at == cut
+    assert summary.latest_verified_target_run_id == row.id
+    assert summary.last_verification_at == now - timedelta(minutes=1)
+    assert summary.last_restore_test_at is None
+    assert summary.observed_at is None
+    assert summary.evidence_status == "receipt_only"
+    assert summary.gap_reason == ProtectionGapReason.EVIDENCE_UNAVAILABLE
+    assert summary.next_run_at == datetime(2026, 8, 15, 0, tzinfo=timezone.utc)
+    assert "/backups" not in summary.next_action
+    assert receipt["snapshot_id"] not in summary.model_dump_json()
+
+    failure = _attempt(db_session, job=job, target=target, when=now, status=TargetRunStatus.FAILED)
+    failure.message = "Billing publication requires reconciliation"
+    db_session.commit()
+    summary = service.list_targets(now=now, observation=None)[0]
+    assert summary.latest_attempt.message == failure.message
+    assert summary.latest_verified_at == cut
+
+    for invalid in (
+        {"snapshot_id": "c" * 8},
+        {"repository": "x" * 64},
+        {"key_versions": []},
+        {"cut": cut.replace(tzinfo=None).isoformat()},
+        {"cut": now.isoformat()},
+        {"cut": None},
+        {"cut": "1234"},
+    ):
+        row.source_identity_json = json.dumps(receipt | invalid)
+        summary = service.list_targets(now=now, observation=obs)[0]
+        assert summary.latest_verified_at is summary.last_verification_at is None
+        assert summary.latest_verified_target_run_id is summary.latest_export_at is None
+        assert summary.evidence_status == "never_observed"
+
+    db_session.add(
+        TargetTag(target=_target(db_session, "Other"), tag_id=job.tag_id, origin="DIRECT")
+    )
+    db_session.commit()
+    summary = service.list_targets(now=now, observation=obs)[0]
+    assert summary.target_id == target.id
+    assert summary.next_run_at is None
+    assert summary.gap_reason == ProtectionGapReason.NOT_SCHEDULED

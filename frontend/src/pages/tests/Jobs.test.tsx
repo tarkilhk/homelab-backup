@@ -59,6 +59,7 @@ async function defaultFetchStub(url: string, init?: RequestInit) {
         tag_id: 101,
         name: 'Pi-hole Backup',
         schedule_cron: '0 2 * * *',
+        retention_policy_json: JSON.stringify({ rules: [{ unit: 'week', window: 3, keep: 1 }] }),
         enabled: true,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -237,6 +238,11 @@ describe('JobsPage', () => {
     await screen.findByText('Save')
     const nameInput = (await screen.findByLabelText('Job Name')) as HTMLInputElement
     expect(nameInput.value).toBe('Pi-hole Backup')
+    expect(screen.getByLabelText('Daily')).toHaveValue(0)
+    expect(screen.getByLabelText('Weekly')).toHaveValue(3)
+    expect(screen.getByLabelText('Monthly')).toHaveValue(0)
+    fireEvent.change(screen.getByLabelText('Cron'), { target: { value: '30 6 * * 0' } })
+    expect(screen.getByText('Every Mon at 6:30 AM')).toBeInTheDocument()
     fireEvent.submit((await screen.findByText('Save')).closest('form')!)
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0].toString().endsWith('/jobs/9') && c[1]?.method === 'PUT')).toBe(true))
     // Assert PUT payload contains boolean enabled and tag_id (from AUTO tag on target page)
@@ -244,8 +250,23 @@ describe('JobsPage', () => {
     expect(putCall).toBeTruthy()
     const putBody = JSON.parse(putCall[1].body)
     expect(typeof putBody.enabled).toBe('boolean')
+    expect(putBody.schedule_cron).toBe('30 6 * * 0')
+    expect(putBody).not.toHaveProperty('retention_policy_json')
+    await waitFor(() => expect(screen.queryByLabelText('Job Name')).toBeNull())
     // tag_id may be omitted if unchanged; on target-specific page we include auto tag
     if (putBody.tag_id != null) expect(putBody.tag_id).toBe(101)
+  })
+
+  it('updates retention only when explicitly changed in the editor', async () => {
+    renderWithProviders('/jobs')
+    fireEvent.click(await screen.findByLabelText('Edit'))
+    fireEvent.change(screen.getByLabelText('Weekly'), { target: { value: '6' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/v1/jobs/9', expect.objectContaining({ method: 'PUT' })))
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')
+    expect(JSON.parse(String(put?.[1]?.body)).retention_policy_json).toBe(JSON.stringify({
+      rules: [{ unit: 'week', window: 6, keep: 1 }],
+    }))
   })
 
   it('focuses Cancel and ignores global Enter when archiving a job', async () => {
@@ -282,6 +303,17 @@ describe('JobsPage', () => {
     await waitFor(() =>
       expect(fetchMock.mock.calls.some((c) => c[0].toString().endsWith('/jobs/9/run') && c[1]?.method === 'POST')).toBe(true)
     )
+    expect(await screen.findByRole('status')).toHaveTextContent(/run #101.*running/i)
+  })
+
+  it('shows queued manual requests as pending evidence linked to history', async () => {
+    fetchMock.mockImplementation(async (url, init) => String(url).endsWith('/jobs/9/run')
+      ? Response.json({ id: 55, status: 'queued' })
+      : defaultFetchStub(String(url), init))
+    renderWithProviders('/jobs')
+    fireEvent.click(await screen.findByLabelText('Run now'))
+    expect(await screen.findByRole('link', { name: /run #55.*queued/i })).toHaveAttribute('href', '/runs')
+    fetchMock.mockImplementation(defaultFetchStub)
   })
 
   it('requires selecting a tag on global page before creating', async () => {

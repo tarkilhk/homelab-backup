@@ -39,7 +39,7 @@ export type Run = {
   job_id: number
   started_at: string
   finished_at?: string | null
-  status: 'running' | 'success' | 'failed' | 'partial' | 'skipped'
+  status: 'queued' | 'running' | 'success' | 'failed' | 'partial' | 'skipped'
   operation?: 'backup' | 'restore'
   message?: string | null
   logs_text?: string | null
@@ -88,6 +88,8 @@ export type Job = {
   updated_at: string
 }
 
+export type JobListing = Job & { schedule_owner: 'web' | 'worker' | 'blocked' }
+
 export type JobCreate = {
   tag_id: number
   name: string
@@ -111,6 +113,13 @@ export type ProtectionGapReason =
   | 'evidence_unavailable'
 
 export type TargetProtectionSummary = {
+  work: boolean
+  latest_export_at: string | null
+  latest_verified_at: string | null
+  last_verification_at: string | null
+  latest_verified_target_run_id: number | null
+  last_restore_test_at: string | null
+  last_restore_target_run_id: number | null
   target_id: number
   target_name: string
   target_slug: string
@@ -345,7 +354,7 @@ export const api = {
   removeTagsFromGroup: (id: number, tag_names: string[]) =>
     request<GroupWithTags>(`/groups/${id}/tags`, { method: 'DELETE', body: JSON.stringify({ tag_names }) }),
   // Jobs
-  listJobs: () => request<Job[]>('/jobs/'),
+  listJobs: () => request<JobListing[]>('/jobs/'),
   createJob: (payload: JobCreate) => request<Job>('/jobs/', { method: 'POST', body: JSON.stringify(payload) }),
   getJob: (id: number) => request<Job>(`/jobs/${id}`),
   updateJob: (id: number, payload: JobUpdate) => request<Job>(`/jobs/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),

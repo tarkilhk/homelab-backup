@@ -106,6 +106,15 @@ describe('TagsPage', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => /\/tags\/.+/.test(c[0]) && c[1]?.method === 'DELETE')).toBe(true))
   })
 
+  it('keeps attachment errors distinct from an empty result', async () => {
+    fetchMock.mockImplementation(async (url, init) => String(url).endsWith('/tags/101/targets')
+      ? new Response(null, { status: 503 }) : defaultFetchStub(String(url), init))
+    renderWithProviders('/tags')
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not load targets/i)
+    expect(screen.queryByText('No targets')).not.toBeInTheDocument()
+    fetchMock.mockImplementation(defaultFetchStub)
+  })
+
   it('creates a tag from the create form', async () => {
     renderWithProviders('/tags')
     await screen.findByText('Tags')

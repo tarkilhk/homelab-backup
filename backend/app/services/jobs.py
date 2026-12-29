@@ -5,7 +5,7 @@ import queue
 import threading
 import time as _time
 from datetime import datetime, timezone
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped]
@@ -21,6 +21,34 @@ from app.models import (
 )
 from app.schemas import UpcomingJob
 from app.schemas.settings import normalize_retention_policy_json
+
+
+class PilotConflict(Exception):
+    """A mutable job or tag no longer matches the fixture's fixed binding."""
+
+
+def pilot_binding(db: Session) -> tuple[int, int] | None:
+    # The isolated catalog supplies only two trusted IDs to the console.
+    return db.get_bind().get_execution_options().get("billing_pilot")
+
+
+def job_dispatch(db: Session, job: JobModel) -> Literal["web", "worker", "blocked"]:
+    binding = pilot_binding(db)
+    if binding is None:
+        return "web"
+    job_id, target_id = binding
+    targets = resolve_tag_to_targets(db, job.tag_id)
+    if job.id == job_id:
+        if (
+            len(targets) == 1
+            and targets[0].id == target_id
+            and targets[0].plugin_name == "invoiceninja_composite"
+        ):
+            return "worker"
+        return "blocked"
+    if any(t.id == target_id or t.plugin_name == "invoiceninja_composite" for t in targets):
+        return "blocked"
+    return "web"
 
 
 class JobService:
@@ -65,6 +93,8 @@ class JobService:
             enabled=enabled,
             retention_policy_json=normalize_retention_policy_json(retention_policy_json),
         )
+        if job_dispatch(self.db, job) == "blocked":
+            raise PilotConflict
         self.db.add(job)
         self.db.commit()
         self.db.refresh(job)
@@ -93,6 +123,9 @@ class JobService:
                 raise KeyError("tag_not_found")
         if "schedule_cron" in fields:
             validate_cron_expression(str(fields["schedule_cron"]))
+            binding = pilot_binding(self.db)
+            if binding and binding[0] == job.id:
+                CronTrigger.from_crontab(str(fields["schedule_cron"]), timezone=timezone.utc)
         if "retention_policy_json" in fields:
             fields["retention_policy_json"] = normalize_retention_policy_json(
                 fields["retention_policy_json"]  # type: ignore[arg-type]
@@ -101,16 +134,21 @@ class JobService:
         # Store old values for scheduler update
         old_enabled = job.enabled
         old_cron = job.schedule_cron
+        old_tag = job.tag_id
 
         for key, value in fields.items():
             setattr(job, key, value)
+        owner = job_dispatch(self.db, job)
+        if owner == "blocked" and (old_tag != job.tag_id or fields.get("enabled")):
+            raise PilotConflict
         self.db.add(job)
         self.db.commit()
         self.db.refresh(job)
 
         # Update scheduler if schedule or enabled status changed
-        if ("schedule_cron" in fields and fields["schedule_cron"] != old_cron) or (
-            "enabled" in fields and fields["enabled"] != old_enabled
+        if owner == "web" and (
+            ("schedule_cron" in fields and fields["schedule_cron"] != old_cron)
+            or ("enabled" in fields and fields["enabled"] != old_enabled)
         ):
             try:
                 from app.core.scheduler import reschedule_job
@@ -134,6 +172,9 @@ class JobService:
         self.db.commit()
 
         # Remove from scheduler after archival is committed
+        binding = pilot_binding(self.db)
+        if binding and binding[0] == archived_job_id:
+            return
         try:
             from app.core.scheduler import remove_job
 
@@ -154,7 +195,12 @@ class JobService:
         results: list[UpcomingJob] = []
         for job in rows:
             try:
-                trigger = CronTrigger.from_crontab(job.schedule_cron, timezone=tz)
+                owner = job_dispatch(self.db, job)
+                if owner == "blocked":
+                    continue
+                trigger = CronTrigger.from_crontab(
+                    job.schedule_cron, timezone=timezone.utc if owner == "worker" else tz
+                )
                 next_time = trigger.get_next_fire_time(previous_fire_time=None, now=now)
                 if next_time is None:
                     continue

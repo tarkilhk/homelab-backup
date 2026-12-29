@@ -32,6 +32,7 @@ function renderPage({
     if (url === '/api/v1/plugins/profiles') return listProfiles()
     if (url === '/api/v1/targets/' && !init?.method) return Response.json(targets)
     if (url === '/api/v1/targets/1' && init?.method === 'DELETE') return new Response(null, { status: 204 })
+    if (url.endsWith('/tags')) return Response.json([{ tag: { display_name: 'Finance' } }])
     if (url.endsWith('/schedules')) return Response.json([])
     if (url.endsWith('/test')) return probe()
     if (init?.method === 'POST' || init?.method === 'PUT') return save()
@@ -91,6 +92,15 @@ describe('TargetsPage', () => {
     await waitFor(() => expect(request).toHaveBeenCalledWith('/api/v1/targets/1', expect.objectContaining({
       method: 'DELETE',
     })))
+  })
+
+  it('reveals target tags by tap without hovering', async () => {
+    renderPage({ targets: [target] })
+    const button = await screen.findByRole('button', { name: 'Tags for Invoices' })
+    fireEvent.click(button)
+    expect(await screen.findByText('Finance')).toBeVisible()
+    fireEvent.click(button)
+    expect(screen.queryByText('Finance')).toBeNull()
   })
 
   it('flags unbound targets and allows binding through Edit', async () => {

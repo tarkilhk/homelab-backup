@@ -1,3 +1,4 @@
+import '../styles/operations.css'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../api/client'
 import { formatLocalDateTimeShort } from '../lib/dates'
@@ -72,8 +73,8 @@ export default function MaintenanceJobsPage() {
 
   if (isLoading) {
     return (
-      <div className="space-y-10">
-        <div className="relative overflow-hidden rounded-2xl p-6 border surface-card">
+      <div className="operations space-y-6">
+        <div>
           <h1 className="text-2xl font-semibold">Maintenance Jobs</h1>
           <p className="text-sm text-muted-foreground">View status and logs of maintenance operations</p>
         </div>
@@ -86,8 +87,8 @@ export default function MaintenanceJobsPage() {
 
   if (error) {
     return (
-      <div className="space-y-10">
-        <div className="relative overflow-hidden rounded-2xl p-6 border surface-card">
+      <div className="operations space-y-6">
+        <div>
           <h1 className="text-2xl font-semibold">Maintenance Jobs</h1>
           <p className="text-sm text-muted-foreground">View status and logs of maintenance operations</p>
         </div>
@@ -102,8 +103,8 @@ export default function MaintenanceJobsPage() {
 
   if (!runs || runs.length === 0) {
     return (
-      <div className="space-y-10">
-        <div className="relative overflow-hidden rounded-2xl p-6 border surface-card">
+      <div className="operations space-y-6">
+        <div>
           <h1 className="text-2xl font-semibold">Maintenance Jobs</h1>
           <p className="text-sm text-muted-foreground">View status and logs of maintenance operations</p>
         </div>
@@ -117,14 +118,14 @@ export default function MaintenanceJobsPage() {
   }
 
   return (
-    <div className="space-y-10">
-      <div className="relative overflow-hidden rounded-2xl p-6 border surface-card">
+    <div className="operations space-y-6">
+      <div>
         <h1 className="text-2xl font-semibold">Maintenance Jobs</h1>
         <p className="text-sm text-muted-foreground">View status and logs of maintenance operations</p>
       </div>
 
       <AppCard title="Maintenance Run History" description="Recent maintenance job executions">
-        <div className="overflow-x-auto">
+        <div>
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-border">
@@ -139,23 +140,23 @@ export default function MaintenanceJobsPage() {
             <tbody>
               {runs.map((run) => (
                 <tr key={run.id} className="border-b border-border/50 hover:bg-muted/30">
-                  <td className="py-3 px-4">
+                  <td className="row-title py-3 px-4">
                     <div className="font-medium">{run.job?.name || 'Unknown Job'}</div>
                     <div className="text-xs text-muted-foreground">{run.job?.job_type || '—'}</div>
                   </td>
-                  <td className="py-3 px-4 text-muted-foreground">
+                  <td data-label="Started" className="py-3 px-4 text-muted-foreground">
                     {formatShortDateTime(run.started_at)}
                   </td>
-                  <td className="py-3 px-4 text-muted-foreground">
+                  <td data-label="Finished" className="py-3 px-4 text-muted-foreground">
                     {formatShortDateTime(run.finished_at)}
                   </td>
-                  <td className="py-3 px-4 text-muted-foreground">
+                  <td data-label="Duration" className="py-3 px-4 text-muted-foreground">
                     {formatDuration(run.started_at, run.finished_at)}
                   </td>
-                  <td className="py-3 px-4">
+                  <td data-label="Status" className="py-3 px-4">
                     <StatusBadge status={run.status} />
                   </td>
-                  <td className="py-3 px-4">
+                  <td data-label="Summary" className="py-3 px-4">
                     <div className="space-y-1 text-xs">
                       {run.result?.targets_processed != null && <div>Targets: {run.result.targets_processed}</div>}
                       {run.result?.deleted_count != null && <div>Deleted: {run.result.deleted_count}</div>}

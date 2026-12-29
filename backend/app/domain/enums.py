@@ -4,6 +4,7 @@ from enum import Enum
 
 
 class RunStatus(str, Enum):
+    QUEUED = "queued"
     RUNNING = "running"
     SUCCESS = "success"
     FAILED = "failed"

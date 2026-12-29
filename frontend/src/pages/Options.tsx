@@ -1,3 +1,4 @@
+import '../styles/operations.css'
 import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { STORAGE_KEYS, type ThemeMode, applyAccent, applyTheme, getStoredAccent, setStoredAccent, getResolvedTheme } from '../lib/theme'
@@ -86,7 +87,7 @@ export default function OptionsPage() {
   const [retentionError, setRetentionError] = useState<RetentionErrorState | null>(null)
 
   // Fetch current settings
-  const { data: settings, isLoading: settingsLoading } = useQuery({
+  const { data: settings, isLoading: settingsLoading, isError: settingsUnavailable } = useQuery({
     queryKey: ['settings'],
     queryFn: api.getSettings,
   })
@@ -332,193 +333,10 @@ export default function OptionsPage() {
   }, [palette, customHex])
 
   return (
-    <div className="space-y-10">
-      {/* Hero header to match Dashboard */}
-      <div className="relative overflow-hidden rounded-2xl p-6 border surface-card">
+    <div className="operations space-y-6">
+      <div>
         <h1 className="text-2xl font-semibold">Options</h1>
-        <p className="text-sm text-muted-foreground">Personalize your experience.</p>
-      </div>
-
-      {/* ═══════════════════════════════════════════════════════════════════════
-          APPEARANCE SECTION
-          ═══════════════════════════════════════════════════════════════════════ */}
-      <section aria-labelledby="appearance-heading">
-        {/* Section header */}
-        <div className="flex items-center gap-3 mb-5">
-          <div className="flex items-center justify-center h-10 w-10 rounded-xl bg-gradient-to-br from-violet-500/20 to-fuchsia-500/20 border border-violet-500/20">
-            <Palette className="h-5 w-5 text-violet-400" />
-          </div>
-          <div>
-            <h2 id="appearance-heading" className="text-lg font-semibold tracking-tight">Appearance</h2>
-            <p className="text-sm text-muted-foreground">Customize the look and feel of the application</p>
-          </div>
-        </div>
-
-        <div className="grid gap-6 lg:grid-cols-2">
-          {/* Theme */}
-          <AppCard title="Theme" description="Choose how the app looks">
-            <div className="grid grid-cols-3 gap-3 max-w-md">
-              {(['light','dark','system'] as ThemeMode[]).map((m) => (
-                <label key={m} className="block">
-                  <input
-                    type="radio"
-                    name="theme"
-                    className="sr-only"
-                    checked={theme === m}
-                    onChange={() => saveTheme(m)}
-                  />
-                  <div
-                    className={cn(
-                      'rounded-xl border px-4 py-3 text-sm font-medium text-center cursor-pointer select-none',
-                      'hover:bg-[hsl(var(--accent)/.08)]',
-                      theme === m && 'ring-2 ring-accent bg-[hsl(var(--accent)/.10)]'
-                    )}
-                    aria-pressed={theme === m}
-                  >
-                    {m.charAt(0).toUpperCase() + m.slice(1)}
-                  </div>
-                </label>
-              ))}
-            </div>
-          </AppCard>
-
-          {/* Accent */}
-          <AppCard
-            title="Accent color"
-            description="Used for buttons and badges"
-            headerRight={
-              <div className="inline-flex items-center gap-2">
-                <span className="rounded-full border border-[hsl(var(--accent)/.35)] bg-[hsl(var(--accent)/.12)] text-[hsl(var(--accent))] px-2 py-0.5 text-xs">Preview</span>
-                <button className="btn-primary rounded-md px-3 py-1 text-xs shadow">Primary</button>
-              </div>
-            }
-          >
-            <div className="flex items-center gap-3 flex-wrap">
-              {isLockedByTheme ? (
-                <div className="text-xs text-muted-foreground">
-                  Editing {accentEditingTheme} accent (based on selected theme)
-                </div>
-              ) : (
-                <div className="inline-flex rounded-md border overflow-hidden">
-                  {(['light','dark'] as const).map((tKey) => (
-                    <button
-                      key={tKey}
-                      type="button"
-                      onClick={() => setAccentEditingTheme(tKey)}
-                      className={cn(
-                        'px-3 py-1.5 text-xs font-medium',
-                        accentEditingTheme === tKey ? 'bg-[hsl(var(--accent)/.12)] text-foreground' : 'bg-background text-muted-foreground'
-                      )}
-                      aria-pressed={accentEditingTheme === tKey}
-                    >
-                      {tKey === 'light' ? 'Light accent' : 'Dark accent'}
-                    </button>
-                  ))}
-                </div>
-              )}
-              <div className="flex gap-2">
-                {palette.map((c) => (
-                  <button
-                    key={c.hex}
-                    aria-label={c.name}
-                    title={c.name}
-                    className="h-9 w-9 rounded-full ring-2 ring-transparent cursor-pointer shadow-sm data-[active=true]:ring-foreground data-[active=true]:ring-offset-2 data-[active=true]:ring-offset-background"
-                    style={{ background: c.hex }}
-                    data-active={!showPicker && customHex.toLowerCase() === c.hex.toLowerCase()}
-                    onClick={() => {
-                      // Selecting a preset should deselect custom and close picker without saving custom temp
-                      if (showPicker) {
-                        setShowPicker(false)
-                        setTempAccentHex(null)
-                      }
-                      saveAccent(c.hex, accentEditingTheme)
-                    }}
-                  />
-                ))}
-                {/* Custom pill (moved to the end/right) */}
-                <button
-                  type="button"
-                  aria-label="Custom color"
-                  title="Custom"
-                  className={cn(
-                    'h-9 inline-flex items-center gap-2 rounded-full border px-3 text-sm font-medium cursor-pointer ring-2 ring-transparent',
-                    'hover:bg-[hsl(var(--accent)/.08)]',
-                    (showPicker || isCustomSelected) && 'ring-foreground ring-offset-2 ring-offset-background bg-[hsl(var(--accent)/.10)]'
-                  )}
-                  onClick={() => {
-                    setShowPicker((prev) => {
-                      const next = !prev
-                      if (next) setTempAccentHex(customHex)
-                      else setTempAccentHex(null)
-                      return next
-                    })
-                  }}
-                >
-                  <span
-                    className="h-4 w-4 rounded-full shadow-sm"
-                    style={{ background: customHex }}
-                  />
-                  <span>Custom</span>
-                </button>
-              </div>
-            </div>
-            {showPicker && (
-              <div className="mt-4 grid gap-2 sm:grid-cols-[auto_1fr] items-start">
-                <HexColorPicker
-                  color={tempAccentHex ?? customHex}
-                  onChange={(hex) => {
-                    setTempAccentHex(hex)
-                    // Preview only if editing theme is currently active
-                    if (getResolvedTheme(theme) === accentEditingTheme) {
-                      applyAccent(hex)
-                    }
-                  }}
-                />
-                <div className="sm:ml-4">
-                  <div className="text-xs text-muted-foreground">Selected ({accentEditingTheme}): {tempAccentHex ?? customHex}</div>
-                  <div className="mt-2 inline-flex items-center gap-2">
-                    <span className="rounded-full border border-[hsl(var(--accent)/.35)] bg-[hsl(var(--accent)/.12)] text-[hsl(var(--accent))] px-2 py-0.5 text-xs">Preview</span>
-                    <button className="btn-primary rounded-md px-3 py-1 text-xs shadow">Primary</button>
-                  </div>
-                  <div className="mt-3 flex gap-2">
-                    <button
-                      className="rounded-md px-3 py-1 text-xs border border-red-500/30 bg-red-500/10 text-red-600 hover:bg-red-500/15"
-                      onClick={() => {
-                        // Revert preview to stored accent of active theme
-                        const resolved = getResolvedTheme(theme)
-                        const stored = getStoredAccent(resolved)
-                        applyAccent(stored)
-                        setTempAccentHex(null)
-                        setShowPicker(false)
-                      }}
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      className="btn-primary rounded-md px-3 py-1 text-xs shadow"
-                      onClick={() => {
-                        if (tempAccentHex) {
-                          saveAccent(tempAccentHex, accentEditingTheme)
-                        }
-                        setTempAccentHex(null)
-                        setShowPicker(false)
-                      }}
-                    >
-                      Save
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </AppCard>
-        </div>
-      </section>
-
-      {/* Visual separator */}
-      <div className="relative">
-        <div className="absolute inset-0 flex items-center" aria-hidden="true">
-          <div className="w-full border-t border-border/40"></div>
-        </div>
+        <p className="text-sm text-muted-foreground">Manage backup retention and appearance.</p>
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════════
@@ -527,8 +345,8 @@ export default function OptionsPage() {
       <section aria-labelledby="data-heading">
         {/* Section header */}
         <div className="flex items-center gap-3 mb-5">
-          <div className="flex items-center justify-center h-10 w-10 rounded-xl bg-gradient-to-br from-emerald-500/20 to-teal-500/20 border border-emerald-500/20">
-            <Archive className="h-5 w-5 text-emerald-400" />
+          <div className="flex items-center justify-center h-10 w-10 rounded-xl bg-accent/10 shrink-0">
+            <Archive className="h-5 w-5 text-accent" />
           </div>
           <div>
             <h2 id="data-heading" className="text-lg font-semibold tracking-tight">Data Management</h2>
@@ -547,7 +365,9 @@ export default function OptionsPage() {
               </p>
             </div>
           </div>
-          {settingsLoading ? (
+          {settingsUnavailable ? (
+            <p role="alert" className="text-sm">Could not load retention settings. Check your access and reload.</p>
+          ) : settingsLoading ? (
             <div className="text-sm text-muted-foreground">Loading...</div>
           ) : (
             <div className="space-y-5">
@@ -561,7 +381,7 @@ export default function OptionsPage() {
                       checked={retentionEnabled}
                       onChange={(e) => setRetentionEnabled(e.target.checked)}
                     />
-                    <div className="w-11 h-6 bg-muted rounded-full peer peer-checked:bg-accent transition-colors"></div>
+                    <div className="w-11 h-6 bg-muted rounded-full peer peer-focus-visible:ring-2 peer-checked:bg-accent transition-colors"></div>
                     <div className="absolute left-0.5 top-0.5 w-5 h-5 bg-white rounded-full shadow-sm transition-transform peer-checked:translate-x-5"></div>
                   </div>
                   <span className="text-sm font-medium group-hover:text-foreground transition-colors">Configure a retention policy</span>
@@ -569,20 +389,21 @@ export default function OptionsPage() {
               </div>
 
               {retentionEnabled && (
-                <div className="grid gap-5 sm:grid-cols-3 pt-2">
+                <div className="grid gap-4 lg:grid-cols-3 pt-2">
                   {/* Daily */}
                   <div className="rounded-xl border bg-card/50 p-4 space-y-3">
                     <div className="flex items-center gap-2">
                       <div className="h-2 w-2 rounded-full bg-blue-400"></div>
-                      <label className="text-sm font-semibold">Daily</label>
+                      <label htmlFor="retention-daily" className="text-sm font-semibold">Daily</label>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-sm text-muted-foreground">Keep</span>
                       <input
+                        id="retention-daily"
                         type="number"
                         min={0}
                         max={365}
-                        className="w-16 border rounded-lg px-3 py-1.5 text-sm bg-background focus:ring-2 focus:ring-accent/50 focus:border-accent outline-none transition-shadow"
+                        className="w-20 border rounded-lg px-2 py-1.5 text-sm bg-background focus:ring-2 focus:ring-accent/50 focus:border-accent outline-none transition-shadow"
                         value={dailyWindow}
                         onChange={(e) => setDailyWindow(Math.max(0, parseInt(e.target.value) || 0))}
                       />
@@ -595,15 +416,16 @@ export default function OptionsPage() {
                   <div className="rounded-xl border bg-card/50 p-4 space-y-3">
                     <div className="flex items-center gap-2">
                       <div className="h-2 w-2 rounded-full bg-amber-400"></div>
-                      <label className="text-sm font-semibold">Weekly</label>
+                      <label htmlFor="retention-weekly" className="text-sm font-semibold">Weekly</label>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-sm text-muted-foreground">Keep</span>
                       <input
+                        id="retention-weekly"
                         type="number"
                         min={0}
                         max={52}
-                        className="w-16 border rounded-lg px-3 py-1.5 text-sm bg-background focus:ring-2 focus:ring-accent/50 focus:border-accent outline-none transition-shadow"
+                        className="w-20 border rounded-lg px-2 py-1.5 text-sm bg-background focus:ring-2 focus:ring-accent/50 focus:border-accent outline-none transition-shadow"
                         value={weeklyWindow}
                         onChange={(e) => setWeeklyWindow(Math.max(0, parseInt(e.target.value) || 0))}
                       />
@@ -616,15 +438,16 @@ export default function OptionsPage() {
                   <div className="rounded-xl border bg-card/50 p-4 space-y-3">
                     <div className="flex items-center gap-2">
                       <div className="h-2 w-2 rounded-full bg-violet-400"></div>
-                      <label className="text-sm font-semibold">Monthly</label>
+                      <label htmlFor="retention-monthly" className="text-sm font-semibold">Monthly</label>
                     </div>
                     <div className="flex items-center gap-2">
                       <span className="text-sm text-muted-foreground">Keep</span>
                       <input
+                        id="retention-monthly"
                         type="number"
                         min={0}
                         max={120}
-                        className="w-16 border rounded-lg px-3 py-1.5 text-sm bg-background focus:ring-2 focus:ring-accent/50 focus:border-accent outline-none transition-shadow"
+                        className="w-20 border rounded-lg px-2 py-1.5 text-sm bg-background focus:ring-2 focus:ring-accent/50 focus:border-accent outline-none transition-shadow"
                         value={monthlyWindow}
                         onChange={(e) => setMonthlyWindow(Math.max(0, parseInt(e.target.value) || 0))}
                       />
@@ -729,15 +552,15 @@ export default function OptionsPage() {
                           {isPreview ? 'Cleanup Preview' : 'Cleanup Result'}
                         </h3>
                         <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
-                          <div className="inline-flex gap-1">
+                          <div className="inline-flex flex-wrap gap-1">
                             <dt>Observed:</dt>
                             <dd className="text-foreground">{formatLocalDateTime(activeResult.observed_at)}</dd>
                           </div>
-                          <div className="inline-flex gap-1">
+                          <div className="inline-flex flex-wrap gap-1">
                             <dt>Preview ID:</dt>
                             <dd className="font-mono text-foreground">{activeResult.preview_id}</dd>
                           </div>
-                          <div className="inline-flex gap-1">
+                          <div className="inline-flex flex-wrap gap-1">
                             <dt>Policy revision:</dt>
                             <dd className="font-mono text-foreground">{activeResult.policy_revision}</dd>
                           </div>
@@ -850,7 +673,7 @@ export default function OptionsPage() {
                     {activeResult.items.length === 0 ? (
                       <p className="text-sm text-muted-foreground">No backup copies were found to evaluate.</p>
                     ) : (
-                      <div className="overflow-x-auto rounded-lg border">
+                      <div className="rounded-lg border">
                         <table className="w-full text-sm">
                           <thead>
                             <tr className="border-b bg-muted/30 text-left text-xs text-muted-foreground">
@@ -864,15 +687,15 @@ export default function OptionsPage() {
                           <tbody className="divide-y divide-border/60">
                             {activeResult.items.map((item) => (
                               <tr key={`${item.target_id}-${item.id}`}>
-                                <td className="px-3 py-2 font-mono tabular-nums">{item.id}</td>
-                                <td className="px-3 py-2 font-mono tabular-nums">{item.target_id}</td>
-                                <td className="px-3 py-2 tabular-nums">{formatBytes(item.bytes)}</td>
-                                <td className="px-3 py-2">
+                                <td data-label="Backup ID" className="px-3 py-2 font-mono tabular-nums">{item.id}</td>
+                                <td data-label="Target ID" className="px-3 py-2 font-mono tabular-nums">{item.target_id}</td>
+                                <td data-label="Size" className="px-3 py-2 tabular-nums">{formatBytes(item.bytes)}</td>
+                                <td data-label="Decision" className="px-3 py-2">
                                   <span className={cn('inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', decisionBadgeClass(item.decision))}>
                                     {decisionLabel(item.decision)}
                                   </span>
                                 </td>
-                                <td className="px-3 py-2 font-mono text-xs">{item.reason}</td>
+                                <td data-label="Reason" className="px-3 py-2 font-mono text-xs">{item.reason}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -885,6 +708,181 @@ export default function OptionsPage() {
             </div>
           )}
         </AppCard>
+      </section>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          APPEARANCE SECTION
+          ═══════════════════════════════════════════════════════════════════════ */}
+      <section aria-labelledby="appearance-heading">
+        {/* Section header */}
+        <div className="flex items-center gap-3 mb-5">
+          <div className="flex items-center justify-center h-10 w-10 rounded-xl bg-accent/10 shrink-0">
+            <Palette className="h-5 w-5 text-accent" />
+          </div>
+          <div>
+            <h2 id="appearance-heading" className="text-lg font-semibold tracking-tight">Appearance</h2>
+            <p className="text-sm text-muted-foreground">Customize the look and feel of the application</p>
+          </div>
+        </div>
+
+        <div className="grid gap-6 lg:grid-cols-2">
+          {/* Theme */}
+          <AppCard title="Theme" description="Choose how the app looks">
+            <div className="grid grid-cols-3 gap-3 max-w-md">
+              {(['light','dark','system'] as ThemeMode[]).map((m) => (
+                <label key={m} className="block">
+                  <input
+                    type="radio"
+                    name="theme"
+                    className="sr-only peer"
+                    checked={theme === m}
+                    onChange={() => saveTheme(m)}
+                  />
+                  <div
+                    className={cn(
+                      'rounded-xl border px-2 py-3 text-sm font-medium text-center peer-focus-visible:outline-2 cursor-pointer select-none',
+                      'hover:bg-[hsl(var(--accent)/.08)]',
+                      theme === m && 'ring-2 ring-accent bg-[hsl(var(--accent)/.10)]'
+                    )}
+                    aria-pressed={theme === m}
+                  >
+                    {m.charAt(0).toUpperCase() + m.slice(1)}
+                  </div>
+                </label>
+              ))}
+            </div>
+          </AppCard>
+
+          {/* Accent */}
+          <AppCard
+            title="Accent color"
+            description="Used for buttons and badges"
+            headerRight={
+              <div className="inline-flex items-center gap-2">
+                <span className="rounded-full border border-[hsl(var(--accent)/.35)] bg-[hsl(var(--accent)/.12)] text-[hsl(var(--accent))] px-2 py-0.5 text-xs">Preview</span>
+                <button className="btn-primary rounded-md px-3 py-1 text-xs shadow">Primary</button>
+              </div>
+            }
+          >
+            <div className="flex items-center gap-3 flex-wrap">
+              {isLockedByTheme ? (
+                <div className="text-xs text-muted-foreground">
+                  Editing {accentEditingTheme} accent (based on selected theme)
+                </div>
+              ) : (
+                <div className="inline-flex rounded-md border overflow-hidden">
+                  {(['light','dark'] as const).map((tKey) => (
+                    <button
+                      key={tKey}
+                      type="button"
+                      onClick={() => setAccentEditingTheme(tKey)}
+                      className={cn(
+                        'px-3 py-1.5 text-xs font-medium',
+                        accentEditingTheme === tKey ? 'bg-[hsl(var(--accent)/.12)] text-foreground' : 'bg-background text-muted-foreground'
+                      )}
+                      aria-pressed={accentEditingTheme === tKey}
+                    >
+                      {tKey === 'light' ? 'Light accent' : 'Dark accent'}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {palette.map((c) => (
+                  <button
+                    key={c.hex}
+                    aria-label={c.name}
+                    title={c.name}
+                    className="h-9 w-9 rounded-full ring-2 ring-transparent cursor-pointer shadow-sm data-[active=true]:ring-foreground data-[active=true]:ring-offset-2 data-[active=true]:ring-offset-background"
+                    style={{ background: c.hex }}
+                    data-active={!showPicker && customHex.toLowerCase() === c.hex.toLowerCase()}
+                    onClick={() => {
+                      // Selecting a preset should deselect custom and close picker without saving custom temp
+                      if (showPicker) {
+                        setShowPicker(false)
+                        setTempAccentHex(null)
+                      }
+                      saveAccent(c.hex, accentEditingTheme)
+                    }}
+                  />
+                ))}
+                {/* Custom pill (moved to the end/right) */}
+                <button
+                  type="button"
+                  aria-label="Custom color"
+                  title="Custom"
+                  className={cn(
+                    'h-9 inline-flex whitespace-nowrap items-center gap-2 rounded-full border px-3 text-sm font-medium cursor-pointer ring-2 ring-transparent',
+                    'hover:bg-[hsl(var(--accent)/.08)]',
+                    (showPicker || isCustomSelected) && 'ring-foreground ring-offset-2 ring-offset-background bg-[hsl(var(--accent)/.10)]'
+                  )}
+                  onClick={() => {
+                    setShowPicker((prev) => {
+                      const next = !prev
+                      if (next) setTempAccentHex(customHex)
+                      else setTempAccentHex(null)
+                      return next
+                    })
+                  }}
+                >
+                  <span
+                    className="h-4 w-4 rounded-full shadow-sm"
+                    style={{ background: customHex }}
+                  />
+                  <span>Custom</span>
+                </button>
+              </div>
+            </div>
+            {showPicker && (
+              <div className="mt-4 grid gap-2 sm:grid-cols-[auto_1fr] items-start">
+                <HexColorPicker
+                  color={tempAccentHex ?? customHex}
+                  onChange={(hex) => {
+                    setTempAccentHex(hex)
+                    // Preview only if editing theme is currently active
+                    if (getResolvedTheme(theme) === accentEditingTheme) {
+                      applyAccent(hex)
+                    }
+                  }}
+                />
+                <div className="sm:ml-4">
+                  <div className="text-xs text-muted-foreground">Selected ({accentEditingTheme}): {tempAccentHex ?? customHex}</div>
+                  <div className="mt-2 inline-flex items-center gap-2">
+                    <span className="rounded-full border border-[hsl(var(--accent)/.35)] bg-[hsl(var(--accent)/.12)] text-[hsl(var(--accent))] px-2 py-0.5 text-xs">Preview</span>
+                    <button className="btn-primary rounded-md px-3 py-1 text-xs shadow">Primary</button>
+                  </div>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      className="rounded-md px-3 py-1 text-xs border border-red-500/30 bg-red-500/10 text-red-600 hover:bg-red-500/15"
+                      onClick={() => {
+                        // Revert preview to stored accent of active theme
+                        const resolved = getResolvedTheme(theme)
+                        const stored = getStoredAccent(resolved)
+                        applyAccent(stored)
+                        setTempAccentHex(null)
+                        setShowPicker(false)
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      className="btn-primary rounded-md px-3 py-1 text-xs shadow"
+                      onClick={() => {
+                        if (tempAccentHex) {
+                          saveAccent(tempAccentHex, accentEditingTheme)
+                        }
+                        setTempAccentHex(null)
+                        setShowPicker(false)
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </AppCard>
+        </div>
       </section>
     </div>
   )

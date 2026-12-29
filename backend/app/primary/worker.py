@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.scheduler import scheduled_tick_with_session
 from app.models import Job, Run, Target, TargetRun
+from app.services.jobs import job_dispatch, pilot_binding
 
 from .artifacts import cleanup_abandoned
 from .billing import IMAGES, capture, lab_plan
@@ -56,29 +57,61 @@ class BillingPilot:
 
     def scheduler(self, state_dir: Path) -> BackgroundScheduler:
         """No web startup hook. Only this job and heartbeat, never maintenance."""
-        with Session(self.engine) as db:
-            job = db.get(Job, self.job_id)
-            if not job or not job.enabled or job.archived_at:
-                raise ValueError("Billing schedule unavailable")
-            trigger = CronTrigger.from_crontab(job.schedule_cron, timezone=timezone.utc)
         timer = BackgroundScheduler(timezone=timezone.utc)
-        timer.add_job(self.tick, trigger, id="billing", max_instances=1, coalesce=True)
+        self._refresh(timer)
         timer.add_job(
-            heartbeat,
+            self._heartbeat,
             "interval",
-            seconds=60,
-            args=[state_dir],
+            seconds=2,
+            args=[state_dir, timer],
             id="heartbeat",
             next_run_time=datetime.now(timezone.utc),
         )
         return timer
 
-    def tick(self) -> dict:
+    def _refresh(self, timer: BackgroundScheduler) -> bool:
+        with Session(self.engine) as db:
+            job = db.get(Job, self.job_id)
+            current = timer.get_job("billing")
+            if not job or job.archived_at or not job.enabled or job_dispatch(db, job) != "worker":
+                if current:
+                    timer.remove_job("billing")
+            elif not current or current.args[0] != job.schedule_cron:
+                trigger = CronTrigger.from_crontab(job.schedule_cron, timezone=timezone.utc)
+                timer.add_job(
+                    self.tick,
+                    trigger,
+                    args=[job.schedule_cron],
+                    id="billing",
+                    replace_existing=True,
+                    max_instances=1,
+                    coalesce=True,
+                )
+            return (
+                db.query(Run.id)
+                .filter(Run.job_id == self.job_id, Run.status.in_(("queued", "running")))
+                .first()
+                is not None
+            )
+
+    def _heartbeat(self, state_dir: Path, timer: BackgroundScheduler) -> None:
+        pending = self._refresh(timer)
+        heartbeat(state_dir)
+        if pending:
+            try:
+                self.tick(manual_only=True)
+            except BlockingIOError:
+                pass  # The scheduled cut or a surviving publisher still holds the lease.
+
+    def tick(self, expected_cron: str | None = None, *, manual_only: bool = False) -> dict:
         # One local schedule owner, including when two processes overlap on restart.
         with (self.scratch / ".hb-scratch-id").open("rb") as lock, Session(self.engine) as db:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if lock.read(64) != str(self.marker).encode():
                 raise ValueError("Unexpected pilot scratch")
+            if pilot_binding(db) != (self.job_id, self.target_id):
+                raise ValueError("Unexpected pilot binding")
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             # The inherited lease excludes any prior restic process before we
             # reconcile SQLite attempts or inspect its private staging directory.
             for run in db.query(Run).filter_by(job_id=self.job_id, status="running"):
@@ -90,18 +123,40 @@ class BillingPilot:
                 run.status = "failed"
                 run.finished_at = datetime.now(timezone.utc)
                 run.message = "Interrupted by worker restart"
-            db.commit()
+            queued = db.query(Run).filter_by(job_id=self.job_id, status="queued").first()
+            job = db.get(Job, self.job_id)
+            if not job or job.archived_at or job_dispatch(db, job) != "worker":
+                if queued:
+                    queued.status = "failed"
+                    queued.finished_at = datetime.now(timezone.utc)
+                    queued.message = "Pilot job or target unavailable"
+                db.commit()
+                return {"started": False, "results": []}
+            if not queued and (
+                manual_only
+                or not job.enabled
+                or (expected_cron is not None and expected_cron != job.schedule_cron)
+            ):
+                db.commit()
+                return {"started": False, "results": []}
             return scheduled_tick_with_session(
-                db, self.job_id, billing_runner=partial(self._run, lease_fd=lock.fileno())
+                db,
+                self.job_id,
+                billing_runner=partial(self._run, lease_fd=lock.fileno()),
+                queued_run=queued,
             )
 
     def _run(self, db: Session, run: Run, target_id: int, *, lease_fd: int) -> dict:
         target = db.get(Target, target_id)
+        # Recheck tag membership after the scheduler committed the running row.
         if (
             target_id != self.target_id
             or not target
             or target.archived_at
             or target.plugin_name != "invoiceninja_composite"
+            or not run.job
+            or run.job.archived_at
+            or job_dispatch(db, run.job) != "worker"
         ):
             return {"target_id": target_id, "status": "failed", "error": "Unexpected target"}
         pending = (

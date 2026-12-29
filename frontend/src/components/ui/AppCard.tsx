@@ -22,7 +22,7 @@ export default function AppCard({ title, description, className, headerRight, on
       className={cn(
         // Only show accent rings for interactive cards. Non-clickable cards
         // should not display a focus-within ring when inner inputs are focused.
-        'rounded-2xl border surface-card shadow-[0_6px_20px_rgba(0,0,0,.35)] transition-shadow',
+        'rounded-xl border surface-card shadow-xs transition-shadow',
         isInteractive && 'ring-0 hover:ring-2 ring-[hsl(var(--accent))]',
         className
       )}
@@ -30,7 +30,7 @@ export default function AppCard({ title, description, className, headerRight, on
       {hasHeaderContent && (
         <div
           className={cn(
-            'border-b px-5 py-3.5 flex items-center gap-2 bg-gradient-to-r from-[hsl(var(--accent)/.10)] to-transparent',
+            'border-b px-5 py-3.5 flex items-center gap-2 flex-wrap',
             onTitleClick && 'cursor-pointer hover:bg-[hsl(var(--accent)/.14)]'
           )}
           onClick={onTitleClick}

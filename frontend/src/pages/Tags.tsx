@@ -1,3 +1,4 @@
+import '../styles/operations.css'
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, type Tag, type TagTargetAttachment, type Group } from '../api/client'
@@ -20,12 +21,12 @@ export default function TagsPage() {
 
   // Auto-select first tag when available
   useEffect(() => {
-    if (selectedTagId === '' && Array.isArray(tags) && tags.length > 0) {
+    if (tags?.length && selectedTagId === '') {
       setSelectedTagId(tags[0].id)
     }
   }, [tags, selectedTagId])
 
-  const { data: attachments } = useQuery({
+  const { data: attachments, isLoading, isError } = useQuery({
     queryKey: ['tags', selectedTagId, 'targets'],
     queryFn: () => api.listTargetsForTag(selectedTagId as number),
     enabled: Number.isFinite(selectedTagId as number),
@@ -41,12 +42,9 @@ export default function TagsPage() {
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => api.deleteTag(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['tags'] })
-      // If we deleted the currently selected tag, clear selection
-      if (Number.isFinite(selectedTagId as number) && tags?.some((t) => t.id === selectedTagId) === false) {
-        setSelectedTagId('')
-      }
+    onSuccess: async (_, id) => {
+      await qc.invalidateQueries({ queryKey: ['tags'] })
+      if (selectedTagId === id) setSelectedTagId('')
     },
   })
 
@@ -55,8 +53,10 @@ export default function TagsPage() {
   const [form, setForm] = useState<{ name: string }>({ name: '' })
   const createMut = useMutation({
     mutationFn: (payload: { name: string }) => api.createTag(payload),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['tags'] })
+    onSuccess: async (tag) => {
+      await qc.invalidateQueries({ queryKey: ['tags'] })
+      setSelectedTagId(tag.id)
+      setOriginFilter('')
       setForm({ name: '' })
       setShowEditor(false)
     },
@@ -90,8 +90,8 @@ export default function TagsPage() {
   const groupAutoSlugSet = useMemo(() => new Set(((groups ?? []) as Group[]).map((g) => slugify(g.name))), [groups])
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="operations space-y-6">
+      <header>
         <div>
           <h1 className="text-2xl font-semibold">Tags</h1>
           <p className="text-sm text-muted-foreground">View tags and see which targets they apply to.</p>
@@ -103,7 +103,7 @@ export default function TagsPage() {
         >
           <Plus className="h-4 w-4" aria-hidden="true" /> Add Tag
         </IconButton>
-      </div>
+      </header>
 
       {showEditor && (
         <AppCard title={"Create Tag"}>
@@ -136,7 +136,7 @@ export default function TagsPage() {
         </AppCard>
       )}
 
-      <AppCard title="Existing Tags" className="overflow-x-auto">
+      <AppCard title="Existing Tags">
         <table className="min-w-full text-sm">
           <thead className="bg-muted/50 text-left">
             <tr>
@@ -149,13 +149,14 @@ export default function TagsPage() {
           <tbody>
             {(tags ?? []).map((t: Tag) => (
               <tr key={t.id} className="border-t align-top">
-                <td className="px-4 py-2">{t.display_name}</td>
-                <td className="px-4 py-2 font-mono">{t.slug}</td>
-                <td className="px-4 py-2">{formatLocalDateTime(t.created_at)}</td>
+                <td className="row-title px-4 py-2">{t.display_name}</td>
+                <td data-label="Slug" className="px-4 py-2 font-mono">{t.slug}</td>
+                <td data-label="Created" className="px-4 py-2">{formatLocalDateTime(t.created_at)}</td>
                 <td className="px-4 py-2 text-right">
-                  <div className="flex justify-end gap-2">
+                  <div className="row-actions">
                     {!(autoTagSlugSet.has(t.slug) || groupAutoSlugSet.has(t.slug)) && (
                       <button
+                        title="Delete tag"
                         aria-label={`Delete tag ${t.display_name}`}
                         className="p-2 rounded hover:bg-muted"
                         onClick={async () => {
@@ -169,7 +170,7 @@ export default function TagsPage() {
                           if (ok) deleteMut.mutate(t.id)
                         }}
                       >
-                        <Trash2 className="h-4 w-4 text-red-600" />
+                        <Trash2 className="h-4 w-4 text-red-600" /><span>Delete</span>
                       </button>
                     )}
                   </div>
@@ -212,8 +213,12 @@ export default function TagsPage() {
           </label>
         </div>
 
-        <div className="mt-4 border rounded">
-          {filteredAttachments.length > 0 ? (
+        <div className="mt-4">
+          {isLoading ? (
+            <p role="status" className="p-4 text-sm">Loading targets…</p>
+          ) : isError ? (
+            <p role="alert" className="p-4 text-sm">Could not load targets for this tag.</p>
+          ) : filteredAttachments.length > 0 ? (
             <table className="w-full text-sm">
               <thead>
                 <tr className="text-left">
@@ -225,11 +230,11 @@ export default function TagsPage() {
               <tbody>
                 {filteredAttachments.map((a) => (
                   <tr key={`${a.target.id}-${a.origin}-${a.source_group_id ?? 'none'}`} className="border-t">
-                    <td className="px-4 py-2">{a.target.name}</td>
-                    <td className="px-4 py-2">
+                    <td className="row-title px-4 py-2">{a.target.name}</td>
+                    <td data-label="Origin" className="px-4 py-2">
                       <span className="inline-flex items-center rounded-full border px-2 py-0.5 text-xs">{a.origin}</span>
                     </td>
-                    <td className="px-4 py-2">{a.origin === 'GROUP' ? (a.source_group_id ?? '—') : '—'}</td>
+                    <td data-label="Source Group" className="px-4 py-2">{a.origin === 'GROUP' ? (a.source_group_id ?? '—') : '—'}</td>
                   </tr>
                 ))}
               </tbody>

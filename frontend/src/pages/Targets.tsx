@@ -1,8 +1,9 @@
+import '../styles/operations.css'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { api, type Target, type TargetCreate, type TargetTagWithOrigin } from '../api/client'
+import { api, type Target, type TargetCreate } from '../api/client'
 import { useEffect, useState } from 'react'
 import { Button } from '../components/ui/button'
-import { Archive, Pencil, Calendar, Check, X, Plus, Tag as TagIcon } from 'lucide-react'
+import { Archive, Pencil, Calendar, Plus, Tag as TagIcon } from 'lucide-react'
 import { formatLocalDateTime } from '../lib/dates'
 import AppCard from '../components/ui/AppCard'
 import IconButton from '../components/IconButton'
@@ -51,6 +52,7 @@ function TargetEditor({ target, close }: { target?: Target; close: () => void })
           <span className="text-sm">Name</span>
           <input
             className="border rounded px-3 py-2"
+            autoFocus
             value={name}
             onChange={(event) => setName(event.target.value)}
             disabled={save.isPending}
@@ -138,23 +140,12 @@ export default function TargetsPage() {
     },
   })
 
-  // Lazy tag fetching per target for tooltip display
-  const [tagsStateByTargetId, setTagsStateByTargetId] = useState<
-    Record<number, { status: 'idle' | 'loading' | 'success' | 'error'; data?: TargetTagWithOrigin[] }>
-  >({})
-
-  async function ensureTargetTagsLoaded(targetId: number) {
-    const current = tagsStateByTargetId[targetId]
-    if (current && (current.status === 'loading' || current.status === 'success')) return
-    setTagsStateByTargetId((prev) => ({ ...prev, [targetId]: { status: 'loading' } }))
-    try {
-      const data = await api.listTargetTags(targetId)
-      setTagsStateByTargetId((prev) => ({ ...prev, [targetId]: { status: 'success', data } }))
-    } catch {
-      setTagsStateByTargetId((prev) => ({ ...prev, [targetId]: { status: 'error' } }))
-      toast.error('Failed to load target tags')
-    }
-  }
+  const [tagTargetId, setTagTargetId] = useState<number | null>(null)
+  const tags = useQuery({
+    queryKey: ['target', tagTargetId, 'tags'],
+    queryFn: () => api.listTargetTags(tagTargetId!),
+    enabled: tagTargetId !== null,
+  })
 
   // On-demand per-target schedule computation using dedicated endpoint
   const [schedulesByTargetId, setSchedulesByTargetId] = useState<
@@ -196,8 +187,8 @@ export default function TargetsPage() {
   }, [targets])
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+    <div className="operations space-y-6">
+      <header>
         <div>
           <h1 className="text-2xl font-semibold">Targets</h1>
           <p className="text-sm text-muted-foreground">List and create backup targets.</p>
@@ -209,7 +200,7 @@ export default function TargetsPage() {
         >
           <Plus className="h-4 w-4" aria-hidden="true" /> Add Target
         </IconButton>
-      </div>
+      </header>
 
       {editor !== null && (
         <TargetEditor
@@ -219,7 +210,7 @@ export default function TargetsPage() {
         />
       )}
 
-      <AppCard title="Existing Targets" className="overflow-x-auto ring-0 hover:ring-0 focus-within:ring-0">
+      <AppCard title="Existing Targets" className="ring-0 hover:ring-0 focus-within:ring-0">
         {isLoading ? (
           <div className="p-4 text-sm text-gray-600">Loading...</div>
         ) : error ? (
@@ -232,7 +223,7 @@ export default function TargetsPage() {
               <tr>
                 <th className="px-4 py-2">Name</th>
                 <th className="px-4 py-2">Profile</th>
-                <th className="px-4 py-2">Has Schedule?</th>
+                <th className="px-4 py-2">Schedules</th>
                 <th className="px-4 py-2">Created</th>
                 <th className="px-4 py-2 text-right">Actions</th>
               </tr>
@@ -266,71 +257,47 @@ export default function TargetsPage() {
                     setEditor(t)
                   }}
                 >
-                  <td className="px-4 py-2 w-[20%]">{t.name}</td>
-                  <td className="px-4 py-2 w-[20%]">
+                  <td className="row-title px-4 py-2 w-[20%]">{t.name}</td>
+                  <td data-label="Profile" className="px-4 py-2 w-[20%]">
                     {t.configured && t.profile_id ? (
-                      <>{t.profile_id}<div className="text-xs text-muted-foreground">{t.plugin_name}</div></>
+                      <div>{t.profile_id}<div className="text-xs text-muted-foreground">{t.plugin_name}</div></div>
                     ) : (
                       <span className="font-medium text-amber-700 dark:text-amber-300">Unbound · Edit to enable backups</span>
                     )}
                   </td>
-                  <td className="px-4 py-2">
+                  <td data-label="Schedules" className="px-4 py-2">
                     {(() => {
                       const st = schedulesByTargetId[t.id]
-                      if (!st || st.status === 'idle' || st.status === 'loading') return '—'
-                      const names = st.names ?? []
-                      return names.length ? (
-                      <div className="relative group inline-flex items-center">
-                        <Check className="h-4 w-4 text-green-600" aria-label="Has schedule" />
-                        {/* Tooltip with schedule names */}
-                        <div className="pointer-events-none absolute left-5 top-0 -translate-y-2 opacity-0 group-hover:opacity-100 group-hover:-translate-y-3 transition-all duration-150 ease-out z-20">
-                          <div className="max-w-xs rounded-md border bg-popover text-popover-foreground shadow-md px-2.5 py-1.5 text-xs leading-relaxed whitespace-pre">
-                            {names.join('\n')}
-                          </div>
-                        </div>
-                      </div>
-                      ) : (
-                        <X className="h-4 w-4 text-red-600" aria-label="No schedule" />
-                      )
+                      if (!st || st.status === 'idle' || st.status === 'loading') return 'Loading…'
+                      if (st.status === 'error') return 'Unavailable'
+                      return st.names?.length ? st.names.join(', ') : 'No schedule'
                     })()}
                   </td>
-                  <td className="px-4 py-2">{formatLocalDateTime(t.created_at)}</td>
+                  <td data-label="Created" className="px-4 py-2">{formatLocalDateTime(t.created_at)}</td>
                   <td className="px-4 py-2 text-right">
-                    <div className="flex justify-end gap-2">
-                      {/* Tag hover icon with modern tooltip */}
-                      <div
-                        className="relative group inline-flex items-center"
-                        onMouseEnter={() => ensureTargetTagsLoaded(t.id)}
-                      >
-                        <span className="p-2 rounded text-muted-foreground cursor-default">
-                          <TagIcon className="h-4 w-4" aria-hidden="true" />
-                        </span>
-                        {/* Tooltip */}
-                        <div className="pointer-events-none absolute right-8 top-0 -translate-y-2 opacity-0 group-hover:opacity-100 group-hover:-translate-y-3 transition-all duration-150 ease-out z-20">
-                          <div className="max-w-xs rounded-md border bg-popover text-popover-foreground shadow-md px-2.5 py-1.5 text-xs leading-relaxed whitespace-pre-wrap">
-                            {(() => {
-                              const st = tagsStateByTargetId[t.id]
-                              if (!st || st.status === 'idle' || st.status === 'loading') return 'Loading tags…'
-                              if (st.status === 'error') return 'Failed to load tags'
-                              const names = (st.data ?? []).map((tt) => tt.tag.display_name)
-                              return names.length ? names.join('  ') : 'No tags'
-                            })()}
-                          </div>
-                        </div>
-                      </div>
+                    <div className="row-actions">
                       <button
-                        aria-label="Edit"
+                        aria-label={`Tags for ${t.name}`}
+                        aria-expanded={tagTargetId === t.id}
+                        title="Tags"
+                        className="p-2 hover:bg-muted"
+                        onClick={() => setTagTargetId(tagTargetId === t.id ? null : t.id)}
+                      >
+                        <TagIcon className="h-4 w-4" /><span>Tags</span>
+                      </button>
+                      <button
+                        aria-label="Edit" title="Edit"
                         className="p-2 rounded hover:bg-muted"
                         onClick={() => setEditor(t)}
                       >
-                        <Pencil className="h-4 w-4" />
+                        <Pencil className="h-4 w-4" /><span>Edit</span>
                       </button>
                       <Link
                         to={`/targets/${t.id}/jobs`}
-                        aria-label="Jobs"
+                        aria-label="Jobs" title="Jobs"
                         className="p-2 rounded hover:bg-muted"
                       >
-                        <Calendar className="h-4 w-4" />
+                        <Calendar className="h-4 w-4" /><span>Jobs</span>
                       </Link>
                       <button
                         aria-label={`Archive target ${t.name}`}
@@ -347,9 +314,15 @@ export default function TargetsPage() {
                           if (ok) archiveMut.mutate(t.id)
                         }}
                       >
-                        <Archive className="h-4 w-4" />
+                        <Archive className="h-4 w-4" /><span>Archive</span>
                       </button>
                     </div>
+                    {tagTargetId === t.id && (
+                      <p role="status" className="mt-2 text-sm text-muted-foreground">
+                        {tags.isPending ? 'Loading tags…' : tags.isError ? 'Tags unavailable'
+                          : tags.data.map(({ tag }) => tag.display_name).join(', ') || 'No tags'}
+                      </p>
+                    )}
                   </td>
                 </tr>
               ))}

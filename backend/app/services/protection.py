@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import cast
+from typing import Annotated, cast
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped]
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.core.capture import Failure
 from app.domain.enums import (
     ProtectionGapReason,
     RunOperation,
@@ -19,13 +23,15 @@ from app.domain.enums import (
     TargetRunOperation,
     TargetRunStatus,
 )
-from app.models import Job, Run, Target, TargetRun, TargetTag
+from app.models import Job, Run, Tag, Target, TargetRun, TargetTag
+from app.primary.manifest import MAX_BYTES, Digest
 from app.schemas.protection import (
     BackupAttemptSummary,
     CoveringJobSummary,
     TargetProtectionSummary,
     ValidatedBackupSummary,
 )
+from app.services.jobs import job_dispatch
 from app.services.storage import (
     RepositoryObservation,
     effective_observation_status,
@@ -35,6 +41,22 @@ from app.services.storage import (
 DEFAULT_MAX_ACTIVE_RUN_SECONDS = 6 * 3600
 _MAX_EXPECTED_TARGETS_BYTES = 1024 * 1024
 _UNSET = object()
+_BILLING = "invoiceninja_composite"
+_WORK_PLUGINS = {"invoiceninja", _BILLING, "calcom", "gitea", "hindsight", "sftpgo"}
+_SAFE_FAILURES = {
+    *Failure,
+    "Billing publication requires reconciliation",
+    "Billing capture failed",
+    "Interrupted by worker restart",
+}
+
+
+class _BillingReceipt(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    repository: Digest
+    snapshot_id: Digest
+    cut: str
+    key_versions: tuple[Annotated[str, Field(pattern=r"^app-[0-9a-f]{64}$")]]
 
 
 @dataclass(frozen=True)
@@ -80,18 +102,34 @@ def _next_fire(job: Job, *, after: datetime, tz: ZoneInfo) -> datetime | None:
     )
 
 
-def _is_valid_success(attempt: TargetRun) -> bool:
-    return bool(
-        attempt.status == TargetRunStatus.SUCCESS.value
-        and attempt.finished_at is not None
-        and attempt.artifact_path
-        and attempt.artifact_bytes is not None
-        and attempt.artifact_bytes > 0
-        and attempt.sha256
-        and len(attempt.sha256) == 64
-        and attempt.expired_at is None
-        and not attempt.deletion_intent
-    )
+def _export_time(attempt: TargetRun, now: datetime, *, billing: bool) -> datetime | None:
+    if (
+        attempt.status != TargetRunStatus.SUCCESS.value
+        or attempt.finished_at is None
+        or not _aware_utc(attempt.started_at) <= _aware_utc(attempt.finished_at) <= now
+        or attempt.artifact_bytes is None
+        or attempt.artifact_bytes <= 0
+        or not re.fullmatch(r"[0-9a-f]{64}", attempt.sha256 or "")
+        or attempt.expired_at is not None
+        or attempt.deletion_intent is not None
+    ):
+        return None
+    finished = _aware_utc(attempt.finished_at)
+    if not billing:
+        return finished if attempt.artifact_path else None
+
+    # Reconciliation can verify a snapshot cut before this attempt started.
+    if attempt.artifact_path is not None or attempt.artifact_bytes > MAX_BYTES:
+        return None
+    try:
+        UUID(attempt.generation_id or "")
+        receipt = _BillingReceipt.model_validate_json(attempt.source_identity_json or "")
+        cut = datetime.fromisoformat(receipt.cut)
+    except ValueError:
+        return None
+    if cut.utcoffset() != timedelta(0) or cut > finished:
+        return None
+    return _aware_utc(cut)
 
 
 def _next_action_for(evidence_status: str, gap_reason: ProtectionGapReason | None) -> str | None:
@@ -193,6 +231,9 @@ class ProtectionSummaryService:
             now=observed_now,
             max_age_seconds=max_observation_age_seconds,
         )
+        observation_time = _aware_utc(cached_obs.observed_at) if cached_obs is not None else None
+        if observation_time is not None and observation_time > observed_now:
+            evidence_status = "stale"
         evidence_usable = bool(
             cached_obs is not None
             and is_fresh
@@ -205,17 +246,22 @@ class ProtectionSummaryService:
             if evidence_usable and cached_obs is not None
             else frozenset()
         )
-        observation_time = cached_obs.observed_at if cached_obs is not None else None
-
+        work_ids = {
+            target_id
+            for (target_id,) in self.db.query(TargetTag.target_id)
+            .join(Tag, Tag.id == TargetTag.tag_id)
+            .filter(Tag.slug == "work", TargetTag.origin.in_(("DIRECT", "GROUP")))
+        }
         targets = (
             self.db.query(Target)
             .filter(Target.archived_at.is_(None))
             .order_by(Target.name, Target.id)
             .all()
         )
-        return [
+        summaries = [
             self._summarize(
                 target,
+                work=target.id in work_ids or target.plugin_name in _WORK_PLUGINS,
                 now=observed_now,
                 tz=tz,
                 evidence_usable=evidence_usable,
@@ -225,6 +271,7 @@ class ProtectionSummaryService:
             )
             for target in targets
         ]
+        return sorted(summaries, key=lambda item: not item.work)
 
     def evaluate_expected_targets(
         self, summaries: list[TargetProtectionSummary]
@@ -304,6 +351,7 @@ class ProtectionSummaryService:
         self,
         target: Target,
         *,
+        work: bool,
         now: datetime,
         tz: ZoneInfo,
         evidence_usable: bool,
@@ -311,7 +359,15 @@ class ProtectionSummaryService:
         observed_at: datetime | None,
         verified_ids: frozenset[int],
     ) -> TargetProtectionSummary:
-        jobs = self._covering_jobs(int(target.id))
+        jobs = []
+        for job in self._covering_jobs(int(target.id)):
+            dispatch = job_dispatch(self.db, job)
+            if dispatch == "blocked":
+                continue
+            if dispatch == "worker":
+                tz = ZoneInfo("UTC")
+            jobs.append(job)
+        billing = target.plugin_name == _BILLING
         attempts = self._attempts(int(target.id))
         # A busy retry must not hide the failure which prompted it. The
         # latest successful retry is authoritative for a recovered run.
@@ -322,18 +378,41 @@ class ProtectionSummaryService:
             if prior is None or priority.get(row.status, 0) > priority.get(prior.status, 0):
                 outcomes[row.run_id] = row
         latest_attempt = next(iter(outcomes.values()), None)
-        successful_attempt = (
-            next(
-                (
-                    attempt
-                    for attempt in attempts
-                    if _is_valid_success(attempt) and int(attempt.id) in verified_ids
-                ),
-                None,
-            )
-            if evidence_usable
-            else None
+        exports = [
+            (point, row.id, row)
+            for row in attempts
+            if (point := _export_time(row, now, billing=billing)) is not None
+        ]
+        latest_export_at = max((point for point, _, _ in exports), default=None)
+        latest_verified_at, verified_id, verified = max(
+            (
+                (point, row_id, row)
+                for point, row_id, row in exports
+                if billing
+                or (row_id in verified_ids and observed_at is not None and point <= observed_at)
+            ),
+            default=(None, None, None),
         )
+        last_restore_test_at, restored_id = max(
+            (
+                (_aware_utc(row.proven_at), row_id)
+                for _, row_id, row in exports
+                if row.proven_at is not None
+                and row.finished_at is not None
+                and _aware_utc(row.finished_at) <= _aware_utc(row.proven_at) <= now
+            ),
+            default=(None, None),
+        )
+        # The file observer cannot attest to current encrypted snapshot availability.
+        verification_time = observed_at if verified is not None else None
+        successful_attempt = verified
+        if billing:
+            evidence_usable = False
+            evidence_status = "receipt_only" if verified is not None else "never_observed"
+            observed_at = None
+            successful_attempt = None
+            if verified is not None and verified.finished_at is not None:
+                verification_time = _aware_utc(verified.finished_at)
 
         job_summaries: list[CoveringJobSummary] = []
         for job in jobs:
@@ -362,7 +441,12 @@ class ProtectionSummaryService:
                     else None
                 ),
                 status=cast(str, latest_attempt.status),
-                message=None,
+                message=(
+                    latest_attempt.message
+                    if latest_attempt.status == TargetRunStatus.FAILED
+                    and latest_attempt.message in _SAFE_FAILURES
+                    else None
+                ),
             )
 
         latest_success_summary = None
@@ -395,20 +479,34 @@ class ProtectionSummaryService:
         else:
             gap_reason = None
 
+        next_action = _next_action_for(evidence_status, gap_reason)
+        if billing:
+            next_action = (
+                "Check the billing worker's schedule and target binding."
+                if not jobs
+                else "Check the billing worker and verify the snapshot in the encrypted repository."
+            )
         return TargetProtectionSummary(
             target_id=int(target.id),
             target_name=cast(str, target.name),
             target_slug=cast(str, target.slug),
             plugin_name=cast(str | None, target.plugin_name),
+            work=work,
             covering_jobs=job_summaries,
             latest_attempt=latest_attempt_summary,
             latest_success=latest_success_summary,
+            latest_export_at=latest_export_at,
+            latest_verified_at=latest_verified_at,
+            latest_verified_target_run_id=verified_id,
+            last_verification_at=verification_time,
+            last_restore_test_at=last_restore_test_at,
+            last_restore_target_run_id=restored_id,
             next_run_at=next_run_at,
             consecutive_failures=self._consecutive_failures(list(outcomes.values())),
             gap_reason=gap_reason,
             evidence_status=evidence_status,
             observed_at=observed_at,
-            next_action=_next_action_for(evidence_status, gap_reason),
+            next_action=next_action,
         )
 
     @staticmethod
