@@ -1,6 +1,6 @@
 # M0 and M1 · Keep the last good point and recover without the controller
 
-[Plan 024](README.md) · All items TODO. Test with synthetic data and local
+[Plan 024](README.md) · See [execution evidence](evidence.md) for local results and release limits. Test with synthetic data and local
 disposable destinations. Backend paths are relative to `backend/app/` for
 source and `backend/` for tests unless written from the repository root.
 
@@ -51,21 +51,21 @@ history links. No v2 import is included.
 the following rules. Keep manual apply unavailable until M0.2b enforces
 operator identity.
 
-- [ ] In `services/retention.py`, separate the decision from removal. Group
+- [x] In `services/retention.py`, separate the decision from removal. Group
   by source and store, union keeps across jobs and hold ambiguous ownership.
   Protect the two newest valid generations where available, the last proven
   point, explicit holds and active readers. Retries never count twice.
-- [ ] Validate file and sidecar identity, size and full digest before relying
+- [x] Validate file and sidecar identity, size and full digest before relying
   on a generation. Keep all candidates on any uncertainty, failed or overdue
   source, wrong mount, missing policy or unresolved deletion. Report held
   bytes and free space. Never weaken the floor to free space.
-- [ ] Use the same planner in `core/scheduler.py`, `api/settings.py` and
+- [x] Use the same planner in `core/scheduler.py`, `api/settings.py` and
   Options. Preview lists IDs, sizes, reasons, observation time and policy
   revision. Bind manual apply to its preview. Reject stale decisions.
   Serialize with capture and readers. Recheck eligibility and file identity
   under lock. Reject changed files, directories, links and paths outside
   the root. Never use recursive removal.
-- [ ] Show item failures separately from capture success in maintenance,
+- [x] Show item failures separately from capture success in maintenance,
   manual results and metrics. Update the README and Options description.
   Test zero, one, two and thirty generations, a failed month, overlapping
   jobs, calendar boundaries, missing sidecars, truncated files, equal-size
@@ -86,12 +86,12 @@ settings until the next probe.
 below after M0.1c. Keep the current process as the only scheduler and lock
 owner throughout M0. M1.2 owns the process split and worker secrets.
 
-- [ ] Start with API tests for anonymous, viewer, operator and private metrics
+- [x] Start with API tests for anonymous, viewer, operator and private metrics
   clients. Use synthetic markers to test list/detail, nested runs, errors,
   schema examples, tracebacks, browser caches and logs. Reject caller-supplied
   identity headers at direct ingress. Test session expiry, CSRF on mutations,
   restrictive origins and no direct backend bypass.
-- [ ] Put UI and API behind one authenticated entry. Trust identity only over
+- [x] Put UI and API behind one authenticated entry. Trust identity only over
   the restricted proxy-to-app channel. Derive actor and server permissions
   there, default deny. Expose only minimal liveness and private monitoring
   separately. Remove wildcard CORS, raw database errors and unfiltered
@@ -99,26 +99,26 @@ owner throughout M0. M1.2 owns the process split and worker secrets.
   application and enforce isolation in the restore service itself, including
   direct calls. Remove import actions from Runs and Restore there. No
   production destination credentials or host network in the lab.
-- [ ] Strip incoming identity headers at the trusted entry, validate the
+- [x] Strip incoming identity headers at the trusted entry, validate the
   session on every request, return 401 on expiry and clear cached data.
   For cookie sessions bind a CSRF token to the session and verify it and
   the allowed origin for unsafe requests. Test expiry during an operation.
-- [ ] Replace config reads with explicit safe fields and configured indicators.
+- [x] Replace config reads with explicit safe fields and configured indicators.
   Classify sensitive fields across all schemas, mark them write-only, remove
   credential defaults and deny unclassified values in responses. Test nested
   errors as well as success. Validate create and update identically.
-- [ ] Restrict `POST /api/v1/plugins/{key}/test`, target tests and any other
+- [x] Restrict `POST /api/v1/plugins/{key}/test`, target tests and any other
   probe to operators and infrastructure-approved profiles. Reject arbitrary
   destinations, redirects outside the profile, socket or file overrides,
   and probes without an approved binding before any I/O. Apply the same
   restriction when saving a target. Test with a transport spy. Update probe
   clients, the plugin guide and documentation tests in that change.
-- [ ] Inventory every privileged plugin operation, including Vaultwarden's
+- [x] Inventory every privileged plugin operation, including Vaultwarden's
   container reads. Deny those requiring unrestricted host privileges
   in the web process. Disable affected captures explicitly until M1.2
   provides a safe path. Keep the Docker socket off web deployments.
   Record affected services and gaps before any operational change.
-- [ ] Exercise `tests/test_api/test_{plugins,targets,restores,runs}_api.py`,
+- [x] Exercise `tests/test_api/test_{plugins,targets,restores,runs}_api.py`,
   `tests/test_services/test_restores_service.py` and the corresponding
   Jobs, Targets, Groups, Tags, Runs and Restore Vitest suites. Remove the
   hard-coded dev hostname from all four affected list pages. Remove global
@@ -127,17 +127,17 @@ owner throughout M0. M1.2 owns the process split and worker secrets.
 
 ### M0.3 · Make failures observable
 
-- [ ] Reproduce a fresh row with no file, a nine-day running job and a scan
+- [x] Reproduce a fresh row with no file, a nine-day running job and a scan
   denied midway. Fix `services/protection.py`, `services/backups_from_disk.py`,
   `api/health.py` and `api/metrics.py`. Separate process liveness, API database
   readiness, worker heartbeat, repository identity, free space, scan freshness
   and actual readable points. A broken mount must not make the console
   unavailable. Never fall through to writing on the underlying host directory.
-- [ ] Bound process execution and terminate child work on deadline. A stale
+- [x] Bound process execution and terminate child work on deadline. A stale
   running job cannot suppress a missed schedule. Keep the original failure
   through retries. Report stale state even when an expected service emits
   no series. Maintain an external expectation list independent of discovery.
-- [ ] Probe in a bounded background task, never on every scrape. Persist time
+- [x] Probe in a bounded background task, never on every scrape. Persist time
   and result. Test absent, wrong, full and read-only storage separately from
   an empty repository. Exercise the protection, disk, metrics, scheduler
   execution and maintenance suites. Verify the UI shows unavailable evidence

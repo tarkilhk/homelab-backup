@@ -591,12 +591,11 @@ async def test_termix_plugin_api_exposes_schema_and_secret_safe_connectivity(
                 "plugin_name": "termix",
                 "config": {
                     "data_path": "relative/data",
-                    "DATABASE_KEY": supplied_secret,
                 },
             },
             "termix-invalid-schema": {
                 "plugin_name": "termix",
-                "config": {},
+                "config": {"data_path": "/fixture", "DATABASE_KEY": supplied_secret},
             },
         }
     )
@@ -644,6 +643,7 @@ async def test_termix_plugin_api_exposes_schema_and_secret_safe_connectivity(
         "error": "Check the approved source configuration",
     }
     assert invalid_profile_response.status_code == 422
+    assert supplied_secret not in invalid_profile_response.text
     assert raw_response.status_code == 422
     assert missing_response.status_code == 422
     assert supplied_secret not in invalid_response.text

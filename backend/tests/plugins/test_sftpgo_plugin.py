@@ -1239,7 +1239,7 @@ async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test
             },
             "sftpgo-relative": {
                 "plugin_name": "sftpgo",
-                "config": {"database_path": "relative.db", "password": secret},
+                "config": {"database_path": "relative.db"},
             },
             "sftpgo-corrupt": {
                 "plugin_name": "sftpgo",
@@ -1247,7 +1247,7 @@ async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test
             },
             "sftpgo-invalid-schema": {
                 "plugin_name": "sftpgo",
-                "config": {},
+                "config": {"database_path": "/fixture", "password": secret},
             },
         }
     )
@@ -1302,6 +1302,7 @@ async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test
         "error": "Connection test failed",
     }
     assert invalid_profile_response.status_code == 422
+    assert secret not in invalid_profile_response.text
     assert raw_response.status_code == 422
     assert missing_response.status_code == 422
     assert secret not in invalid_response.text

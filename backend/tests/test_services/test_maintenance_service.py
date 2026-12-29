@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models import MaintenanceJob as MaintenanceJobModel, MaintenanceRun as MaintenanceRunModel
-from app.domain.enums import RunStatus, MaintenanceJobType
+from app.domain.enums import MaintenanceJobType, RunStatus
+from app.models import MaintenanceJob as MaintenanceJobModel
+from app.models import MaintenanceRun as MaintenanceRunModel
 from app.services.maintenance import MaintenanceService
 
 

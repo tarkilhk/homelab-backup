@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import pytest
-from app.models import Target, Tag, TargetTag, Job, ValidationError422
+
+from app.models import Job, Tag, Target, TargetTag, ValidationError422
 
 
 def test_job_model(db) -> None:

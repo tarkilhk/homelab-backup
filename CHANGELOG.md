@@ -5,6 +5,22 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+### M0 safety changes
+
+- Breaking changes require a trusted session verifier, separate monitoring
+  credentials, reviewed source profiles and a repository identity marker.
+  Read [Access](docs/ACCESS.md) before changing an installation. Sources
+  requiring privileged host operations stay disabled. The production API
+  has no restore operation.
+- Archive jobs and targets with their history. The SQLite upgrade refuses
+  orphaned records. Preserve a separate verified database copy before
+  upgrading. A schema upgrade cannot be undone by restarting an old image.
+- Review proposed deletions in Options. Cleanup protects the two newest
+  verified generations where available and the latest recovery proof.
+  Missing evidence suspends expiry. Monitor free space during an outage.
+- [Protection](docs/PROTECTION.md) reports readable copies, incomplete scans,
+  missed schedules and repository failures separately from web health.
+
 ## [0.4.4] - 2026-12-15
 
 ### Fixed

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.models import Target, Tag, TargetTag, Job, Run
+from app.models import Job, Run, Tag, Target, TargetTag
 
 
 def test_run_model(db) -> None:

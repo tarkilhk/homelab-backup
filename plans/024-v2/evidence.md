@@ -1,6 +1,6 @@
 # Plan 024 execution evidence
 
-## M0 · Safety repairs in progress
+## M0 · Safety repairs verified on local fixtures
 
 Local synthetic fixtures only. Starting source b3ad8c0, inventory baseline
 f9348c08. No live backups inspected or deployment performed. Run pytest from
@@ -69,3 +69,7 @@ Neon's Standards/Spec pass identified five high priority defects and three small
 
 - `backend/.venv/bin/python backend/scripts/check_version.py` returned 0.4.4. No release, tag or publication.
 - `(cd frontend && npm run lint && npm test -- --run && npm run build)` passed 76 tests across 12 files, lint and production build. Vite reported a 619 kB JavaScript chunk before gzip.
+- `(cd backend && .venv/bin/pytest -q)` ran in 459.15 s with 1,710 passing, 17 opted out and six failures. The SFTPGo and Termix fixtures had conflated unexpected secret properties with relative paths. Three schema tests expected retired configuration fields. The editable install reported 0.4.1. Split schema and plugin errors, asserted secret omission, corrected the profile fixtures and ran `.venv/bin/python -m pip install --no-deps -e .`. `.venv/bin/pytest -q --lf --tb=line` passed all six. Aggregate 1,716 passing, 17 opt-in skips. The PostgreSQL image results above are separate.
+- In backend, `.venv/bin/mypy app && .venv/bin/black --check app tests && .venv/bin/isort --check-only app tests` passed mypy on 108 source files and Black on 201 files. isort flagged six test files. Ran `.venv/bin/isort` on those files, then `.venv/bin/black --check` and `.venv/bin/isort --check-only` on the six, both clean. Rechecked the target schema test after its final edit. `git diff --check` passed.
+
+**M0 checkpoint.** Local safety branch `release/m0-safety` ready for separate review. No external session provider, legacy installation, live mount, production credentials or alert routing tested. Preserve independent protection for disabled plugins. Next up is the controller-free fixture round trip on the v2 development branch.

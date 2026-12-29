@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+
 import pytest
 from pydantic import ValidationError
 
-from app.schemas import RunCreate, RunUpdate, Run
+from app.schemas import Run, RunCreate, RunUpdate
 
 
 def test_run_create_schema() -> None:

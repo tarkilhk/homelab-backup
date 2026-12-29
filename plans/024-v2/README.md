@@ -1,8 +1,7 @@
 # Plan 024 · Homelab Backup v2
 
 **IN PROGRESS · P0 · XL · high risk** · Planning baseline 2026-12-29, application
-`eea3d13` (0.4.4), infrastructure `f9348c08`. M0
-is active. This plan proposes a clean break. It grants no access, downtime,
+`eea3d13` (0.4.4), infrastructure `f9348c08`. M0 reached its [local checkpoint](evidence.md). This plan proposes a clean break. It grants no access, downtime,
 deployment or production restore authority.
 
 ## What we are building
@@ -23,10 +22,9 @@ workflow refuses to report success.
 
 ## Start here
 
-For the next change, open [M0.1a in the safety plan](foundation.md) and
-the [retention example](features/retention.md). Start with the sole old
-copy. The example distinguishes the current passing test from the behavior
-we need. There is no prerequisite tooling milestone.
+The safety repairs are on `release/m0-safety`. See the [evidence](evidence.md)
+for the local results and limits. Continue on the v2 branch with the
+[synthetic service round trip](foundation.md#m11--contracts-before-infrastructure).
 
 For other changes, find the [operator behavior](features/README.md), use
 the [v2 glossary](../../CONTEXT.md) for unfamiliar terms and consult
@@ -214,4 +212,4 @@ backend/.venv/bin/python backend/scripts/check_version.py
 ```
 
 Follow [CONTRIBUTING.md](../../CONTRIBUTING.md) for release version alignment,
-publication and tags. No version bump for planning. First executable item is M0.1a.
+publication and tags. No version bump for planning.
