@@ -55,5 +55,3 @@ def test_run_response_schema() -> None:
 def test_run_invalid_data_validation() -> None:
     with pytest.raises(ValidationError):
         RunCreate(job_id="not_int", status="running")  # type: ignore[arg-type]
-
-

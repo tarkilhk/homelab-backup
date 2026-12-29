@@ -45,5 +45,3 @@ def test_invalid_target_data_validation() -> None:
     with pytest.raises(ValidationError):
         # Missing plugin fields should raise in TargetCreate
         TargetCreate(name="X")  # type: ignore[call-arg]
-
-

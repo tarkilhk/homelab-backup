@@ -37,5 +37,3 @@ def test_target_slug_generated_and_immutable(db) -> None:
     db.commit()
     db.refresh(tg)
     assert tg.slug == original_slug
-
-

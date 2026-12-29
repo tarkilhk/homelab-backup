@@ -56,5 +56,3 @@ def test_job_boolean_enabled_and_cron_validation(db) -> None:
     with pytest.raises(ValidationError422):
         db.flush()
     db.rollback()
-
-

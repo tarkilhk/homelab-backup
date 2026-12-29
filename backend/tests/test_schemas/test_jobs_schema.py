@@ -37,5 +37,3 @@ def test_job_response_schema() -> None:
     job = Job(**data)
     assert job.id == 1
     assert job.tag_id == 1
-
-

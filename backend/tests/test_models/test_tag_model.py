@@ -29,5 +29,3 @@ def test_tag_normalization_and_uniqueness(db) -> None:
         t1.display_name = "   "
         db.flush()
     db.rollback()
-
-

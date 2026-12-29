@@ -57,5 +57,3 @@ def test_target_tags_uniqueness_by_origin(db) -> None:
     g1 = TargetTag(target_id=tgt.id, tag_id=tag.id, origin="GROUP", source_group_id=g.id)
     db.add(g1)
     db.commit()
-
-

@@ -57,4 +57,3 @@ def test_run_model(db) -> None:
     assert run.finished_at is None
     assert run.job == job
     assert job.runs == [run]
-
