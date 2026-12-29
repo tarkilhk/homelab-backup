@@ -31,8 +31,16 @@ NGINX
   cat > /etc/nginx/conf.d/default.conf
   nginx -t
   nginx
-  for path in / /api/v1/targets/ /index.html; do
-    wget -S -O - --header="X-HB-Role: operator" "http://127.0.0.1$path" 2>&1 | grep -q "401 Unauthorized"
+  for path in / /api/v1/targets/ /index.html /api/docs /api/openapi.json; do
+    denied=$(wget -S -O - --header="X-HB-Role: operator" "http://127.0.0.1$path" 2>&1 || true)
+    echo "$denied" | grep -q "401 Unauthorized"
+  done
+  for path in /metrics /ready; do
+    wget -S -O - --header="Cookie: session=valid" "http://127.0.0.1$path" 2>&1 | grep -q "404 Not Found"
+  done
+  for cookie in valid expired; do
+    headers=$(curl -sSi -H "Cookie: session=$cookie" http://127.0.0.1/api/docs)
+    echo "$headers" | grep -iq "Cache-Control: no-store"
   done
   wget -q -O /dev/null --header="Cookie: session=valid" http://127.0.0.1/
   result=$(wget -q -O - --header="Cookie: session=valid" --header="X-HB-User: forged" \

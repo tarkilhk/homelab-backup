@@ -973,7 +973,7 @@ def test_calcom_scheduled_backup_records_private_artifact_and_source_provenance(
     async def defer_publication(*_args: object, **_kwargs: object) -> None:
         return None
 
-    plugin = CalcomPlugin(name="calcom", base_dir=str(tmp_path / "backups"))
+    plugin = CalcomPlugin(name="calcom", base_dir=str(tmp_path))
     monkeypatch.setattr("app.plugins.calcom.plugin.probe_postgresql", fake_probe)
     monkeypatch.setattr("app.plugins.calcom.plugin.query_postgresql_json", fake_query)
     monkeypatch.setattr("app.plugins.calcom.plugin.write_postgresql_archive", fake_write)

@@ -41,6 +41,13 @@ function StatusBadge({ status }: { status: string }) {
           Failed
         </span>
       )
+    case 'skipped':
+      return (
+        <span className={cn(baseClasses, 'bg-amber-100 text-amber-800 border border-amber-200')}>
+          <AlertTriangle className="h-3.5 w-3.5" />
+          Skipped
+        </span>
+      )
     case 'running':
       return (
         <span className={cn(baseClasses, 'bg-yellow-100 text-yellow-700 border border-yellow-200')}>
@@ -86,7 +93,7 @@ export default function MaintenanceJobsPage() {
         </div>
         <AppCard title="Error" description="Failed to load maintenance runs">
           <div className="text-sm text-red-600">
-            {(error as Error).message || 'An error occurred while loading maintenance runs'}
+            Check your access and reload this page.
           </div>
         </AppCard>
       </div>
@@ -149,36 +156,18 @@ export default function MaintenanceJobsPage() {
                     <StatusBadge status={run.status} />
                   </td>
                   <td className="py-3 px-4">
-                    {run.result ? (
-                      <div className="space-y-1">
-                        {run.result.error ? (
-                          <div className="text-xs text-red-600">{run.result.error}</div>
-                        ) : (
-                          <>
-                            {run.result.targets_processed != null && (
-                              <div className="text-xs">
-                                <span className="text-muted-foreground">Targets:</span>{' '}
-                                <span className="font-medium">{run.result.targets_processed}</span>
-                              </div>
-                            )}
-                            {run.result.deleted_count != null && (
-                              <div className="text-xs">
-                                <span className="text-muted-foreground">Deleted:</span>{' '}
-                                <span className="font-medium text-red-600">{run.result.deleted_count}</span>
-                              </div>
-                            )}
-                            {run.result.kept_count != null && (
-                              <div className="text-xs">
-                                <span className="text-muted-foreground">Kept:</span>{' '}
-                                <span className="font-medium text-green-600">{run.result.kept_count}</span>
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
+                    <div className="space-y-1 text-xs">
+                      {run.result?.targets_processed != null && <div>Targets: {run.result.targets_processed}</div>}
+                      {run.result?.deleted_count != null && <div>Deleted: {run.result.deleted_count}</div>}
+                      {run.result?.kept_count != null && <div>Kept: {run.result.kept_count}</div>}
+                      {run.result?.failed_count != null && <div>Failures: {run.result.failed_count}</div>}
+                      {run.result?.suspension_reason && (
+                        <p className="text-amber-800 dark:text-amber-300">{run.result.suspension_reason}</p>
+                      )}
+                      {run.status === 'failed' || run.result?.error ? (
+                        <p className="text-red-700 dark:text-red-400">Maintenance failed. Check storage and review the cleanup preview.</p>
+                      ) : !run.result && '—'}
+                    </div>
                   </td>
                 </tr>
               ))}

@@ -186,6 +186,7 @@ export type RetentionPreviewResult = {
   targets_processed: number
   keep_count: number
   delete_count: number
+  reconcile_count?: number
   held_bytes: number
   free_bytes: number | null
   failed_count: number
@@ -209,12 +210,12 @@ export type MaintenanceJob = {
 }
 
 export type MaintenanceRunResult = {
-  suspension_reason?: string
-  targets_processed?: number
-  deleted_count?: number
-  kept_count?: number
-  deleted_paths?: string[]
-  error?: string
+  suspension_reason?: string | null
+  targets_processed?: number | null
+  deleted_count?: number | null
+  kept_count?: number | null
+  failed_count?: number | null
+  error?: string | null
 }
 
 export type MaintenanceRun = {
@@ -222,7 +223,7 @@ export type MaintenanceRun = {
   maintenance_job_id: number
   started_at: string
   finished_at: string | null
-  status: 'running' | 'success' | 'failed'
+  status: 'running' | 'success' | 'failed' | 'skipped'
   message: string | null
   result: MaintenanceRunResult | null
   job?: MaintenanceJob

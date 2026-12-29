@@ -20,6 +20,7 @@ from app.core.plugins.artifacts import write_backup_bytes
 from app.core.plugins.base import BackupContext
 from app.domain.enums import RunOperation, RunStatus, TargetRunOperation, TargetRunStatus
 from app.models import Run, Target, TargetRun
+from app.plugins.postgresql import PostgreSQLPlugin
 from app.services import storage
 
 REPO_ID = "synthetic-repo-01"
@@ -44,7 +45,7 @@ def _make_verified_copy(
     db.flush()
     path = Path(
         write_backup_bytes(
-            SimpleNamespace(name="postgresql", version="1.0.0"),
+            PostgreSQLPlugin(name="postgresql"),
             BackupContext(job_id="1", target_id=slug, config={}, metadata={"target_slug": slug}),
             DATA,
             prefix="postgresql-dump",
@@ -488,6 +489,46 @@ def test_run_observer_persists_heartbeat_and_exits_cleanly_when_cancelled(
     assert loaded.heartbeat_at is not None
 
 
+@pytest.mark.parametrize(
+    ("change", "status"), [("replacement", "wrong"), ("marker", "wrong"), ("loss", "absent")]
+)
+def test_probe_discards_verified_copies_if_repository_changes_during_scan(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    status: str,
+) -> None:
+    root = _make_repo(tmp_path, monkeypatch)
+    _, first = _make_verified_copy(db_session, root, slug="svc-a")
+    _, last = _make_verified_copy(db_session, root, slug="svc-b")
+    candidates = storage.collect_probe_candidates(db_session)
+    real_inspect = storage.expiry.inspect_copy
+    inspected: list[int] = []
+
+    def change_after_last_read(base: Path, copy: TargetRun, target: Target, *, root_fd: int) -> str:
+        fingerprint = real_inspect(base, copy, target, root_fd=root_fd)
+        inspected.append(copy.id)
+        if copy.id == last.id:
+            if change == "marker":
+                (root / storage.REPOSITORY_ID_FILENAME).write_text("unrelated")
+            else:
+                root.rename(tmp_path / "detached")
+                if change == "replacement":
+                    root.mkdir()
+                    (root / storage.REPOSITORY_ID_FILENAME).write_text(REPO_ID)
+        return fingerprint
+
+    monkeypatch.setattr(storage.expiry, "inspect_copy", change_after_last_read)
+    obs = storage.probe_repository_sync(root, candidates)
+    assert inspected == [first.id, last.id]
+    assert obs.status == obs.probe_error == status
+    assert not obs.repository_identity_ok and not obs.writable and not obs.scan_complete
+    assert not obs.empty and obs.free_bytes is None and obs.total_bytes is None
+    assert obs.verified_target_run_ids == ()
+    assert obs.unverified_target_run_ids == (first.id, last.id)
+
+
 def test_probe_marks_scan_incomplete_when_permission_denied_midway(
     db_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -498,10 +539,10 @@ def test_probe_marks_scan_incomplete_when_permission_denied_midway(
     candidates = storage.collect_probe_candidates(db_session)
     real_inspect = storage.expiry.inspect_copy
 
-    def deny_second(r, copy, target):
+    def deny_second(r: Path, copy: TargetRun, target: Target, *, root_fd: int) -> str:
         if copy.id == denied_copy.id:
             raise PermissionError("permission denied midway")
-        return real_inspect(r, copy, target)
+        return real_inspect(r, copy, target, root_fd=root_fd)
 
     monkeypatch.setattr(storage.expiry, "inspect_copy", deny_second)
     obs = storage.probe_repository_sync(root, candidates)
@@ -512,9 +553,76 @@ def test_probe_marks_scan_incomplete_when_permission_denied_midway(
     assert denied_copy.id not in obs.verified_target_run_ids
 
 
-def test_unexpected_unicode_marker_is_wrong_store(tmp_path, monkeypatch):
+def test_unexpected_unicode_marker_is_wrong_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = _make_repo(tmp_path, monkeypatch)
     (root / storage.REPOSITORY_ID_FILENAME).write_text("unrelated-备份")
     with pytest.raises(storage.RepositoryError) as caught:
         storage.repository_root()
     assert caught.value.code == "wrong"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.asyncio
+async def test_observation_stops_process_group_on_deadline_or_cancellation(
+    db_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    root = _make_repo(tmp_path, monkeypatch)
+    marker = tmp_path / "child"
+    code = """
+import os, signal, sys, time
+from pathlib import Path
+leader = os.getpid()
+if os.fork() == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(sys.argv[1]).write_text(f"{leader} {os.getpgrp()} {os.getpid()}")
+time.sleep(3)
+"""
+    task = asyncio.create_task(
+        storage.observe_once(
+            db=db_session,
+            root=root,
+            state_path=tmp_path / "observation.json",
+            timeout_seconds=10.0 if cancel else 0.4,
+            probe_command=[sys.executable, "-c", code, str(marker)],
+        )
+    )
+    for _ in range(100):
+        if marker.exists() and marker.stat().st_size:
+            break
+        await asyncio.sleep(0.01)
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert (await task).status == "timeout"
+    leader, group, child = map(int, marker.read_text().split())
+    assert group == leader
+    with pytest.raises(ProcessLookupError):
+        os.kill(leader, 0)
+    # An orphan may remain briefly as a zombie pending reaping by init.
+    stat = Path(f"/proc/{child}/stat")
+    assert not stat.exists() or stat.read_text().split()[2] == "Z"
+
+
+def test_probe_reads_pinned_root_even_during_transient_swap(
+    db_session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _make_repo(tmp_path, monkeypatch)
+    _, copy = _make_verified_copy(db_session, root, slug="svc-a")
+    original = storage.expiry.inspect_copy
+
+    def swap(base: Path, row: TargetRun, target: Target, *, root_fd: int) -> str:
+        detached = root.rename(tmp_path / "detached")
+        root.mkdir()
+        try:
+            return original(base, row, target, root_fd=root_fd)
+        finally:
+            root.rmdir()
+            detached.rename(root)
+
+    monkeypatch.setattr(storage.expiry, "inspect_copy", swap)
+    obs = storage.probe_repository_sync(root, storage.collect_probe_candidates(db_session))
+    assert obs.verified_target_run_ids == (copy.id,)

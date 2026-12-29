@@ -7,7 +7,7 @@ import { cn } from '../lib/cn'
 import { api, type RetentionDecision, type RetentionPolicy, type RetentionPreviewResult, type RetentionRule } from '../api/client'
 import { Button } from '../components/ui/button'
 import { toast } from 'sonner'
-import { Palette, Archive, TriangleAlert, ShieldCheck, Eye, Trash2 } from 'lucide-react'
+import { Palette, Archive, TriangleAlert, ShieldCheck, Eye, Trash2, RefreshCcw } from 'lucide-react'
 import { useConfirm } from '../components/confirm-context'
 import { formatLocalDateTime } from '../lib/dates'
 import { getErrorMessage, getErrorStatus } from '../lib/errors'
@@ -176,11 +176,11 @@ export default function OptionsPage() {
   })
 
   const runCleanupMut = useMutation({
-    mutationFn: (previewId: string) => api.runRetention(previewId),
+    mutationFn: ({ previewId }: { previewId: string; reconciliation: boolean }) => api.runRetention(previewId),
     onMutate: () => {
       setRetentionError(null)
     },
-    onSuccess: (data) => {
+    onSuccess: (data, request) => {
       setPreviewResult(null)
       setRunResult(data)
       qc.invalidateQueries({ queryKey: ['settings'] })
@@ -188,6 +188,8 @@ export default function OptionsPage() {
         toast.error(`Cleanup finished with ${data.failed_count} failed ${data.failed_count === 1 ? 'item' : 'items'}`)
       } else if (data.suspension_reason) {
         toast.warning('Cleanup did not run because retention is suspended')
+      } else if (request.reconciliation) {
+        toast.success('Reconciliation finished. Review the cleanup result.')
       } else {
         toast.success(`Deleted ${data.delete_count} ${data.delete_count === 1 ? 'backup' : 'backups'}`)
       }
@@ -218,11 +220,14 @@ export default function OptionsPage() {
     },
   })
 
+  const reconcileCount = previewResult?.reconcile_count ?? 0
+  const reconcileOnly = reconcileCount > 0 && previewResult?.delete_count === 0
+  const interrupted = `${reconcileCount} interrupted ${reconcileCount === 1 ? 'deletion' : 'deletions'}`
   const canRunCleanup = Boolean(
     previewResult &&
       !retentionIsDirty &&
       !previewResult.suspension_reason &&
-      previewResult.delete_count > 0 &&
+      (previewResult.delete_count > 0 || reconcileOnly) &&
       !saveSettingsMut.isPending &&
       !previewCleanupMut.isPending &&
       !runCleanupMut.isPending,
@@ -235,19 +240,31 @@ export default function OptionsPage() {
       .reduce((sum, item) => sum + item.bytes, 0)
     const countLabel = `${previewResult.delete_count} ${previewResult.delete_count === 1 ? 'backup' : 'backups'}`
     const keepLabel = `${previewResult.keep_count} ${previewResult.keep_count === 1 ? 'backup' : 'backups'}`
+    const description = [
+      reconcileOnly
+        ? 'No additional backup files will be deleted.'
+        : `Permanently delete ${countLabel} (${formatBytes(deleteBytes)}) from this preview?`,
+    ]
+    if (reconcileCount > 0) {
+      description.push(
+        `Reconcile ${interrupted}. Intact backup files in these interrupted operations are kept. If a file is already gone, its remaining metadata may be removed and its expiry recorded.`,
+      )
+    } else {
+      description.push(`Keep ${keepLabel} (${formatBytes(previewResult.held_bytes)} held).`)
+    }
+    description.push(`Preview ${previewResult.preview_id} observed at ${formatLocalDateTime(previewResult.observed_at)} (policy ${previewResult.policy_revision}).`)
+    if (!reconcileOnly) description.push('Deleted backup files cannot be recovered. Run history records remain.')
     const accepted = await confirm({
-      title: 'Confirm retention cleanup',
-      description: [
-        `Permanently delete ${countLabel} (${formatBytes(deleteBytes)}) and keep ${keepLabel} (${formatBytes(previewResult.held_bytes)} held)?`,
-        `Preview ${previewResult.preview_id} observed at ${formatLocalDateTime(previewResult.observed_at)} (policy ${previewResult.policy_revision}).`,
-        'Deleted backup files cannot be recovered. Run history records remain.',
-      ].join('\n\n'),
-      confirmText: `Delete ${countLabel}`,
+      title: reconcileOnly ? 'Reconcile interrupted cleanup' : 'Confirm retention cleanup',
+      description: description.join('\n\n'),
+      confirmText: reconcileOnly
+        ? `Reconcile ${reconcileCount} ${reconcileCount === 1 ? 'item' : 'items'}`
+        : `Delete ${countLabel}`,
       cancelText: 'Cancel',
-      variant: 'danger',
+      variant: reconcileOnly ? 'default' : 'danger',
     })
     if (accepted) {
-      runCleanupMut.mutate(previewResult.preview_id)
+      runCleanupMut.mutate({ previewId: previewResult.preview_id, reconciliation: reconcileCount > 0 })
     }
   }
 
@@ -729,13 +746,15 @@ export default function OptionsPage() {
                       {isPreview && (
                         <Button
                           type="button"
-                          variant="cancel"
+                          variant={reconcileOnly ? 'outline' : 'cancel'}
                           disabled={!canRunCleanup}
                           onClick={handleRequestCleanup}
                           className="inline-flex items-center gap-2"
                         >
-                          <Trash2 className="h-4 w-4" aria-hidden="true" />
-                          {runCleanupMut.isPending ? 'Running...' : 'Run Cleanup'}
+                          {reconcileOnly
+                            ? <RefreshCcw className="h-4 w-4" aria-hidden="true" />
+                            : <Trash2 className="h-4 w-4" aria-hidden="true" />}
+                          {runCleanupMut.isPending ? 'Running...' : reconcileOnly ? 'Reconcile Cleanup' : 'Run Cleanup'}
                         </Button>
                       )}
                     </div>
@@ -764,7 +783,7 @@ export default function OptionsPage() {
                       </div>
                       <div className="rounded-lg border bg-background/70 p-3">
                         <dt className="text-xs text-muted-foreground">
-                          {isPreview ? 'Eligible to delete' : 'Deleted'}
+                          {isPreview ? 'Eligible to delete' : runCleanupMut.variables?.reconciliation ? 'Recorded deletions' : 'Deleted'}
                         </dt>
                         <dd className="mt-1 text-base font-semibold">
                           {activeResult.delete_count}
@@ -799,21 +818,32 @@ export default function OptionsPage() {
                             {activeResult.failed_count} {activeResult.failed_count === 1 ? 'backup item' : 'backup items'} failed
                           </p>
                           <p>
-                            Failed items were left untouched and remain in history. Inspect the failed backup IDs and reasons below, resolve storage or verification issues, then run Preview Cleanup again.
+                            An interrupted deletion may have removed a file before its metadata was updated. Run history is preserved. Inspect the failed backup IDs and reasons below, resolve storage or verification issues, then run Preview Cleanup again.
                           </p>
                         </div>
                       </div>
                     )}
 
-                    {isPreview && !activeResult.suspension_reason && activeResult.delete_count === 0 && (
+                    {isPreview && !activeResult.suspension_reason && reconcileCount > 0 && (
+                      <p role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-sm">
+                        Reconcile {interrupted}. {reconcileOnly
+                          ? 'No additional backup files will be deleted.'
+                          : 'This will also delete the eligible backups listed in this preview.'}
+                      </p>
+                    )}
+
+                    {isPreview && !activeResult.suspension_reason && activeResult.delete_count === 0 && !reconcileOnly && (
                       <p role="status" className="rounded-lg border border-border/70 bg-muted/30 px-3.5 py-2.5 text-sm text-muted-foreground">
-                        No backups are eligible for deletion. All inspected copies are protected by the active retention policy, protected floor, or holds.
+                        No backups are eligible for deletion. Review the reasons below.
                       </p>
                     )}
 
                     {!isPreview && !activeResult.suspension_reason && activeResult.failed_count === 0 && (
                       <p role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm">
-                        Deleted {activeResult.delete_count} {activeResult.delete_count === 1 ? 'backup' : 'backups'}. Run Preview Cleanup if you want to check current eligibility.
+                        {runCleanupMut.variables?.reconciliation
+                          ? 'Reconciliation finished. Review each result below.'
+                          : `Deleted ${activeResult.delete_count} ${activeResult.delete_count === 1 ? 'backup' : 'backups'}.`}{' '}
+                        Run Preview Cleanup if you want to check current eligibility.
                       </p>
                     )}
 

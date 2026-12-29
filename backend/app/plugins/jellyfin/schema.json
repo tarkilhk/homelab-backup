@@ -1,5 +1,6 @@
 {
   "type": "object",
+  "additionalProperties": false,
   "required": ["base_url", "api_key", "backup_path"],
   "properties": {
     "base_url": {"type": "string", "format": "uri", "title": "Base URL", "default": "http://jellyfin.local"},

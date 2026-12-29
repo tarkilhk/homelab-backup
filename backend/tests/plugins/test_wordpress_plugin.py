@@ -80,6 +80,7 @@ async def test_backup_contains_consistent_database_and_site_files(
     site.mkdir()
     (site / "wp-config.php").write_text("<?php // fixture")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
 
     async def fake_exec(*cmd: Any, **kwargs: Any) -> DummyProcess:
         assert "--allow-root" in cmd

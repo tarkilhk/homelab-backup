@@ -1083,6 +1083,7 @@ async def test_backup_attributes_one_stable_shared_native_zip_and_publishes_copy
     _write_exact_native_zip(baseline_path, "baseline")
     new_path = backup_directory / NEW_BACKUP_NAME
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     requests: list[httpx.Request] = []
@@ -1168,6 +1169,7 @@ async def test_backup_refuses_temporary_path_replacement_after_worker_validation
     _write_exact_native_zip(backup_directory / BASELINE_BACKUP_NAME, "baseline")
     candidate = backup_directory / NEW_BACKUP_NAME
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     relocated = tmp_path / "validated-relocated.zip"
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
@@ -1251,6 +1253,7 @@ async def test_backup_fails_closed_when_trigger_or_attribution_is_not_unique(
         "baseline",
     )
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     triggered = False
@@ -1345,6 +1348,7 @@ async def test_backup_rejects_candidate_created_before_trigger_boundary(
     _write_exact_native_zip(backup_directory / BASELINE_BACKUP_NAME, "baseline")
     candidate = backup_directory / NEW_BACKUP_NAME
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     plugin_module = importlib.import_module("app.plugins.bazarr.plugin")
@@ -1422,6 +1426,7 @@ async def test_backup_rejects_untrusted_or_incompatible_native_archives(
         "baseline",
     )
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     plugin_module = importlib.import_module("app.plugins.bazarr.plugin")
@@ -1968,6 +1973,7 @@ async def test_backup_cancellation_or_helper_failure_removes_private_staging(
         "baseline",
     )
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     _install_single_candidate_transport(
@@ -2004,6 +2010,7 @@ async def test_backup_worker_timeout_reaps_process_and_removes_sensitive_temps(
     backup_directory.mkdir()
     _write_exact_native_zip(backup_directory / BASELINE_BACKUP_NAME, "baseline")
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     _install_single_candidate_transport(
@@ -2052,6 +2059,7 @@ async def test_backup_worker_repeated_cancellation_waits_for_reap_and_cleanup(
     backup_directory.mkdir()
     _write_exact_native_zip(backup_directory / BASELINE_BACKUP_NAME, "baseline")
     backup_root = tmp_path / "published"
+    backup_root.mkdir(exist_ok=True)
     _install_read_only_mount(monkeypatch, backup_directory)
     _configure_fast_backup_poll(monkeypatch, backup_root)
     _install_single_candidate_transport(

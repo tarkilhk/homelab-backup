@@ -200,6 +200,61 @@ describe('Options retention cleanup', () => {
     ).toHaveLength(0)
   })
 
+  it('reconciles interrupted cleanup only after explicit confirmation and never requests new expiry', async () => {
+    const preview: RetentionPreviewResult = {
+      ...eligiblePreview,
+      delete_count: 0, reconcile_count: 2,
+      items: eligiblePreview.items.slice(0, 2).map((item) => ({ ...item, reason: 'Incomplete expiry needs reconciliation' })),
+    }
+    const request = stubRetentionFetch({
+      preview: () => response(preview),
+      run: () => response({
+        ...preview,
+        reconcile_count: 0, keep_count: 1, delete_count: 1,
+        items: [
+          { ...preview.items[0], reason: 'Intact copy retained after interrupted expiry' },
+          { ...preview.items[1], decision: 'deleted', reason: 'Recovered interrupted expiry' },
+        ],
+      }),
+    })
+    renderPage()
+    await screen.findAllByRole('spinbutton')
+    fireEvent.click(screen.getByRole('button', { name: 'Preview Cleanup' }))
+    const recover = await screen.findByRole('button', { name: 'Reconcile Cleanup' })
+    expect(screen.getByRole('status')).toHaveTextContent(/2 interrupted deletions/i)
+    fireEvent.click(recover)
+    const dialog = await screen.findByRole('dialog', { name: 'Reconcile interrupted cleanup' })
+    expect(dialog).toHaveTextContent(/intact backup files.*kept/i)
+    expect(dialog).toHaveTextContent(/metadata/i)
+    expect(dialog).toHaveTextContent(/no additional backup files will be deleted/i)
+    expect(dialog).not.toHaveTextContent('Delete 0 backups')
+    const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
+    expect(cancel).toHaveFocus()
+    fireEvent.click(cancel)
+    expect(request.mock.calls.some(([url]) => url === '/api/v1/settings/retention/run')).toBe(false)
+    fireEvent.click(recover)
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Reconcile 2 items' }))
+    await screen.findByRole('heading', { name: 'Cleanup Result' })
+    expect(screen.getByRole('status')).toHaveTextContent(/reconciliation finished/i)
+    expect(screen.getByRole('status')).not.toHaveTextContent(/deleted 1 backup/i)
+    const calls = request.mock.calls.filter(([url]) => url === '/api/v1/settings/retention/run')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][1]?.body).toBe(JSON.stringify({ preview_id: preview.preview_id }))
+  })
+
+  it('names both reconciliation and new deletion in a mixed cleanup confirmation', async () => {
+    stubRetentionFetch({ preview: () => response({ ...eligiblePreview, reconcile_count: 1 }) })
+    renderPage()
+    await screen.findAllByRole('spinbutton')
+    fireEvent.click(screen.getByRole('button', { name: 'Preview Cleanup' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Run Cleanup' }))
+    const dialog = await screen.findByRole('dialog')
+    expect(dialog).toHaveTextContent(/permanently delete 1 backup/i)
+    expect(dialog).toHaveTextContent(/reconcile 1 interrupted deletion/i)
+    expect(dialog).toHaveTextContent(/intact backup files.*kept/i)
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+  })
+
   it('displays server suspension reason and blocks cleanup when preview is suspended', async () => {
     const suspendedPreview: RetentionPreviewResult = {
       ...eligiblePreview,

@@ -1,21 +1,18 @@
 """Backups from disk API router."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, HTTPException, status
 
-from app.core.db import get_session
 from app.schemas.backups import BackupFromDiskResponse
-from app.services.backups_from_disk import BackupsFromDiskService
+from app.services.backups_from_disk import scan_backups_in_subprocess
 
 router = APIRouter(prefix="/backups", tags=["backups"])
 
 
 @router.get("/from-disk", response_model=list[BackupFromDiskResponse])
-def list_backups_from_disk(db: Session = Depends(get_session)) -> list[BackupFromDiskResponse]:
+def list_backups_from_disk() -> list[BackupFromDiskResponse]:
     """Scan the verified backup repository and return finalized backup artifacts found on disk."""
-    svc = BackupsFromDiskService(db)
     try:
-        backups = svc.scan_backups()
+        backups = scan_backups_in_subprocess()
     except OSError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

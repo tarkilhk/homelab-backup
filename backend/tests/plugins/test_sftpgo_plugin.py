@@ -350,6 +350,7 @@ async def _create_backup_for_restore(
         transient_rows=True,
     )
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(sftpgo_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = SFTPGoPlugin(name="sftpgo")
     artifact_path = Path(
@@ -562,6 +563,7 @@ async def test_backup_refuses_symlink_and_nonregular_sources_before_artifact_cre
     directory_path = tmp_path / "directory" / "sftpgo.db"
     directory_path.mkdir(parents=True)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(sftpgo_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = SFTPGoPlugin(name="sftpgo")
 
@@ -599,6 +601,7 @@ async def test_backup_creates_live_private_standalone_snapshot_sidecar_and_scrub
     writer.commit()
 
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(sftpgo_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = SFTPGoPlugin(name="sftpgo")
     context = BackupContext(
@@ -650,6 +653,7 @@ async def test_two_backups_are_unique_and_capture_later_committed_state(
     database_path = tmp_path / "source" / "sftpgo.db"
     _create_sftpgo_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(sftpgo_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = SFTPGoPlugin(name="sftpgo")
     context = BackupContext(
@@ -679,6 +683,7 @@ async def test_backup_cleans_artifact_when_sidecar_fails(
     database_path = tmp_path / "source" / "sftpgo.db"
     _create_sftpgo_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(sftpgo_module, "BACKUP_BASE_PATH", str(backup_root))
 
     def fail_sidecar(*_args: object, **_kwargs: object) -> None:
@@ -707,6 +712,7 @@ async def test_backup_timeout_stops_worker_and_cleans_every_partial_file(
     database_path = tmp_path / "source" / "sftpgo.db"
     _create_sftpgo_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
 
     class BlockingProcess:
         exitcode: int | None = None
@@ -805,6 +811,7 @@ async def test_backup_cancellation_stops_worker_and_cleans_every_partial_file(
     database_path = tmp_path / "source" / "sftpgo.db"
     _create_sftpgo_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     started = threading.Event()
 
     class BlockingProcess:

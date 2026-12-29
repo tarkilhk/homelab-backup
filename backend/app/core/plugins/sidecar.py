@@ -37,6 +37,7 @@ def write_backup_sidecar(
     artifact_bytes: int | None = None,
     artifact_sha256: str | None = None,
     logger: Optional[logging.Logger] = None,
+    publication_directory: Path | None = None,
     owned_temporary_path: str | None = None,
     owned_temporary_identity: tuple[int, int] | None = None,
 ) -> tuple[int, int]:
@@ -65,6 +66,8 @@ def write_backup_sidecar(
     meta = context.metadata or {}
     target_slug = meta.get("target_slug") or str(context.target_id)
     artifact = Path(artifact_path)
+    if publication_directory is not None:
+        artifact = publication_directory / artifact.name
     if artifact_bytes is None or artifact_sha256 is None:
         digest = hashlib.sha256()
         with artifact.open("rb") as artifact_file:
@@ -101,7 +104,7 @@ def write_backup_sidecar(
             raise ValueError("Backup sidecar metadata keys must be strings")
         sidecar_data.update(extra_metadata)
 
-    sidecar_path = f"{artifact_path}.meta.json"
+    sidecar_path = f"{artifact}.meta.json"
     sidecar_tmp = owned_temporary_path or f"{sidecar_path}.{uuid.uuid4().hex}.tmp"
     sidecar_identity: tuple[int, int] | None = None
     committed = False
@@ -109,7 +112,7 @@ def write_backup_sidecar(
         if owned_temporary_path is None:
             descriptor = os.open(sidecar_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         else:
-            flags = os.O_WRONLY | os.O_TRUNC
+            flags = os.O_WRONLY | os.O_NONBLOCK
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             descriptor = os.open(sidecar_tmp, flags)
@@ -122,6 +125,8 @@ def write_backup_sidecar(
                 os.close(descriptor)
                 raise RuntimeError("Backup sidecar staging identity changed")
         with os.fdopen(descriptor, "w", encoding="utf-8") as sidecar_file:
+            if owned_temporary_path is not None:
+                sidecar_file.truncate(0)
             json.dump(sidecar_data, sidecar_file, indent=2)
             sidecar_file.flush()
             os.fsync(sidecar_file.fileno())

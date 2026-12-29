@@ -12,6 +12,7 @@ import importlib
 import inspect
 import logging
 import os
+import re
 from types import ModuleType
 from typing import Dict, Iterable, List, Optional, Type
 
@@ -153,6 +154,8 @@ def list_plugins() -> List[dict]:
 
 def get_plugin_schema_path(key: str) -> Optional[str]:
     """Return absolute schema.json path for the plugin if present."""
+    if not re.fullmatch(r"[a-z0-9_]+", key) or key not in _REGISTRY:
+        return None
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     schema_path = os.path.join(base_dir, "plugins", key, "schema.json")
     return schema_path if os.path.exists(schema_path) else None

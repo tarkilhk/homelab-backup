@@ -203,6 +203,7 @@ async def test_backup_publishes_private_validated_snapshot_and_sidecar(
     secret = "synthetic-secret-marker"
     _insert_target(database_path, name="Proof", secret=secret)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(homelab_backup_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = HomelabBackupPlugin(name="homelab_backup")
     context = BackupContext(
@@ -250,6 +251,7 @@ async def test_two_backups_are_unique_and_capture_later_committed_state(
     database_path.parent.mkdir()
     _create_app_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(homelab_backup_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = HomelabBackupPlugin(name="homelab_backup")
     context = BackupContext(
@@ -281,6 +283,7 @@ async def test_backup_snapshot_is_private_before_archive_creation(
     database_path.parent.mkdir()
     _create_app_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     original_writer = homelab_backup_module._write_backup_archive
 
     def assert_private_snapshot(snapshot_path: Path, archive_path: Path) -> None:
@@ -314,6 +317,7 @@ async def test_backup_revalidates_written_zip_before_publication(
     database_path.parent.mkdir()
     _create_app_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     original_writer = homelab_backup_module._write_backup_archive
 
     def write_tampered_archive(snapshot_path: Path, archive_path: Path) -> None:
@@ -353,6 +357,7 @@ async def test_backup_cleans_artifact_when_private_mode_or_sidecar_fails(
     database_path.parent.mkdir()
     _create_app_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     plugin = HomelabBackupPlugin(name="homelab_backup")
     context = BackupContext(
         job_id="failure",
@@ -412,6 +417,7 @@ async def _create_backup_for_restore(
     secret = "restore-only-synthetic-marker"
     _insert_target(source_path, name="RestoreProof", secret=secret)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(homelab_backup_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = HomelabBackupPlugin(name="homelab_backup")
     artifact_path = Path(
@@ -698,6 +704,7 @@ async def test_concurrent_backups_of_one_database_publish_distinct_valid_artifac
     _create_app_database(database_path)
     _insert_target(database_path, name="Concurrent", secret="bounded-marker")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(homelab_backup_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = HomelabBackupPlugin(name="homelab_backup")
 
@@ -733,6 +740,7 @@ async def test_backup_timeout_stops_snapshot_worker_and_cleans_partial_artifacts
     database_path.parent.mkdir()
     _create_app_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     stopped = threading.Event()
 
     def blocked_snapshot(
@@ -774,6 +782,7 @@ async def test_backup_cancellation_stops_snapshot_worker_and_cleans_partial_arti
     database_path.parent.mkdir()
     _create_app_database(database_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     started = threading.Event()
     stopped = threading.Event()
 

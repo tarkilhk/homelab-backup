@@ -502,3 +502,23 @@ def test_expected_targets_file_evaluation(
     assert by_slug["archived-beta"].stale is True
     assert by_slug["never-registered"].present is False
     assert by_slug["never-registered"].stale is True
+
+
+def test_busy_retry_preserves_original_failure(db_session):
+    now = datetime.now(timezone.utc)
+    target = _target(db_session, "Lab")
+    job = _job_covering(db_session, target, cron="0 1 * * *", name="Daily")
+    failed = _attempt(
+        db_session,
+        job=job,
+        target=target,
+        when=now - timedelta(minutes=1),
+        status=TargetRunStatus.FAILED,
+    )
+    _attempt(
+        db_session, job=job, target=target, when=now, status=TargetRunStatus.SKIPPED, run=failed.run
+    )
+    summary = ProtectionSummaryService(db_session).list_targets(now=now)[0]
+    assert summary.latest_attempt.target_run_id == failed.id
+    assert summary.latest_attempt.status == "failed"
+    assert summary.consecutive_failures == 1

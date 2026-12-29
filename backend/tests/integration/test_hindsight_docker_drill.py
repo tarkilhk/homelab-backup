@@ -1008,6 +1008,7 @@ async def test_exact_hindsight_two_backup_two_fresh_restore_drill(
         _assert_backup_role(postgres_container)
 
         backup_root = tmp_path / "backups"
+        backup_root.mkdir()
         monkeypatch.setattr(hindsight_module, "BACKUP_BASE_PATH", str(backup_root))
         monkeypatch.setenv("BACKUP_BASE_PATH", str(backup_root))
         monkeypatch.setenv("HOMELAB_BACKUP_ALLOW_ISOLATED_RESTORE", "1")

@@ -1261,6 +1261,7 @@ async def test_backup_rechecks_exact_status_and_publishes_attributed_native_arch
     created_path = backup_directory / str(created["name"])
     baseline_path.write_bytes(archive_bytes)
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     list_calls = 0
     requests: list[httpx.Request] = []
 
@@ -1777,6 +1778,7 @@ async def test_backup_rejects_malformed_or_unbounded_native_archive(
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     if archive_case in ARCHIVE_BOUND_CONSTANTS:
         servarr_module = importlib.import_module("app.core.plugins.servarr")
         monkeypatch.setattr(
@@ -1833,6 +1835,7 @@ async def test_backup_cancellation_removes_partial_artifact_and_sidecar(
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     requests = _install_single_archive_backup(
         monkeypatch,
         backup_directory=backup_directory,
@@ -1911,6 +1914,7 @@ async def test_backup_cleanup_failure_preserves_published_and_source_copies(
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     baseline = _manual_backup(
         plugin_key,
         version,
@@ -2019,6 +2023,7 @@ async def test_backup_worker_timeout_escalates_to_kill_reaps_and_removes_private
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     requests = _install_single_archive_backup(
         monkeypatch,
         backup_directory=backup_directory,
@@ -2093,6 +2098,7 @@ async def test_backup_worker_repeated_cancellation_waits_for_kill_reap_and_clean
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     requests = _install_single_archive_backup(
         monkeypatch,
         backup_directory=backup_directory,
@@ -2181,6 +2187,7 @@ async def test_backup_worker_invalid_completion_fails_closed_without_publication
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     requests = _install_single_archive_backup(
         monkeypatch,
         backup_directory=backup_directory,
@@ -2254,6 +2261,7 @@ async def test_backup_worker_refuses_native_source_replacement_during_copy(
         plugin_key=plugin_key,
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     requests = _install_single_archive_backup(
         monkeypatch,
         backup_directory=backup_directory,

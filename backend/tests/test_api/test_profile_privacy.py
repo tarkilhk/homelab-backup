@@ -153,6 +153,13 @@ def test_viewer_reads_are_side_effect_free(client, db_session_override):
     from app.models import Settings
 
     client.headers["X-HB-Role"] = "viewer"
+    from app.models import Tag, TargetTag
+
+    db_session_override.add(Target(name="Unlinked", slug="unlinked"))
+    db_session_override.commit()
+    assert client.get("/api/v1/tags/").json() == []
+    assert not db_session_override.query(Tag).count()
+    assert not db_session_override.query(TargetTag).count()
     assert client.get("/api/v1/settings/").status_code == 200
     assert not db_session_override.query(Settings).count()
     assert (

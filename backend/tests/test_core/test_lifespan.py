@@ -44,7 +44,15 @@ async def test_application_lifespan_initializes_and_stops_scheduler(
         ),
     )
 
-    async def observe():
+    monkeypatch.setattr(
+        main_module.capture, "start_captures", lambda: events.append("capture.start")
+    )
+    monkeypatch.setattr(
+        main_module.capture, "close_dispatch", lambda: events.append("capture.close")
+    )
+    monkeypatch.setattr(main_module.capture, "stop_captures", lambda: events.append("capture.stop"))
+
+    async def observe() -> None:
         events.append("observe")
         try:
             await asyncio.Event().wait()
@@ -63,6 +71,7 @@ async def test_application_lifespan_initializes_and_stops_scheduler(
                 "db.bootstrap",
                 "jobs.schedule",
                 "session.close",
+                "capture.start",
                 "scheduler.start",
                 "observe",
             ]
@@ -70,4 +79,6 @@ async def test_application_lifespan_initializes_and_stops_scheduler(
         main_module.app.dependency_overrides.clear()
         main_module.app.dependency_overrides.update(previous_overrides)
 
-    assert events[-2:] == ["stop.observer", "scheduler.shutdown"]
+    assert events[-4] == "capture.close"
+    assert set(events[-3:-1]) == {"stop.observer", "capture.stop"}
+    assert events[-1] == "scheduler.shutdown"

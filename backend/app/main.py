@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 import app.core.db as db_mod
+from app.core import capture
 from app.core.access import AccessMiddleware
 from app.core.db import bootstrap_db, get_engine, get_session, init_db
 from app.core.logging import setup_logging
@@ -58,6 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             schedule_jobs_on_startup(scheduler, db_session)
         finally:
             db_session.close()
+    capture.start_captures()
     scheduler.start()
     logger.info("APScheduler started with Asia/Singapore timezone and jobs scheduled")
 
@@ -65,9 +67,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        capture.close_dispatch()
         observer.cancel()
-        await asyncio.gather(observer, return_exceptions=True)
-        scheduler.shutdown()
+        try:
+            await asyncio.to_thread(capture.stop_captures)
+        finally:
+            await asyncio.gather(observer, return_exceptions=True)
+            scheduler.shutdown()
         logger.info("APScheduler shutdown")
 
 

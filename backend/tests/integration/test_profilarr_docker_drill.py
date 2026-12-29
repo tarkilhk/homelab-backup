@@ -947,6 +947,8 @@ asyncio.run(main())
         f"{source_config / 'db'}:/sources/profilarr/db:ro",
         "-v",
         f"{artifact_root}:/backups:rw",
+        "-e",
+        "HB_REPOSITORY_ID=synthetic-drill",
     ]
     arguments.extend(extra_mounts)
     arguments.extend((runner_image, "python", "-c", script))
@@ -1017,6 +1019,8 @@ asyncio.run(main())
         f"{source_config / 'db'}:/sources/profilarr/db:ro",
         "-v",
         f"{artifact_root}:/backups:rw",
+        "-e",
+        "HB_REPOSITORY_ID=synthetic-drill",
     ]
     arguments.extend(extra_mounts)
     arguments.extend((runner_image, "python", "-c", script))
@@ -1389,6 +1393,7 @@ def test_two_live_backups_restore_to_two_fresh_exact_profilarr_images(
     artifact_root = tmp_path / "artifacts"
     inspection_root = tmp_path / "inspection"
     artifact_root.mkdir(mode=0o700)
+    (artifact_root / ".hb-repository-id").write_text("synthetic-drill")
     inspection_root.mkdir(mode=0o700)
 
     try:

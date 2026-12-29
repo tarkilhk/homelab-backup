@@ -593,6 +593,7 @@ async def _create_backup_for_restore(
     config, _database, repository, _observations = _prepare_source(tmp_path, monkeypatch)
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
     plugin = _plugin_class()(name="profilarr")
     result = await plugin.backup(_backup_context(config, backup_root))
@@ -1161,6 +1162,7 @@ async def test_backup_publishes_private_sqlite_bundle_manifest_and_sidecar(
     config, database, repository, _observations = _prepare_source(tmp_path, monkeypatch)
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
     source_before = _source_tree_snapshot(database.parent)
     plugin = _plugin_class()(name="profilarr")
@@ -1333,6 +1335,7 @@ async def test_backup_worker_timeout_escalates_to_kill_reaps_and_cleans_secrets(
     config, _database, _repository, _observations = _prepare_source(tmp_path, monkeypatch)
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
     monkeypatch.setattr(plugin_module, "_BACKUP_WORKER_TIMEOUT_SECONDS", 0.01, raising=False)
     monkeypatch.setattr(plugin_module, "_WORKER_STOP_TIMEOUT_SECONDS", 0.01, raising=False)
@@ -1379,6 +1382,7 @@ async def test_backup_worker_repeated_cancellation_waits_for_kill_reap_and_clean
     config, _database, _repository, _observations = _prepare_source(tmp_path, monkeypatch)
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
     monkeypatch.setattr(plugin_module, "_WORKER_STOP_TIMEOUT_SECONDS", 0.01, raising=False)
     process = _BlockingProcess(hold_after_terminate=True)
@@ -1430,6 +1434,7 @@ async def test_backup_refuses_source_mount_inode_swap_before_publication(
     config, database, _repository, _observations = _prepare_source(tmp_path, monkeypatch)
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root))
 
     class SuccessfulProcess:
@@ -1589,6 +1594,7 @@ async def test_backup_disk_failure_removes_artifact_sidecar_and_sensitive_temps(
     config, _database, _repository, _observations = _prepare_source(tmp_path, monkeypatch)
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
     original_fsync = os.fsync
 
@@ -1619,6 +1625,7 @@ async def test_restore_from_staged_context_reconstructs_exact_private_state(
     )
     plugin_module = importlib.import_module("app.plugins.profilarr.plugin")
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
     plugin = _plugin_class()(name="profilarr")
     backup = await plugin.backup(_backup_context(source_config, backup_root))

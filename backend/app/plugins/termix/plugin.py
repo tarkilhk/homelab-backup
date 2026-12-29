@@ -1175,7 +1175,6 @@ class TermixPlugin(BackupPlugin):
         ) as artifact:
             validation_root = _create_private_temp_directory(
                 prefix=".termix-backup-validation-",
-                parent=artifact.temporary_path.parent,
             )
             process: BaseProcess | None = None
             try:

@@ -386,6 +386,8 @@ def _create_runner(
     for key, value in environment:
         arguments.extend(("-e", f"{key}={value}"))
     for source, destination, writable in mounts:
+        if destination == "/backups" and writable:
+            arguments.extend(("-e", "HB_REPOSITORY_ID=synthetic-drill"))
         arguments.extend(("-v", f"{source}:{destination}:{'rw' if writable else 'ro'}"))
     arguments.extend((image, "python", "-c", script))
     _docker(*arguments)
@@ -1119,6 +1121,7 @@ def test_two_online_backups_restore_to_fresh_exact_images_twice(tmp_path: Path) 
                 source_config = round_root / "source-config"
                 artifact_root = round_root / "artifacts"
                 artifact_root.mkdir(mode=0o700, parents=True)
+                (artifact_root / ".hb-repository-id").write_text("synthetic-drill")
                 source_network = f"codex-{service.key}-source-{drill_round}-{suffix}"
                 source_container = f"codex-{service.key}-source-{drill_round}-{suffix}"
                 source_alias = f"{service.key}-source-{drill_round}"

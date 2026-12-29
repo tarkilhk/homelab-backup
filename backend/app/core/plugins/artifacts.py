@@ -11,7 +11,7 @@ import re
 import stat
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,12 +24,86 @@ _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 FILE_CACHE_EVICTION_BYTES = 8 * 1024 * 1024
 
 
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_directory(path: Path, stack: ExitStack) -> int:
+    """Open each component relative to its parent, including for test stores."""
+    if not path.is_absolute() or ".." in path.parts:
+        raise OSError("Backup directory must be an absolute path without traversal")
+    fd = os.open("/", _DIRECTORY_FLAGS)
+    stack.callback(os.close, fd)
+    for part in path.parts[1:]:
+        fd = os.open(part, _DIRECTORY_FLAGS, dir_fd=fd)
+        stack.callback(os.close, fd)
+    return fd
+
+
+@dataclass(frozen=True)
+class _PublicationDirectory:
+    logical: Path
+    pinned: Path
+    root_identity: tuple[int, int]
+    verified: bool
+
+    def check(self) -> None:
+        """Check the visible tree without ever switching the write destination."""
+        root = self.logical.parents[1]
+        if self.verified:
+            from app.services.storage import repository_root
+
+            repository_root(root)
+        with ExitStack() as stack:
+            root_fd = _open_directory(root, stack)
+            directory_fd = _open_directory(self.logical, stack)
+            if _file_identity(os.fstat(root_fd)) != self.root_identity or _file_identity(
+                os.fstat(directory_fd)
+            ) != _file_identity(self.pinned.stat()):
+                raise OSError("Backup repository changed during publication")
+
+
+@contextmanager
+def _publication_directory(
+    root: Path, slug: str, date: str, expected_identity: object
+) -> Iterator[_PublicationDirectory]:
+    from app.services import storage
+
+    with ExitStack() as stack:
+        verified = root in {Path("/backups"), storage.REPOSITORY_ROOT}
+        if verified:
+            # Keep the very descriptor on which the sentinel was verified.
+            root, fd, _ = storage._open_verified_root(root)
+            stack.callback(os.close, fd)
+        else:
+            fd = _open_directory(root, stack)
+        identity = _file_identity(os.fstat(fd))
+        if expected_identity is not None and expected_identity != identity:
+            raise OSError("Backup repository changed since capture started")
+        for component in (slug, date):
+            try:
+                os.mkdir(component, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            fd = os.open(component, _DIRECTORY_FLAGS, dir_fd=fd)
+            stack.callback(os.close, fd)
+            if os.fstat(fd).st_dev != identity[0]:
+                raise OSError("Backup directory crosses a filesystem boundary")
+        # Spawned workers reopen this path while the parent owns the directory.
+        # /proc/self would refer to the worker's unrelated descriptor table.
+        directory = _PublicationDirectory(
+            root / slug / date, Path(f"/proc/{os.getpid()}/fd/{fd}"), identity, verified
+        )
+        directory.check()
+        yield directory
+
+
 @dataclass
 class PendingBackupArtifact:
     """Paths exposed while one artifact is being created."""
 
     temporary_path: Path
     final_path: Path
+    directory: _PublicationDirectory
     sidecar_metadata: dict[str, object] = field(default_factory=dict)
     publication_fd: int | None = None
     publication_sha256: str | None = None
@@ -45,6 +119,7 @@ class PrevalidatedArtifactPublication:
 
     temporary_path: Path
     final_path: Path
+    directory: _PublicationDirectory
     artifact_identity: tuple[int, int]
     artifact_bytes: int
     artifact_sha256: str
@@ -205,6 +280,7 @@ def prepare_prevalidated_artifact_publication(
     context: BackupContext,
 ) -> PrevalidatedArtifactPublication:
     """Bind parent-owned artifact and sidecar staging identities before a worker starts."""
+    pending.directory.check()
     opened = _require_bound_temporary_path(pending)
     if opened.st_size <= 0:
         raise ValueError("Backup plugin created an empty artifact")
@@ -213,7 +289,7 @@ def prepare_prevalidated_artifact_publication(
         or re.fullmatch(r"[0-9a-f]{64}", pending.publication_sha256) is None
     ):
         raise ValueError("Backup plugin supplied an invalid artifact hash")
-    sidecar_path = Path(f"{pending.final_path}.meta.json")
+    sidecar_path = pending.directory.pinned / f"{pending.final_path.name}.meta.json"
     sidecar_temporary_path = sidecar_path.with_name(f".{sidecar_path.name}.{uuid.uuid4().hex}.tmp")
     descriptor = os.open(
         sidecar_temporary_path,
@@ -233,6 +309,7 @@ def prepare_prevalidated_artifact_publication(
     return PrevalidatedArtifactPublication(
         temporary_path=pending.temporary_path,
         final_path=pending.final_path,
+        directory=pending.directory,
         artifact_identity=artifact_identity,
         artifact_bytes=opened.st_size,
         artifact_sha256=pending.publication_sha256,
@@ -249,6 +326,8 @@ def publish_prevalidated_backup_artifact(
     request: PrevalidatedArtifactPublication,
 ) -> ArtifactPublicationResult:
     """Durably publish one pre-bound artifact from a killable worker process."""
+    request.directory.check()
+    final_path = request.directory.pinned / request.final_path.name
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -263,13 +342,14 @@ def publish_prevalidated_backup_artifact(
         ):
             raise RuntimeError("Backup artifact changed before bounded publication")
         os.fsync(descriptor)
-        _link_open_file(descriptor, request.final_path)
-        if not _path_has_identity(request.final_path, request.artifact_identity):
+        request.directory.check()
+        _link_open_file(descriptor, final_path)
+        if not _path_has_identity(final_path, request.artifact_identity):
             raise RuntimeError("Backup artifact publication identity changed")
         if not _path_has_identity(request.temporary_path, request.artifact_identity):
             raise RuntimeError("Backup artifact changed during bounded publication")
         request.temporary_path.unlink()
-        _fsync_directory(request.final_path.parent)
+        _fsync_directory(final_path.parent)
         plugin = cast(
             BackupPlugin,
             _PublicationPluginIdentity(request.plugin_name, request.plugin_version),
@@ -284,6 +364,7 @@ def publish_prevalidated_backup_artifact(
             str(request.final_path),
             plugin,
             context,
+            publication_directory=request.directory.pinned,
             extra_metadata=request.sidecar_metadata,
             artifact_bytes=request.artifact_bytes,
             artifact_sha256=request.artifact_sha256,
@@ -292,21 +373,22 @@ def publish_prevalidated_backup_artifact(
         )
         if sidecar_identity != request.sidecar_identity:
             raise RuntimeError("Backup sidecar publication identity changed")
-        if not _path_has_identity(request.final_path, request.artifact_identity):
+        if not _path_has_identity(final_path, request.artifact_identity):
             raise RuntimeError("Backup artifact changed while its sidecar was committed")
+        request.directory.check()
         return ArtifactPublicationResult(
             artifact_identity=request.artifact_identity,
             sidecar_identity=request.sidecar_identity,
         )
     except BaseException:
-        _unlink_owned_file(request.final_path, request.artifact_identity)
+        _unlink_owned_file(final_path, request.artifact_identity)
         _unlink_owned_file(
-            Path(f"{request.final_path}.meta.json"),
+            Path(f"{final_path}.meta.json"),
             request.sidecar_identity,
         )
         _unlink_owned_file(request.temporary_path, request.artifact_identity)
         _unlink_owned_file(request.sidecar_temporary_path, request.sidecar_identity)
-        _fsync_directory(request.final_path.parent)
+        _fsync_directory(final_path.parent)
         raise
     finally:
         os.close(descriptor)
@@ -317,6 +399,7 @@ def complete_prevalidated_artifact_publication(
     result: ArtifactPublicationResult,
 ) -> None:
     """Record a worker's durable publication result in the parent context."""
+    pending.directory.check()
     if (
         result.artifact_identity != pending.publication_identity
         or result.sidecar_identity != pending.sidecar_identity
@@ -357,20 +440,34 @@ def create_backup_artifact(
         raise ValueError(f"Invalid artifact suffix: {suffix!r}")
 
     now = datetime.now(timezone.utc)
-    artifact_dir = Path(backup_root) / target_slug / now.strftime("%Y-%m-%d")
-    artifact_dir.mkdir(parents=True, exist_ok=True)
-    unique_part = f"{now.strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex[:12]}"
-    final_path = artifact_dir / f"{safe_prefix}-{unique_part}{suffix}"
-    temporary_path = artifact_dir / f".{final_path.name}.{uuid.uuid4().hex}.tmp"
-    pending = PendingBackupArtifact(
-        temporary_path=temporary_path,
-        final_path=final_path,
-    )
+    with _publication_directory(
+        Path(backup_root),
+        target_slug,
+        now.strftime("%Y-%m-%d"),
+        metadata.get("repository_identity"),
+    ) as directory:
+        unique_part = f"{now.strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex[:12]}"
+        final_path = directory.logical / f"{safe_prefix}-{unique_part}{suffix}"
+        pending = PendingBackupArtifact(
+            directory=directory,
+            temporary_path=directory.pinned / f".{final_path.name}.{uuid.uuid4().hex}.tmp",
+            final_path=final_path,
+        )
+        yield from _publish_artifact(plugin, context, pending)
+
+
+def _publish_artifact(
+    plugin: BackupPlugin, context: BackupContext, pending: PendingBackupArtifact
+) -> Iterator[PendingBackupArtifact]:
+    artifact_dir = pending.directory.pinned
+    temporary_path = pending.temporary_path
+    final_path = artifact_dir / pending.final_path.name
     artifact_identity: tuple[int, int] | None = None
     sidecar_identity: tuple[int, int] | None = None
 
     try:
         yield pending
+        pending.directory.check()
         if pending.publication_complete:
             artifact_identity = pending.publication_identity
             sidecar_identity = pending.sidecar_identity
@@ -401,20 +498,24 @@ def create_backup_artifact(
         else:
             artifact_sha256 = pending.publication_sha256
         os.fsync(pending.publication_fd)
+        pending.directory.check()
         _link_open_file(pending.publication_fd, final_path)
         if not _path_has_identity(final_path, artifact_identity):
             raise RuntimeError("Backup artifact publication identity changed")
         _require_bound_temporary_path(pending)
         temporary_path.unlink()
         _fsync_directory(artifact_dir)
+        pending.directory.check()
         sidecar_identity = write_backup_sidecar(
-            str(final_path),
+            str(pending.final_path),
             plugin,
             context,
+            publication_directory=artifact_dir,
             extra_metadata=pending.sidecar_metadata,
             artifact_bytes=opened.st_size,
             artifact_sha256=artifact_sha256,
         )
+        pending.directory.check()
         if not _path_has_identity(final_path, artifact_identity):
             raise RuntimeError("Backup artifact changed while its sidecar was committed")
         sidecar_path = Path(f"{final_path}.meta.json")

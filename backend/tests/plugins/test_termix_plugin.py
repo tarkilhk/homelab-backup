@@ -338,6 +338,7 @@ async def _create_backup_for_restore(
 ) -> tuple[Any, Path, Path]:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     monkeypatch.setattr(_termix_plugin_module(), "BACKUP_BASE_PATH", str(backup_root))
     plugin = _termix_plugin_class()(name="termix")
@@ -719,6 +720,7 @@ async def test_termix_backup_retries_one_change_and_captures_the_stable_state(
 ) -> None:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     opk_config = source_path / ".opk" / "config.yml"
     opk_config.write_text("revision: before\n", encoding="utf-8")
@@ -777,6 +779,7 @@ async def test_termix_backup_refuses_a_source_that_never_stabilizes(
 ) -> None:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     opk_config = source_path / ".opk" / "config.yml"
     monkeypatch.setattr(_termix_plugin_module(), "BACKUP_BASE_PATH", str(backup_root))
@@ -811,6 +814,7 @@ async def test_termix_backup_cancellation_leaves_no_sensitive_output(
 ) -> None:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     monkeypatch.setattr(_termix_plugin_module(), "BACKUP_BASE_PATH", str(backup_root))
     plugin = _termix_plugin_class()(name="termix")
@@ -832,6 +836,7 @@ async def test_termix_backup_timeout_reaps_worker_and_removes_parent_owned_temps
 ) -> None:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     termix_module = _termix_plugin_module()
     monkeypatch.setattr(termix_module, "BACKUP_BASE_PATH", str(backup_root))
@@ -945,6 +950,7 @@ async def test_termix_backup_artifact_is_private_from_first_observable_creation(
 ) -> None:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     termix_module = _termix_plugin_module()
     monkeypatch.setattr(termix_module, "BACKUP_BASE_PATH", str(backup_root))
@@ -987,6 +993,7 @@ async def test_termix_backup_creates_two_distinct_valid_artifacts(
 ) -> None:
     source_path = tmp_path / "source-data"
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _write_termix_source(source_path)
     monkeypatch.setattr(_termix_plugin_module(), "BACKUP_BASE_PATH", str(backup_root))
     plugin = _termix_plugin_class()(name="termix")

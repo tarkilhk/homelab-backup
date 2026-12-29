@@ -313,7 +313,15 @@ class ProtectionSummaryService:
     ) -> TargetProtectionSummary:
         jobs = self._covering_jobs(int(target.id))
         attempts = self._attempts(int(target.id))
-        latest_attempt = attempts[0] if attempts else None
+        # A busy retry must not hide the failure which prompted it. The
+        # latest successful retry is authoritative for a recovered run.
+        priority = {"success": 3, "failed": 2, "running": 1, "skipped": 0}
+        outcomes: dict[int, TargetRun] = {}
+        for row in attempts:
+            prior = outcomes.get(row.run_id)
+            if prior is None or priority.get(row.status, 0) > priority.get(prior.status, 0):
+                outcomes[row.run_id] = row
+        latest_attempt = next(iter(outcomes.values()), None)
         successful_attempt = (
             next(
                 (
@@ -396,7 +404,7 @@ class ProtectionSummaryService:
             latest_attempt=latest_attempt_summary,
             latest_success=latest_success_summary,
             next_run_at=next_run_at,
-            consecutive_failures=self._consecutive_failures(attempts),
+            consecutive_failures=self._consecutive_failures(list(outcomes.values())),
             gap_reason=gap_reason,
             evidence_status=evidence_status,
             observed_at=observed_at,
@@ -405,17 +413,8 @@ class ProtectionSummaryService:
 
     @staticmethod
     def _consecutive_failures(attempts: list[TargetRun]) -> int:
-        final_attempts_by_run: list[TargetRun] = []
-        seen_runs: set[int] = set()
-        for attempt in attempts:
-            run_id = int(attempt.run_id)
-            if run_id in seen_runs:
-                continue
-            seen_runs.add(run_id)
-            final_attempts_by_run.append(attempt)
-
         failures = 0
-        for attempt in final_attempts_by_run:
+        for attempt in attempts:
             if attempt.status == TargetRunStatus.RUNNING.value:
                 continue
             if attempt.status == TargetRunStatus.FAILED.value:

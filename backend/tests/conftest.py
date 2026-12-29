@@ -104,4 +104,5 @@ def inline_capture(monkeypatch, tmp_path):
     from app.core import capture, scheduler
 
     monkeypatch.setattr(capture, "_repository", lambda: tmp_path)
+    monkeypatch.setattr("app.services.storage.repository_root", lambda: tmp_path)
     monkeypatch.setattr(scheduler, "run_capture", capture._capture)

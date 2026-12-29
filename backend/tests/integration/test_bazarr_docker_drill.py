@@ -607,6 +607,8 @@ asyncio.run(main())
         f"{api_key_file}:/run/secrets/bazarr-api-key:ro",
         "-v",
         f"{artifact_root}:/backups:rw",
+        "-e",
+        "HB_REPOSITORY_ID=synthetic-drill",
         runner_image,
         "python",
         "-c",
@@ -906,6 +908,7 @@ def test_two_native_backups_restore_to_fresh_exact_bazarr_images(tmp_path: Path)
     artifact_root = tmp_path / "artifacts"
     inspection_root = tmp_path / "inspection"
     artifact_root.mkdir(mode=0o700)
+    (artifact_root / ".hb-repository-id").write_text("synthetic-drill")
     inspection_root.mkdir(mode=0o700)
 
     try:

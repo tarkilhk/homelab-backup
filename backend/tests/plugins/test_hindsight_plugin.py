@@ -915,6 +915,7 @@ async def test_backup_publishes_unique_private_strict_archives_and_sidecars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     hindsight_module = _plugin_module()
     boundary = _BackupBoundary(backup_root)
     monkeypatch.setattr(hindsight_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
@@ -987,6 +988,7 @@ async def test_backup_refuses_untrustworthy_dump_or_toc_without_publication(
     message: str,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     hindsight_module = _plugin_module()
     boundary = _BackupBoundary(backup_root, **boundary_options)
     monkeypatch.setattr(hindsight_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
@@ -1006,6 +1008,7 @@ async def test_backup_timeout_reaps_child_and_removes_every_partial_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     hindsight_module = _plugin_module()
     boundary = _BackupBoundary(backup_root, block_dump=True)
     monkeypatch.setattr(hindsight_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)
@@ -1030,6 +1033,7 @@ async def test_backup_cancellation_reaps_child_and_removes_every_partial_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     hindsight_module = _plugin_module()
     boundary = _BackupBoundary(backup_root, block_dump=True)
     monkeypatch.setattr(hindsight_module, "BACKUP_BASE_PATH", str(backup_root), raising=False)

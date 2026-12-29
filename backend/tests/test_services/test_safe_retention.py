@@ -231,6 +231,8 @@ def test_failed_expiry_halts_and_recovers_without_automatic_replay(store, monkey
         result = svc.apply_all()
     assert result["failed_count"] == 1 and result["delete_count"] == 0
     assert old.deletion_intent and Path(old.artifact_path + ".meta.json").exists()
+    preview = svc.apply_all(dry_run=True)
+    assert preview["reconcile_count"] == 1 and preview["delete_count"] == 0
     assert "private" not in str(result)
     assert svc.apply_all()["delete_count"] == 0
     assert old.deletion_intent is None
@@ -335,3 +337,20 @@ def test_successful_retries_of_one_run_do_not_displace_previous_generation(store
     db_session.commit()
     assert svc.apply_all()["delete_count"] == 0
     assert Path(previous.artifact_path).exists()
+
+
+def test_full_data_reads_scale_with_copies_not_deletion_pairs(store, monkeypatch):
+    svc, add, _, _ = store
+    add(0)
+    for age in range(10, 18):
+        add(age)
+    reads = []
+    original = hashlib.file_digest
+
+    def counted(file, *args, **kwargs):
+        reads.append(file.name)
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "file_digest", counted)
+    assert svc.apply_all()["delete_count"] == 7
+    assert len(reads) <= 9 + 7

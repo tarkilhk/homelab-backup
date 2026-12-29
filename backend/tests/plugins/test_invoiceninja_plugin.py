@@ -1131,6 +1131,7 @@ async def test_newer_5x_version_is_accepted_on_probe_and_recorded_in_sidecar(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     download_url = f"http://invoice.local/api/v1/protected_download/{SIGNED_EXPORT_UUID}?expires=1700000000&signature=sig"
     export_bytes = _invoice_export_zip(
         backup_json={**_exact_backup_json(), "app_version": export_version}
@@ -1511,6 +1512,7 @@ async def test_backup_polls_then_streams_one_private_durable_artifact_and_safe_s
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     payload = _streaming_export_zip()
     split = len(payload) // 3
     stream = _ObservedChunkStream(
@@ -1656,6 +1658,7 @@ async def test_backup_terminal_failures_remove_every_partial_publication(
     expected_downloads: int,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     token = "synthetic-token-must-not-escape"
     signed_id = SIGNED_EXPORT_UUID
     signed_secret = "signed-secret-must-not-escape"
@@ -1744,6 +1747,7 @@ async def test_cancelled_streaming_backup_closes_response_and_removes_partial_fi
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     first_write_observed = asyncio.Event()
     stream = _BlockingChunkStream(first_write_observed)
 
@@ -1859,6 +1863,7 @@ async def test_backup_polling_uses_a_wall_clock_deadline_not_attempt_arithmetic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     now = 100.0
     download_requests = 0
 
@@ -1920,6 +1925,7 @@ async def test_backup_validation_worker_is_stopped_reaped_and_cleaned(
     mode: str,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _install_ready_export_transport(monkeypatch, _invoice_export_zip())
     process = _BlockingValidationProcess()
     connection = _NoValidationResultConnection()
@@ -1985,6 +1991,7 @@ async def test_public_backup_validates_in_one_real_spawned_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     _install_ready_export_transport(monkeypatch, _invoice_export_zip())
     start_validation = getattr(plugin_module, "_start_validation_process", None)
     assert callable(start_validation), "Invoice Ninja must expose the validation worker seam"
@@ -3088,6 +3095,7 @@ async def test_backup_rejects_worker_evidence_from_an_aba_replaced_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     original_payload = _invoice_export_zip()
     replacement_json = _exact_backup_json()
     replacement_json["company"] = {"settings": {"name": "replacement-company"}}
@@ -3166,6 +3174,7 @@ async def test_backup_stops_stream_before_archive_size_bound_is_exceeded(
             self.closed = True
 
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     stream = CountedStream()
     monkeypatch.setattr(plugin_module, "_MAX_ARCHIVE_BYTES", 10, raising=False)
 
@@ -3230,6 +3239,7 @@ async def test_backup_streaming_obeys_the_fixed_export_wall_clock_deadline(
             self.closed = True
 
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     payload = _invoice_export_zip()
     split = len(payload) // 3
     clock = [100.0]

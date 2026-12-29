@@ -21,6 +21,7 @@ DATA = b"disposable backup"
 @pytest.fixture
 def point(db, tmp_path):
     root = tmp_path / "store"
+    root.mkdir()
     target = Target(name="Work", slug="work", plugin_name="postgresql")
     path = Path(
         write_backup_bytes(

@@ -199,6 +199,8 @@ def _runner(
     for key, value in environment:
         arguments.extend(("-e", f"{key}={value}"))
     for source, destination, writable in mounts:
+        if destination == "/backups" and writable:
+            arguments.extend(("-e", "HB_REPOSITORY_ID=synthetic-drill"))
         arguments.extend(("-v", f"{source}:{destination}:{'rw' if writable else 'ro'}"))
     arguments.extend((image, "python", "-c", script))
     _RUNNER_CONTAINERS.add(name)
@@ -1610,6 +1612,7 @@ def test_two_native_backups_restore_partially_to_fresh_exact_images_twice(
             round_root = tmp_path / f"round-{drill_round}"
             artifact_root = round_root / "artifacts"
             artifact_root.mkdir(mode=0o700, parents=True)
+            (artifact_root / ".hb-repository-id").write_text("synthetic-drill")
             network = f"codex-invoiceninja-round-{drill_round}-{suffix}"
             networks.add(network)
             all_networks.add(network)

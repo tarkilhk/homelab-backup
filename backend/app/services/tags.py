@@ -5,7 +5,7 @@ from typing import List, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Job, Tag, Target, TargetTag
+from app.models import Job, Tag
 
 
 class TagService:
@@ -43,38 +43,6 @@ class TagService:
         return self.db.get(Tag, tag_id)
 
     def list(self) -> List[Tag]:
-        # Ensure auto-tags are created for existing active targets missing them (idempotent)
-        # This helps API tests that expect auto-tags after creating targets via API adapter.
-        targets = self.db.query(Target).filter(Target.archived_at.is_(None)).all()
-        for t in targets:
-            from app.models import slugify
-
-            slug = slugify(t.name or "")
-            tag = self.db.query(Tag).filter(Tag.slug == slug).one_or_none()
-            if tag is None:
-                tag = Tag(display_name=t.name)
-                self.db.add(tag)
-                self.db.flush()
-            exists = (
-                self.db.query(TargetTag.id)
-                .filter(
-                    TargetTag.target_id == t.id,
-                    TargetTag.tag_id == tag.id,
-                    TargetTag.origin == "AUTO",
-                )
-                .first()
-                is not None
-            )
-            if not exists:
-                self.db.add(
-                    TargetTag(
-                        target_id=t.id,
-                        tag_id=tag.id,
-                        origin="AUTO",
-                        is_auto_tag=True,
-                    )
-                )
-        self.db.commit()
         q = self.db.query(Tag).order_by(Tag.slug.asc())
         return list(q.all())
 

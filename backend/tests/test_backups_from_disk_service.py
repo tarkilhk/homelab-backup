@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -176,7 +177,7 @@ def test_scan_backups_permission_denied_midway_does_not_return_partial_results(
     original_iterdir = Path.iterdir
 
     def fail_on_target3(self: Path):
-        if self == denied_dir:
+        if self.samefile(denied_dir):
             raise PermissionError("Permission denied midway")
         return original_iterdir(self)
 
@@ -195,3 +196,174 @@ def test_scan_backups_permission_denied_midway_does_not_return_partial_results(
                 svc.scan_backups(backup_base_path=str(backup_dir))
         finally:
             denied_dir.chmod(0o755)
+
+
+def test_scan_backups_unreadable_artifact_fails_without_partial_results(
+    backup_dir: Path, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable artifact file must fail the scan instead of returning partial results."""
+    artifact2 = backup_dir / "target2" / "2025-01-16" / "postgresql-dump-20250116T130000.sql"
+    # Add another valid backup so a silent skip would return partial results
+    extra_dir = backup_dir / "target0" / "2025-01-14"
+    extra_dir.mkdir(parents=True)
+    extra_artifact = extra_dir / "postgresql-dump-20250114T100000.sql"
+    extra_artifact.write_bytes(b"valid sql dump")
+    extra_artifact.with_suffix(".sql.meta.json").write_text(
+        json.dumps(
+            {
+                "plugin_name": "postgresql",
+                "plugin_version": "1.0.0",
+                "target_slug": "target0",
+                "created_at": "2025-01-14T10:00:00+00:00",
+                "artifact_path": str(extra_artifact),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    svc = BackupsFromDiskService(db_session)
+
+    if os.geteuid() != 0:
+        artifact2.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                svc.scan_backups(backup_base_path=str(backup_dir))
+        finally:
+            artifact2.chmod(0o644)
+
+    real_open = os.open
+
+    def fail_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if str(path).endswith("/" + artifact2.name):  # type: ignore[arg-type]
+            raise PermissionError("artifact unreadable")
+        return real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", fail_open)
+        with pytest.raises(PermissionError, match="artifact unreadable"):
+            svc.scan_backups(backup_base_path=str(backup_dir))
+
+
+def test_scan_backups_sidecar_eio_and_unreadable_fail_without_partial_results(
+    backup_dir: Path, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sidecar EIO and permission errors must propagate instead of returning partial results."""
+    extra_dir = backup_dir / "target0" / "2025-01-14"
+    extra_dir.mkdir(parents=True)
+    extra_artifact = extra_dir / "postgresql-dump-20250114T100000.sql"
+    extra_artifact.write_bytes(b"valid sql dump")
+    extra_artifact.with_suffix(".sql.meta.json").write_text(
+        json.dumps(
+            {
+                "plugin_name": "postgresql",
+                "plugin_version": "1.0.0",
+                "target_slug": "target0",
+                "created_at": "2025-01-14T10:00:00+00:00",
+                "artifact_path": str(extra_artifact),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sidecar2 = (
+        backup_dir / "target2" / "2025-01-16" / "postgresql-dump-20250116T130000.sql.meta.json"
+    )
+    svc = BackupsFromDiskService(db_session)
+
+    # Real unreadable sidecar (mode 0000)
+    if os.geteuid() != 0:
+        sidecar2.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                svc.scan_backups(backup_base_path=str(backup_dir))
+        finally:
+            sidecar2.chmod(0o644)
+
+    # Sidecar EIO on read after open succeeds
+    real_open = os.open
+    real_read = os.read
+    sidecar_fds: set[int] = set()
+
+    def tracking_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        fd = real_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+        if str(path).endswith("/" + sidecar2.name):  # type: ignore[arg-type]
+            sidecar_fds.add(fd)
+        return fd
+
+    def eio_read(fd: int, length: int) -> bytes:
+        if fd in sidecar_fds:
+            sidecar_fds.discard(fd)
+            raise OSError(errno.EIO, "Input/output error")
+        return real_read(fd, length)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", tracking_open)
+        patch.setattr(os, "read", eio_read)
+        with pytest.raises(OSError) as exc_info:
+            svc.scan_backups(backup_base_path=str(backup_dir))
+        assert exc_info.value.errno == errno.EIO
+
+
+def test_scan_backups_rejects_symlinks_non_regular_and_oversized_sidecars(
+    backup_dir: Path, db_session: Session
+) -> None:
+    """Symlinks, non-regular files (FIFOs), and oversized sidecars are rejected safely."""
+    date_dir = backup_dir / "target2" / "2025-01-16"
+    valid_artifact = date_dir / "postgresql-dump-20250116T130000.sql"
+    valid_sidecar = date_dir / "postgresql-dump-20250116T130000.sql.meta.json"
+
+    # 1. Symlink artifact with matching sidecar
+    symlink_artifact = date_dir / "symlink-dump.sql"
+    symlink_artifact.symlink_to(valid_artifact)
+    symlink_artifact.with_suffix(".sql.meta.json").write_text(
+        json.dumps(
+            {
+                "plugin_name": "postgresql",
+                "target_slug": "target2",
+                "artifact_path": str(symlink_artifact),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Regular artifact with symlink sidecar
+    sym_sidecar_artifact = date_dir / "sym-sidecar-dump.sql"
+    sym_sidecar_artifact.write_bytes(b"regular artifact")
+    sym_sidecar_path = date_dir / "sym-sidecar-dump.sql.meta.json"
+    sym_sidecar_path.symlink_to(valid_sidecar)
+
+    # 3. Non-regular FIFO artifact and FIFO sidecar (O_NONBLOCK avoids hanging)
+    fifo_artifact = date_dir / "fifo-dump.sql"
+    os.mkfifo(fifo_artifact)
+    fifo_sidecar_artifact = date_dir / "fifo-sidecar-dump.sql"
+    fifo_sidecar_artifact.write_bytes(b"regular artifact")
+    os.mkfifo(date_dir / "fifo-sidecar-dump.sql.meta.json")
+
+    # 4. Oversized sidecar (> 4 MiB)
+    huge_artifact = date_dir / "huge-sidecar-dump.sql"
+    huge_artifact.write_bytes(b"regular artifact")
+    huge_sidecar = date_dir / "huge-sidecar-dump.sql.meta.json"
+    huge_sidecar.write_bytes(b" " * (4 * 1024 * 1024 + 16))
+
+    svc = BackupsFromDiskService(db_session)
+    backups = svc.scan_backups(backup_base_path=str(backup_dir))
+
+    assert [b.artifact_path for b in backups] == [str(valid_artifact)]
+
+
+def test_replaced_repository_during_scan_discards_inventory(
+    backup_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services import backups_from_disk as scanner
+
+    original = scanner.list_plugins
+
+    def swap():
+        backup_dir.rename(backup_dir.with_name("offline"))
+        backup_dir.mkdir()
+        (backup_dir / storage.REPOSITORY_ID_FILENAME).write_text(REPO_ID)
+        return original()
+
+    monkeypatch.setattr(scanner, "list_plugins", swap)
+    with pytest.raises(storage.RepositoryError):
+        scanner.scan_backups_on_disk()

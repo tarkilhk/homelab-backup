@@ -943,6 +943,7 @@ async def test_backup_rejects_archive_missing_required_control_plane_tables(
         "statvfs",
         lambda path: SimpleNamespace(f_flag=os.ST_RDONLY),
     )
+    (tmp_path / "published").mkdir()
     monkeypatch.setattr(plugin, "backup_root", str(tmp_path / "published"))
     archive_bytes = _native_archive(
         tmp_path,
@@ -1555,6 +1556,7 @@ async def test_backup_publishes_exact_private_artifact_sidecar_and_cleans_native
         lambda path: SimpleNamespace(f_flag=os.ST_RDONLY),
     )
     output_root = tmp_path / "published"
+    output_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin, "backup_root", str(output_root))
     archive_bytes = _native_archive(
         tmp_path,

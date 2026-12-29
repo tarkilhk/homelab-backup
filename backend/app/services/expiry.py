@@ -18,7 +18,9 @@ from app.models import Target, TargetRun
 
 
 @contextmanager
-def _directory(root: Path, copy: TargetRun, target: Target) -> Iterator[tuple[int, str]]:
+def _directory(
+    root: Path, copy: TargetRun, target: Target, *, root_fd: int | None = None
+) -> Iterator[tuple[int, str]]:
     path = Path(copy.artifact_path or "")
     parts = path.relative_to(root).parts
     if (
@@ -40,10 +42,10 @@ def _directory(root: Path, copy: TargetRun, target: Target) -> Iterator[tuple[in
     ):
         raise ValueError("Invalid copy location or ownership")
 
-    # Walk from / so even an intermediate symlink cannot redirect the operation.
+    # Walk from the pinned root or / so even an intermediate symlink cannot redirect the operation.
     with ExitStack() as stack:
-        parent = None
-        for component in path.parent.parts:
+        parent = root_fd
+        for component in (path.parent.parts if root_fd is None else parts[:-1]):
             parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             stack.callback(os.close, parent)
         assert parent is not None
@@ -136,10 +138,19 @@ def _fingerprint(parent: int, copy: TargetRun, target: Target, artifact: str, ev
     )
 
 
-def inspect_copy(root: Path, copy: TargetRun, target: Target) -> str:
+def inspect_copy(root: Path, copy: TargetRun, target: Target, *, root_fd: int | None = None) -> str:
     """Verify all bytes and bind the decision to this record and both filesystem identities."""
-    with _directory(root, copy, target) as (parent, name):
+    with _directory(root, copy, target, root_fd=root_fd) as (parent, name):
         return _fingerprint(parent, copy, target, *_inspect(parent, name, copy, target))
+
+
+def recheck_copy(root: Path, copy: TargetRun, target: Target, expected: str) -> None:
+    """Reuse a full read only while the exclusive lock and exact identity still hold."""
+    with _directory(root, copy, target) as (parent, name):
+        artifact = _named(parent, name)
+        evidence, _ = _sidecar(parent, name + ".meta.json")
+        if not artifact or _fingerprint(parent, copy, target, artifact, evidence) != expected:
+            raise ValueError("Verified copy changed during cleanup")
 
 
 def _refresh(db: Session, copy: TargetRun, target: Target) -> None:

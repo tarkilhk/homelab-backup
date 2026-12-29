@@ -650,6 +650,7 @@ async def test_newer_2x_release_records_observed_version(
     config, metadata = _source(tmp_path, version="2.38.0")
     restore_config, restore_metadata = _restore_destinations(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     assert await plugin.test(_config(config, metadata)) is True
@@ -678,6 +679,7 @@ async def test_backup_is_private_native_shape_and_has_sidecar(
 ) -> None:
     config, metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     result = await plugin.backup(_backup_context(config, metadata, backup_root))
@@ -713,6 +715,7 @@ async def test_backup_rejects_truncated_image_after_valid_control(
 ) -> None:
     config, metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
 
@@ -732,6 +735,7 @@ async def test_backup_rejects_missing_reference_and_bad_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config, metadata = _source(tmp_path)
+    (tmp_path / "backups").mkdir()
     monkeypatch.setattr(
         "app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(tmp_path / "backups")
     )
@@ -752,6 +756,7 @@ async def test_backup_rejects_missing_reference_and_bad_json(
 async def test_two_backups_are_unique(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config, metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     first = Path(
@@ -834,6 +839,7 @@ async def test_restore_is_create_only_and_revalidates(
 ) -> None:
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -859,6 +865,7 @@ async def test_restore_validates_artifact_before_destination_staging(
 
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr(plugin_module, "BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -955,6 +962,7 @@ async def test_absent_native_metadata_roots_backup_and_restore(
     (source_metadata / "items").rmdir()
     (source_metadata / "authors").rmdir()
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -980,6 +988,7 @@ async def test_restore_refuses_wrong_sentinel_collision_and_overlap(
 ) -> None:
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -1006,6 +1015,7 @@ async def test_restore_rejects_duplicate_and_corrupt_archives(
 ) -> None:
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -1034,6 +1044,7 @@ async def test_cancelled_backup_cleans_partial_artifact(
 ) -> None:
     config, metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_TIMEOUT_SECONDS", 30.0)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin._WORKER_TEST_DELAY_SECONDS", 30.0)
@@ -1066,6 +1077,7 @@ async def test_cancelled_restore_preserves_fresh_destinations(
 ) -> None:
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -1092,6 +1104,7 @@ async def test_restore_timeout_preserves_fresh_destinations(
 ) -> None:
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
     plugin = get_plugin("audiobookshelf")
     artifact = Path(
@@ -1117,6 +1130,7 @@ async def test_cancelled_restore_removes_secret_staging_from_destinations(
 ) -> None:
     source_config, source_metadata = _source(tmp_path)
     backup_root = tmp_path / "backups"
+    backup_root.mkdir(exist_ok=True)
     monkeypatch.setattr("app.plugins.audiobookshelf.plugin.BACKUP_BASE_PATH", str(backup_root))
 
     payload = random.Random(0).randbytes(1024 * 1024)

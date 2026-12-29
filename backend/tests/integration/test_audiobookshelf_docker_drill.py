@@ -696,6 +696,8 @@ asyncio.run(main())
         f"{source_metadata}:/sources/audiobookshelf/metadata:ro",
         "-v",
         f"{artifact_root}:/backups:rw",
+        "-e",
+        "HB_REPOSITORY_ID=synthetic-drill",
         runner_image,
         "python",
         "-c",
@@ -1012,6 +1014,7 @@ def test_two_live_backups_restore_to_fresh_exact_audiobookshelf_images(
     fixture_path = tmp_path / "image-fixtures"
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir(mode=0o700)
+    (artifact_root / ".hb-repository-id").write_text("synthetic-drill")
 
     try:
         _generate_synthetic_files(media_path, fixture_path)

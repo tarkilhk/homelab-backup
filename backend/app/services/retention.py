@@ -27,7 +27,7 @@ from app.models import Settings as SettingsModel
 from app.models import Target, TargetTag
 from app.models.runs import TargetRun as TargetRunModel
 from app.schemas.settings import RetentionPolicy
-from app.services.expiry import expire, inspect_copy, reconcile
+from app.services.expiry import expire, inspect_copy, recheck_copy, reconcile
 
 # Server timezone for bucket computation (matches scheduler)
 SERVER_TZ = ZoneInfo("Asia/Singapore")
@@ -324,6 +324,7 @@ class Decision:
     reason: str
     fingerprint: str = ""
     decision: str = "keep"
+    pending: str | None = None
 
     def public(self) -> dict[str, Any]:
         return {
@@ -342,6 +343,7 @@ def _plan_target(
     now: datetime,
     root: Path | None,
     unavailable: str | None,
+    verified: dict[int, str] | None = None,
 ) -> tuple[list[Decision], str]:
     rows = (
         db.query(TargetRunModel)
@@ -369,10 +371,18 @@ def _plan_target(
 
     if unavailable or root is None:
         return hold(unavailable or "Repository unavailable")
+    if any(c.deletion_intent for c in copies):
+        pending = []
+        for c in copies:
+            if c.deletion_intent and (job_id is None or c.run.job_id == job_id):
+                pending.append(
+                    Decision(c, "Incomplete expiry needs reconciliation", pending=c.deletion_intent)
+                )
+            else:
+                pending.append(Decision(c, "Awaiting reconciliation of another copy"))
+        return pending, revision
     if target.archived_at or not jobs or (job_id is not None and job_id not in policies):
         return hold("No active owner")
-    if any(c.deletion_intent for c in copies):
-        return hold("Incomplete expiry needs reconciliation")
     if any(not policy or not policy.get("rules") for policy in policies.values()):
         return hold("No valid retention policy")
     for job in jobs:
@@ -404,7 +414,14 @@ def _plan_target(
                 or c.source_identity_json != copies[0].source_identity_json
             ):
                 return hold("Source or generation ownership is ambiguous")
-        evidence = {c.id: inspect_copy(root, c, target) for c in copies}
+        if verified is None:
+            evidence = {c.id: inspect_copy(root, c, target) for c in copies}
+        else:
+            # Re-check identity for every survivor. expire() re-hashes the
+            # candidate before journaling. A new, unverified row stops the pass.
+            for c in copies:
+                recheck_copy(root, c, target, verified.get(c.id, ""))
+            evidence = verified
     except (ValueError, OSError, TypeError):
         return hold("Check source, file, digest and sidecar")
     if len({c.run_id for c in copies}) != len(copies):
@@ -511,7 +528,7 @@ class RetentionService:
                     target_id,
                     revision,
                     suspended,
-                    [(d.public(), d.fingerprint) for d in decisions],
+                    [(d.public(), d.fingerprint, d.pending) for d in decisions],
                 )
             )
             token = _receipt(snapshot, receipt, preview)
@@ -528,6 +545,7 @@ class RetentionService:
             "held_bytes": sum(
                 d.copy.artifact_bytes or 0 for d in decisions if d.decision == "keep"
             ),
+            "reconcile_count": sum(bool(d.pending) for d in decisions),
             "keep_count": sum(d.decision == "keep" for d in decisions),
             "delete_count": sum(d.decision in {"delete", "deleted"} for d in decisions),
             "failed_count": sum(d.decision == "failed" for d in decisions),
@@ -537,29 +555,32 @@ class RetentionService:
         self, root: Path, decisions: list[Decision], job_id: int | None, policies: dict[int, str]
     ) -> None:
         db = self.db
+        verified = {d.copy.id: d.fingerprint for d in decisions if d.fingerprint}
         failed = set()
         for d in decisions:
             tid = d.copy.target_id
             if tid in failed:
                 d.decision, d.reason = "keep", "Earlier expiry failed"
                 continue
-            if not d.copy.deletion_intent and d.decision != "delete":
-                continue
-            if d.reason == "Capture or reader active":
+            if not d.pending and d.decision != "delete":
                 continue
             try:
                 if repository_root() != root:
                     raise ValueError("Mount changed")
                 db.expire_all()
                 target = d.copy.target
-                if d.copy.deletion_intent:
+                if d.pending != d.copy.deletion_intent:
+                    raise ValueError("Expiry intent changed")
+                if d.pending:
                     reconcile(db, root, d.copy, target)
                     if d.copy.expired_at:
                         d.decision, d.reason = "deleted", "Recovered interrupted expiry"
                     else:
                         d.reason = "Intact copy retained after interrupted expiry"
                     continue
-                fresh, revision = _plan_target(db, target, job_id, self.clock(), root, None)
+                fresh, revision = _plan_target(
+                    db, target, job_id, self.clock(), root, None, verified
+                )
                 if revision != policies[tid] or not any(
                     x.copy.id == d.copy.id
                     and x.decision == "delete"

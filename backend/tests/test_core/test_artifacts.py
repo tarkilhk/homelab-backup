@@ -438,3 +438,149 @@ def test_restore_validation_rejects_plugin_or_hash_mismatch(
             backup_root=tmp_path,
             expected_sha256=hashlib.sha256(b"original").hexdigest(),
         )
+
+
+def test_writer_never_creates_a_missing_repository(tmp_path: Path, context: BackupContext) -> None:
+    root = tmp_path / "missing"
+    with pytest.raises(OSError):
+        artifacts_module.write_backup_bytes(
+            _Plugin(), context, b"data", prefix="test", suffix=".bin", backup_root=root
+        )
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("level", ["ancestor", "root", "target", "day"])
+def test_writer_refuses_symlinked_repository_components(
+    tmp_path: Path, context: BackupContext, level: str
+) -> None:
+    root = tmp_path / "parent" / "store"
+    day = artifacts_module.datetime.now(artifacts_module.timezone.utc).strftime("%Y-%m-%d")
+    target = root / "important-service"
+    redirect = {"ancestor": root.parent, "root": root, "target": target, "day": target / day}[level]
+    redirect.parent.mkdir(parents=True, exist_ok=True)
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    redirect.symlink_to(foreign, target_is_directory=True)
+    if level == "ancestor":
+        (foreign / "store").mkdir()
+    with pytest.raises(OSError):
+        artifacts_module.write_backup_bytes(
+            _Plugin(), context, b"data", prefix="test", suffix=".bin", backup_root=root
+        )
+    assert not any(path.is_file() for path in foreign.rglob("*"))
+
+
+@pytest.mark.parametrize("swap_at", ["write", "publish", "sidecar"])
+def test_swapped_repository_never_receives_writes_or_cleanup(
+    tmp_path: Path, context: BackupContext, monkeypatch: pytest.MonkeyPatch, swap_at: str
+) -> None:
+    root = tmp_path / "store"
+    root.mkdir()
+    original = tmp_path / "detached"
+
+    def swap() -> None:
+        root.rename(original)
+        pending.final_path.parent.mkdir(parents=True)
+        pending.final_path.with_name(pending.temporary_path.name).write_bytes(b"foreign")
+        Path(f"{pending.final_path}.meta.json").write_bytes(b"foreign")
+
+    real_link = artifacts_module._link_open_file
+
+    def link(fd: int, path: Path) -> None:
+        if swap_at == "publish":
+            swap()
+        real_link(fd, path)
+
+    real_sidecar = artifacts_module.write_backup_sidecar
+
+    def sidecar(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        if swap_at == "sidecar":
+            swap()
+        return real_sidecar(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts_module, "_link_open_file", link)
+    monkeypatch.setattr(artifacts_module, "write_backup_sidecar", sidecar)
+    with pytest.raises(OSError):
+        with create_backup_artifact(
+            _Plugin(), context, prefix="test", suffix=".bin", backup_root=root
+        ) as pending:
+            if swap_at == "write":
+                swap()
+            pending.temporary_path.write_bytes(b"private")
+    assert not any(path.is_file() for path in original.rglob("*"))
+    assert [path.read_bytes() for path in root.rglob("*") if path.is_file()] == [b"foreign"] * 2
+
+
+def test_writer_rechecks_marker_and_capture_identity(
+    tmp_path: Path, context: BackupContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services import storage
+
+    root = tmp_path / "store"
+    root.mkdir()
+    monkeypatch.setattr(storage, "REPOSITORY_ROOT", root)
+    monkeypatch.setenv("HB_REPOSITORY_ID", "expected")
+    marker = root / storage.REPOSITORY_ID_FILENAME
+    marker.write_text("expected")
+    context.metadata = {"target_slug": "test", "repository_identity": (0, 0)}
+    with pytest.raises(OSError):
+        with create_backup_artifact(
+            _Plugin(), context, prefix="test", suffix=".bin", backup_root=root
+        ):
+            pytest.fail("capture must stop before creating a target directory")
+    assert list(root.iterdir()) == [marker]
+
+    context.metadata["repository_identity"] = (root.stat().st_dev, root.stat().st_ino)
+    with pytest.raises(OSError):
+        with create_backup_artifact(
+            _Plugin(), context, prefix="test", suffix=".bin", backup_root=root
+        ) as pending:
+            pending.temporary_path.write_bytes(b"private")
+            marker.write_text("changed")
+    assert [path for path in root.rglob("*") if path.is_file()] == [marker]
+
+
+def test_bounded_worker_refuses_a_swapped_store_before_linking(
+    tmp_path: Path, context: BackupContext
+) -> None:
+    root = tmp_path / "store"
+    root.mkdir()
+    detached = tmp_path / "detached"
+    plugin = _Plugin()
+    with pytest.raises(OSError):
+        with create_backup_artifact(
+            plugin, context, prefix="bounded", suffix=".bin", backup_root=root
+        ) as pending:
+            pending.temporary_path.write_bytes(b"private")
+            pending.publication_fd = os.open(pending.temporary_path, os.O_RDONLY)
+            pending.publication_sha256 = hashlib.sha256(b"private").hexdigest()
+            request = artifacts_module.prepare_prevalidated_artifact_publication(
+                pending, plugin, context
+            )
+            root.rename(detached)
+            pending.final_path.parent.mkdir(parents=True)
+            foreign = pending.final_path.with_name(request.sidecar_temporary_path.name)
+            foreign.write_bytes(b"foreign")
+            artifacts_module.publish_prevalidated_backup_artifact(request)
+    assert not any(path.is_file() for path in detached.rglob("*"))
+    assert [path.read_bytes() for path in root.rglob("*") if path.is_file()] == [b"foreign"]
+
+
+def test_sidecar_rejects_replaced_staging_file_without_truncating_it(
+    tmp_path: Path, context: BackupContext
+) -> None:
+    artifact = tmp_path / "backup"
+    artifact.write_bytes(b"data")
+    owned = tmp_path / "owned"
+    owned.touch()
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(b"private")
+    with pytest.raises(RuntimeError, match="staging identity"):
+        artifacts_module.write_backup_sidecar(
+            str(artifact),
+            _Plugin(),
+            context,
+            owned_temporary_path=str(foreign),
+            owned_temporary_identity=(owned.stat().st_dev, owned.stat().st_ino),
+        )
+    assert foreign.read_bytes() == b"private"

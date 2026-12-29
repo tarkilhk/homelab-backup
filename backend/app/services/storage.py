@@ -346,6 +346,21 @@ def _open_verified_root(root: Path | None = None) -> tuple[Path, int, str]:
         raise
 
 
+def check_root_unchanged(base: Path, dir_fd: int) -> None:
+    """Recheck the configured marker and compare the current root with the pinned directory."""
+    try:
+        _, current_fd, _ = _open_verified_root(base)
+        try:
+            if not os.path.samestat(os.fstat(dir_fd), os.fstat(current_fd)):
+                raise RepositoryError("Backup repository changed during scan", code="wrong")
+        finally:
+            os.close(current_fd)
+    except RepositoryError:
+        raise
+    except OSError as exc:
+        raise RepositoryError("Cannot recheck backup repository", code="unreadable") from exc
+
+
 def repository_root(root: Path | None = None) -> Path:
     """Return /backups only when HB_REPOSITORY_ID matches plain file .hb-repository-id."""
     base, dir_fd, _ = _open_verified_root(root)
@@ -479,27 +494,9 @@ def probe_repository_sync(
     observed = _aware_utc(now or datetime.now(timezone.utc))
     all_candidate_ids = tuple(sorted(c.id for c in candidates))
 
+    dir_fd: int | None = None
     try:
         base, dir_fd, _ = _open_verified_root(root)
-    except RepositoryError as exc:
-        finished = _aware_utc(now or datetime.now(timezone.utc))
-        return RepositoryObservation(
-            observed_at=finished,
-            heartbeat_at=finished,
-            status=exc.code,
-            repository_identity_ok=False,
-            writable=False,
-            empty=False,
-            free_bytes=None,
-            total_bytes=None,
-            verified_target_run_ids=(),
-            unverified_target_run_ids=all_candidate_ids,
-            scan_complete=False,
-            duration_seconds=max(time.monotonic() - started, 0.0),
-            probe_error=exc.code,
-        )
-
-    try:
         free_bytes: int | None = None
         total_bytes: int | None = None
         writable = False
@@ -521,6 +518,7 @@ def probe_repository_sync(
         try:
             entries = os.listdir(dir_fd)
         except OSError:
+            check_root_unchanged(base, dir_fd)
             finished = _aware_utc(now or datetime.now(timezone.utc))
             return RepositoryObservation(
                 observed_at=finished,
@@ -537,54 +535,75 @@ def probe_repository_sync(
                 duration_seconds=max(time.monotonic() - started, 0.0),
                 probe_error="unreadable",
             )
-    finally:
-        os.close(dir_fd)
 
-    visible_entries = [name for name in entries if not name.startswith(".")]
-    is_empty = len(visible_entries) == 0
+        visible_entries = [name for name in entries if not name.startswith(".")]
+        is_empty = len(visible_entries) == 0
 
-    verified_ids: list[int] = []
-    unverified_ids: list[int] = []
-    scan_complete = True
+        verified_ids: list[int] = []
+        unverified_ids: list[int] = []
+        scan_complete = True
 
-    for candidate in candidates:
-        copy_ns = SimpleNamespace(
-            id=candidate.id,
-            run_id=candidate.run_id,
-            target_id=candidate.target_id,
-            operation=candidate.operation,
-            status=candidate.status,
-            artifact_path=candidate.artifact_path,
-            artifact_bytes=candidate.artifact_bytes,
-            sha256=candidate.sha256,
-        )
-        target_ns = SimpleNamespace(
-            id=candidate.target_id,
-            slug=candidate.target_slug,
-            plugin_name=candidate.plugin_name,
-        )
-        try:
-            fingerprint = expiry.inspect_copy(base, copy_ns, target_ns)  # type: ignore[arg-type]
-        except (ValueError, FileNotFoundError, NotADirectoryError, IsADirectoryError):
-            unverified_ids.append(candidate.id)
-        except PermissionError:
-            unverified_ids.append(candidate.id)
-            scan_complete = False
-            if storage_status == "ok":
-                storage_status = "unreadable"
-            probe_error = probe_error or "unreadable"
-        except OSError as exc:
-            unverified_ids.append(candidate.id)
-            if exc.errno != errno.ELOOP:
+        for candidate in candidates:
+            copy_ns = SimpleNamespace(
+                id=candidate.id,
+                run_id=candidate.run_id,
+                target_id=candidate.target_id,
+                operation=candidate.operation,
+                status=candidate.status,
+                artifact_path=candidate.artifact_path,
+                artifact_bytes=candidate.artifact_bytes,
+                sha256=candidate.sha256,
+            )
+            target_ns = SimpleNamespace(
+                id=candidate.target_id,
+                slug=candidate.target_slug,
+                plugin_name=candidate.plugin_name,
+            )
+            try:
+                fingerprint = expiry.inspect_copy(base, copy_ns, target_ns, root_fd=dir_fd)  # type: ignore[arg-type]
+            except (ValueError, FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                unverified_ids.append(candidate.id)
+            except PermissionError:
+                unverified_ids.append(candidate.id)
                 scan_complete = False
                 if storage_status == "ok":
                     storage_status = "unreadable"
                 probe_error = probe_error or "unreadable"
-        else:
-            if isinstance(fingerprint, str) and fingerprint:
-                verified_ids.append(candidate.id)
-            else:
+            except OSError as exc:
                 unverified_ids.append(candidate.id)
+                if exc.errno != errno.ELOOP:
+                    scan_complete = False
+                    if storage_status == "ok":
+                        storage_status = "unreadable"
+                    probe_error = probe_error or "unreadable"
+            else:
+                if isinstance(fingerprint, str) and fingerprint:
+                    verified_ids.append(candidate.id)
+                else:
+                    unverified_ids.append(candidate.id)
+
+        check_root_unchanged(base, dir_fd)
+    except OSError as exc:
+        code = exc.code if isinstance(exc, RepositoryError) else "unreadable"
+        finished = _aware_utc(now or datetime.now(timezone.utc))
+        return RepositoryObservation(
+            observed_at=finished,
+            heartbeat_at=finished,
+            status=code,
+            repository_identity_ok=False,
+            writable=False,
+            empty=False,
+            free_bytes=None,
+            total_bytes=None,
+            verified_target_run_ids=(),
+            unverified_target_run_ids=all_candidate_ids,
+            scan_complete=False,
+            duration_seconds=max(time.monotonic() - started, 0.0),
+            probe_error=code,
+        )
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
     finished = _aware_utc(now or datetime.now(timezone.utc))
     if observed > finished:
@@ -779,6 +798,7 @@ async def observe_once(
         stderr=asyncio.subprocess.PIPE,
         cwd=str(_BACKEND_DIR),
         env=_probe_subprocess_env(),
+        start_new_session=True,
     )
 
     all_ids = tuple(sorted(c.id for c in candidates))
@@ -787,6 +807,7 @@ async def observe_once(
             process,
             process.communicate(request_payload),
             operation="Repository observation probe",
+            process_group=True,
             timeout_seconds=effective_timeout,
         )
     except RuntimeError:

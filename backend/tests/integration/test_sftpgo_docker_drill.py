@@ -576,6 +576,8 @@ asyncio.run(main())
         f"{source_config}:/sources/sftpgo/config:ro",
         "-v",
         f"{artifact_root}:/backups:rw",
+        "-e",
+        "HB_REPOSITORY_ID=synthetic-drill",
         runner_image,
         "python",
         "-c",
@@ -656,6 +658,7 @@ async def test_two_live_backups_restore_to_fresh_exact_sftpgo_images(
     source_data = tmp_path / "source-data"
     artifact_root = tmp_path / "artifacts"
     artifact_root.mkdir(mode=0o700)
+    (artifact_root / ".hb-repository-id").write_text("synthetic-drill")
     wal_reader: sqlite3.Connection | None = None
 
     try:
