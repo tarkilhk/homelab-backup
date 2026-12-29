@@ -120,8 +120,8 @@ def _start(lab: Lab, payload: bytes | None = None) -> tuple[str, str]:
         "-v",
         uploads + ":/opt/server/packages/files/dist/uploads",
         "--entrypoint",
-        "sleep",
-        command=("infinity",),
+        "sh",
+        command=("-ec", "trap 'exit 0' TERM; sleep infinity & wait"),
     )
     for part in ("auth", "syncing-server", "revisions"):
         lab.exec(
