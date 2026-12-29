@@ -36,6 +36,18 @@ class BillingSource(Protocol):
     def files(self) -> tuple[Path, Path]: ...
 
 
+def fail_interrupted_runs(db: Session, job_id: int) -> None:
+    for run in db.query(Run).filter_by(job_id=job_id, status="running"):
+        for row in run.target_runs:
+            if row.status == "running":
+                row.status = "failed"
+                row.finished_at = datetime.now(timezone.utc)
+                row.message = "Interrupted by worker restart"
+        run.status = "failed"
+        run.finished_at = datetime.now(timezone.utc)
+        run.message = "Interrupted by worker restart"
+
+
 def heartbeat(directory: Path) -> None:
     fd = os.open(directory / "scheduler.heartbeat", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -118,15 +130,7 @@ class BillingPilot:
             db.connection().exec_driver_sql("BEGIN IMMEDIATE")
             # The inherited lease excludes any prior restic process before we
             # reconcile SQLite attempts or inspect its private staging directory.
-            for run in db.query(Run).filter_by(job_id=self.job_id, status="running"):
-                for row in run.target_runs:
-                    if row.status == "running":
-                        row.status = "failed"
-                        row.finished_at = datetime.now(timezone.utc)
-                        row.message = "Interrupted by worker restart"
-                run.status = "failed"
-                run.finished_at = datetime.now(timezone.utc)
-                run.message = "Interrupted by worker restart"
+            fail_interrupted_runs(db, self.job_id)
             queued = db.query(Run).filter_by(job_id=self.job_id, status="queued").first()
             job = db.get(Job, self.job_id)
             if not job or job.archived_at or job_dispatch(db, job) != "worker":

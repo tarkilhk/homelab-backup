@@ -119,6 +119,26 @@ class RestoreService:
                 "Restore requires distinct source and destination targets and the bound lab destination"
             )
 
+    def restore_remote(self, destination_target_id: int, service: str, payload: bytes) -> None:
+        """Only dispatch a recovered export into its new fixture directory."""
+        from tests import remote_dmz, remote_nas
+
+        self._require_destination(destination_target_id)
+        plugin, profile = self._destination_profile
+        target = self._artifact_root / "restored"
+        if (
+            plugin != service
+            or self._artifact_root.resolve(strict=True) != self._artifact_root
+            or json.loads(profile or "{}") != {"lab": str(target)}
+        ):
+            raise PermissionError("Expected the bound remote fixture")
+        if service in ("vaultwarden", "gitea"):
+            remote_nas.verify(payload, service, target)
+        elif service in ("speakr", "calcom"):
+            remote_dmz.verify(payload, service, target)
+        else:
+            raise PermissionError("Unexpected fixture")
+
     def restore_billing(self, destination_target_id: int, lab: Any) -> None:
         """Only the fresh, pre-bound lab consumes the detached reader output."""
         self._require_destination(destination_target_id)

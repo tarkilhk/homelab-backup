@@ -20,7 +20,9 @@ from app.services.jobs import resolve_tag_to_targets
 from .artifacts import cleanup_abandoned, staging, validate_backup_artifact, write_backup_bytes
 from .exporter import HEADER_LIMIT, MEMBER, Export, Source
 from .manifest import MAX_BYTES, find_capture
+from .reader import read_export
 from .restic import Store, _run_subprocess
+from .worker import fail_interrupted_runs
 
 restore_capability = "manual"
 
@@ -73,21 +75,6 @@ class Endpoint:
         return data
 
 
-def recover(store: Store, source: Source, sid: str, digest: str) -> bytes:
-    """Read only the selected, independently identified export for offline recovery."""
-    store.check_identity()
-    manifest = Export.decode(store.read(sid, "manifest.json", HEADER_LIMIT), source)
-    if manifest.digest != digest:
-        raise ValueError("Selected backup does not match")
-    sidecar = manifest.sidecar()
-    if store.read(sid, sidecar.metadata_path, HEADER_LIMIT) != sidecar.model_dump_json().encode():
-        raise ValueError("Unexpected export metadata")
-    data = store.read(sid, MEMBER, manifest.size_bytes)
-    manifest.verify(data)
-    store.check_identity()
-    return data
-
-
 @dataclass(frozen=True)
 class Pull:
     engine: Engine
@@ -113,12 +100,7 @@ class Pull:
             return self._attempt(db, lease.fileno())
 
     def _attempt(self, db: Session, lease: int) -> tuple[str, Export] | None:
-        for run in db.query(Run).filter_by(job_id=self.job_id, status="running"):
-            run.status = "failed"
-            run.finished_at = datetime.now(timezone.utc)
-            for interrupted in run.target_runs:
-                interrupted.status = "failed"
-                interrupted.finished_at = run.finished_at
+        fail_interrupted_runs(db, self.job_id)
         db.flush()
         prior = (
             db.query(TargetRun)
@@ -144,7 +126,7 @@ class Pull:
                 sid, manifest = found
             else:
                 sid, manifest = self._publish(db, row, lease)
-            recover(self.store, self.source, sid, manifest.digest)
+            read_export(self.store, self.source, sid, manifest.digest)
             row.generation_id = str(manifest.capture_id)
             row.sha256 = manifest.digest
             row.artifact_bytes = manifest.size_bytes

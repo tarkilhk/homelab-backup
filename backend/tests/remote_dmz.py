@@ -27,11 +27,11 @@ SESSION = "uploads/_sessions/pending/session.json"
 MEMBERS = (DB, AUDIO, CHUNK, SESSION)
 
 
-def _recording() -> bytes:
+def _recording(sample: int = 2) -> bytes:
     stream = io.BytesIO()
     with wave.open(stream, "wb") as wav:
         wav.setparams((1, 2, 8000, 0, "NONE", ""))
-        wav.writeframes(b"\x02\x00" * 8000)
+        wav.writeframes(sample.to_bytes(2, "little") * 8000)
     return stream.getvalue()
 
 
@@ -73,17 +73,38 @@ def seed(root: Path, service: str) -> None:
         )
 
 
+def update_recording(root: Path, revision: int) -> None:
+    """Two writes that would make a torn recording outside the writer lock."""
+    audio = _recording(3 + revision % 32000)
+    (root / AUDIO).write_bytes(audio)
+    time.sleep(0.01)
+    with closing(sqlite3.connect(root / DB)) as db, db:
+        db.execute("UPDATE recording SET sha256=?", (hashlib.sha256(audio).hexdigest(),))
+
+
+def restrict_socket(root: Path) -> None:
+    """Once seeded, only the read-only role can connect to this source cluster."""
+    (root / "data/pg_hba.conf").write_text("local postgres exporter trust\nlocal all all reject\n")
+    sql(root, "SELECT pg_reload_conf()")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            sql(root, "SELECT current_user")
+        except RuntimeError:
+            return
+        time.sleep(0.05)
+    raise RuntimeError("Administrative access still enabled")
+
+
 def _check_speakr(files: dict[str, bytes]) -> None:
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(files[DB])
         db.execute("PRAGMA trusted_schema=OFF")
         if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
             raise ValueError("Broken Speakr database")
-        if (
-            db.execute("SELECT * FROM recording").fetchall()
-            != [("Meeting transcript", AUDIO, hashlib.sha256(files[AUDIO]).hexdigest())]
-            or files[AUDIO] != _recording()
-        ):
+        if db.execute("SELECT * FROM recording").fetchall() != [
+            ("Meeting transcript", AUDIO, hashlib.sha256(files[AUDIO]).hexdigest())
+        ] or files[AUDIO] != _recording(int.from_bytes(files[AUDIO][-2:], "little")):
             raise ValueError("Recording does not match transcript")
         if db.execute("SELECT * FROM session").fetchall() != [
             ("pending", hashlib.sha256(files[CHUNK]).hexdigest())

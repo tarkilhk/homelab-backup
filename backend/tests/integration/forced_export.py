@@ -1,5 +1,6 @@
 """Fixed test-host command run inside a mount and network namespace."""
 
+import json
 import os
 import sys
 import time
@@ -11,8 +12,12 @@ sys.path.insert(0, "/lab")
 from app.primary.exporter import Source, send_export
 from tests import remote_dmz, remote_nas
 
-service, version, source_id, fault = sys.argv[1:]
-source = Source(service=service, version=version, source_id=UUID(source_id))
+service, source_id, pins, fault = sys.argv[1:]
+for name, expected in json.loads(pins).items():
+    info = (Path("/source") / name).lstat()
+    if [info.st_dev, info.st_ino] != expected:
+        raise ValueError("Wrong fixture mount")
+source = Source(service=service, version="fixture-1", source_id=UUID(source_id))
 control = None if service == "calcom" else Path("/control")
 
 

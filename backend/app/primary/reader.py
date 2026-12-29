@@ -9,10 +9,26 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .billing import files, lab_plan, validate_dump
+from .exporter import HEADER_LIMIT, MEMBER, Export, Source
 from .manifest import Manifest, Plan
 from .restic import Store
 
 Read = Callable[[str, int], bytes]
+
+
+def read_export(store: Store, source: Source, sid: str, digest: str) -> bytes:
+    """Read only the selected, independently identified export for offline recovery."""
+    store.check_identity()
+    manifest = Export.decode(store.read(sid, "manifest.json", HEADER_LIMIT), source)
+    if manifest.digest != digest:
+        raise ValueError("Selected backup does not match")
+    sidecar = manifest.sidecar()
+    if store.read(sid, sidecar.metadata_path, HEADER_LIMIT) != sidecar.model_dump_json().encode():
+        raise ValueError("Unexpected export metadata")
+    data = store.read(sid, MEMBER, manifest.size_bytes)
+    manifest.verify(data)
+    store.check_identity()
+    return data
 
 
 def inspect_snapshot(plan: Plan, read: Read) -> Manifest:

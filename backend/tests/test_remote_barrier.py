@@ -16,10 +16,16 @@ from app.primary.barrier import writer_barrier
 
 _WRITER = """
 import fcntl, os, sys, time
+if len(sys.argv) > 2:
+    sys.path.insert(0, sys.argv[2])
+    from pathlib import Path
+    from tests.remote_dmz import update_recording
 with open(sys.argv[1], "ab") as writer:
     while True:
         fcntl.flock(writer, fcntl.LOCK_SH)
         # The synthetic service holds this lock across each complete mutation.
+        if len(sys.argv) > 2:
+            update_recording(Path(sys.argv[3]), writer.tell())
         writer.write(b".")
         writer.flush()
         fcntl.flock(writer, fcntl.LOCK_UN)
@@ -28,12 +34,17 @@ with open(sys.argv[1], "ab") as writer:
 
 
 @contextmanager
-def running_writer(control: Path) -> Iterator[subprocess.Popen[bytes]]:
+def running_writer(
+    control: Path, *, speakr: Path | None = None
+) -> Iterator[subprocess.Popen[bytes]]:
     control.mkdir(mode=0o700, exist_ok=True)
     pulse = control / "writer"
     pulse.touch(mode=0o600)
     initial = pulse.stat().st_mtime_ns
-    with subprocess.Popen([sys.executable, "-I", "-c", _WRITER, str(pulse)]) as writer:
+    command = [sys.executable, "-I", "-c", _WRITER, str(pulse)]
+    if speakr:
+        command.extend([str(Path(__file__).resolve().parents[1]), str(speakr)])
+    with subprocess.Popen(command) as writer:
         try:
             deadline = time.monotonic() + 5
             while pulse.stat().st_mtime_ns == initial:

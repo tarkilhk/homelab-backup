@@ -13,7 +13,8 @@ from sqlalchemy.orm import Session
 from app.core.db import Base
 from app.models import Job, Run, Tag, Target, TargetRun, TargetTag
 from app.primary.exporter import Source, send_export
-from app.primary.pull import Endpoint, Pull, recover
+from app.primary.pull import Endpoint, Pull
+from app.primary.reader import read_export
 from tests.test_primary import Memory, pilot
 
 PAYLOAD = b"synthetic inventory\x00" * 600
@@ -132,12 +133,12 @@ def test_reconcile_before_another_export(pull, fault):
         sid, manifest = recovered
         assert store.snapshots() == [sid]
         assert db.query(TargetRun).filter_by(status="success").one().sha256 == manifest.digest
-    assert recover(store, worker.source, sid, manifest.digest) == PAYLOAD
+    assert read_export(store, worker.source, sid, manifest.digest) == PAYLOAD
     with pytest.raises(ValueError):
-        recover(store, worker.source, sid, "0" * 64)
+        read_export(store, worker.source, sid, "0" * 64)
     store.points[sid]["data/export.meta.json"] = b"{}"
     with pytest.raises(ValueError):
-        recover(store, worker.source, sid, manifest.digest)
+        read_export(store, worker.source, sid, manifest.digest)
 
 
 def test_mixed_billing_and_remote_history(pull, pilot):
@@ -166,3 +167,17 @@ def test_source_rejects_command_before_export(pull):
             control=None,
         )
     assert not replies
+
+
+def test_restart_preserves_finished_children(pull):
+    worker, _ = pull
+    with Session(worker.engine) as db:
+        run = Run(job_id=worker.job_id, status="running")
+        db.add(TargetRun(run=run, target_id=worker.target_id, status="success"))
+        db.commit()
+        run_id = run.id
+    assert worker.tick()
+    with Session(worker.engine) as db:
+        interrupted = db.get(Run, run_id)
+        assert interrupted.status == "failed"
+        assert interrupted.target_runs[0].status == "success"

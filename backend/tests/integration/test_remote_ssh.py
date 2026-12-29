@@ -1,5 +1,6 @@
 """Opt-in disconnected service fixtures behind a disposable loopback OpenSSH server."""
 
+import json
 import os
 import pwd
 import secrets
@@ -9,19 +10,23 @@ import socket
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.models import Run
+from app.core.db import Base
+from app.models import Run, Target
 from app.primary.exporter import Source
-from app.primary.pull import Endpoint, recover
+from app.primary.pull import Endpoint
+from app.primary.reader import read_export
 from app.primary.restic import Store
 from tests import remote_dmz, remote_nas
+from tests.restore_lab import RestoreService
 from tests.test_primary import Memory
 from tests.test_remote_barrier import running_writer, wait_paused, wait_resumed
 from tests.test_remote_pull import make_pull
@@ -88,30 +93,34 @@ def ssh_server(root, source, fault="none"):
         str(BACKEND / "tests"),
         "/lab/tests",
     ]
-    if source.service == "calcom":
-        for name in ["image", "socket"]:
-            isolated.extend(
-                ["--ro-bind", str((root / "source" / name).resolve()), "/source/" + name]
-            )
-    else:
-        isolated.extend(
-            [
-                "--ro-bind",
-                str(root / "source"),
-                "/source",
-                "--bind",
-                str(root / "control"),
-                "/control",
-            ]
-        )
+    # Pin the provisioned mounts and database before the server accepts a request.
+    mounts = {"calcom": ["image", "socket"], "speakr": ["instance", "uploads"]}.get(
+        source.service, [source.service]
+    )
+    database = {
+        "calcom": "socket/.s.PGSQL.5432",
+        "speakr": remote_dmz.DB,
+        "vaultwarden": "vaultwarden/db.sqlite3",
+        "gitea": "gitea/data/gitea.db",
+    }[source.service]
+    data = root / "source"
+    pins = {}
+    for name in [*mounts, database]:
+        path = (data / name).resolve(strict=True)
+        info = path.stat()
+        pins[name] = [info.st_dev, info.st_ino]
+        if name in mounts:
+            isolated.extend(["--ro-bind", str(path), "/source/" + name])
+    if source.service != "calcom":
+        isolated.extend(["--bind", str(root / "control"), "/control"])
     isolated.extend(
         [
             "/lab/.venv/bin/python",
             "-IB",
             "/lab/tests/integration/forced_export.py",
             source.service,
-            source.version,
             str(source.source_id),
+            json.dumps(pins),
             fault,
         ]
     )
@@ -159,10 +168,17 @@ def lab(tmp_path, service, store, fault="none"):
     root.mkdir(mode=0o700)
     fixture = remote_nas if service in {"vaultwarden", "gitea"} else remote_dmz
     source = Source(service=service, version="fixture-1", source_id=uuid4())
-    with (
-        remote_dmz.postgres(root) if service == "calcom" else running_writer(host / "control")
-    ) as writer:
+    with ExitStack() as stack:
+        if service == "calcom":
+            stack.enter_context(remote_dmz.postgres(root))
         fixture.seed(root, service)
+        if service == "calcom":
+            remote_dmz.restrict_socket(root)
+            writer = None
+        else:
+            writer = stack.enter_context(
+                running_writer(host / "control", speakr=root if service == "speakr" else None)
+            )
         with ssh_server(host, source, fault) as endpoint:
             worker = make_pull(tmp_path, store, source, endpoint)
             try:
@@ -181,6 +197,63 @@ def test_pinned_loopback_pull(tmp_path, service):
         wrong.write_text(f"[127.0.0.1]:{worker.endpoint.port} {_key(tmp_path/'different')}\n")
         assert replace(worker, endpoint=replace(worker.endpoint, hosts=wrong)).tick() is None
         assert len(worker.store.snapshots()) == 1
+
+
+def test_same_service_substitution_cannot_earn_success(tmp_path):
+    with lab(tmp_path, "vaultwarden", Memory()) as (worker, _, fixture):
+        root = tmp_path / "host/source"
+        (root / "vaultwarden").rename(root / "original")
+        fixture.seed(root, "vaultwarden")
+        assert worker.tick() is None
+        assert not worker.store.snapshots()
+
+
+def test_no_administrative_access_from_export_socket(tmp_path):
+    with lab(tmp_path, "calcom", Memory()):
+        with pytest.raises(RuntimeError):
+            remote_dmz.sql(tmp_path / "host/source", "SELECT current_user")
+
+
+def test_speakr_writes_stop_for_the_cut_and_resume(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with lab(tmp_path, "speakr", Memory(), "stall") as (worker, _, _):
+        control = tmp_path / "host/control"
+        audio = tmp_path / "host/source" / remote_dmz.AUDIO
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            action = pool.submit(worker.tick)
+            stamp = wait_paused(control, timeout=10)
+            cut = audio.read_bytes()
+            time.sleep(0.15)
+            assert audio.read_bytes() == cut
+            sid, manifest = action.result(timeout=10)
+        wait_resumed(control, stamp)
+        assert audio.stat().st_mtime_ns > stamp
+        payload = read_export(worker.store, worker.source, sid, manifest.digest)
+        _restore(tmp_path, "speakr", payload)
+        assert (tmp_path / "restored" / remote_dmz.AUDIO).read_bytes() == cut
+
+
+def _restore(root, service, payload):
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as db:
+            target = Target(
+                name="Fixture",
+                plugin_name=service,
+                plugin_config_json=json.dumps({"lab": str(root / "restored")}),
+            )
+            db.add(target)
+            db.commit()
+            lab = RestoreService(db, lab_destination=target, artifact_root=root)
+            with pytest.raises(PermissionError):
+                lab.restore_remote(target.id + 1, service, payload)
+            with pytest.raises(PermissionError):
+                lab.restore_remote(target.id, "different", payload)
+            lab.restore_remote(target.id, service, payload)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("service", ["vaultwarden", "gitea", "speakr", "calcom"])
@@ -210,8 +283,8 @@ def test_detached_service_recovery(tmp_path, service):
     (tmp_path / "catalog.db").unlink()
     shutil.rmtree(tmp_path / "scratch")
     reopened = Store(tmp_path / "repo", key, store.repository_id, binary)
-    payload = recover(reopened, source, sid, manifest.digest)
-    fixture.verify(payload, service, tmp_path / "restored")
+    payload = read_export(reopened, source, sid, manifest.digest)
+    _restore(tmp_path, service, payload)
     print(service, len(payload), manifest.consistency, sid)
 
 
