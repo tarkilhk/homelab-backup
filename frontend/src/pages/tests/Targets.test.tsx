@@ -31,6 +31,7 @@ function renderPage({
   const request = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/v1/plugins/profiles') return listProfiles()
     if (url === '/api/v1/targets/' && !init?.method) return Response.json(targets)
+    if (url === '/api/v1/targets/1' && init?.method === 'DELETE') return new Response(null, { status: 204 })
     if (url.endsWith('/schedules')) return Response.json([])
     if (url.endsWith('/test')) return probe()
     if (init?.method === 'POST' || init?.method === 'PUT') return save()
@@ -77,6 +78,19 @@ describe('TargetsPage', () => {
       method: 'POST', body: JSON.stringify({ name: 'Invoices', profile_id: 'billing' }),
     })))
     expect(request.mock.calls.some(([url]) => url.endsWith('/schema'))).toBe(false)
+  })
+
+  it('explains how archiving affects future backups and keeps existing history', async () => {
+    const request = renderPage({ targets: [target] })
+    fireEvent.click(await screen.findByRole('button', { name: 'Archive target Invoices' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Archive target' })
+    expect(dialog).toHaveTextContent(/exclude.*Invoices.*future backups/i)
+    expect(dialog).toHaveTextContent(/keep.*backup.*run history/i)
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus()
+    fireEvent.click(screen.getByRole('button', { name: 'Archive target' }))
+    await waitFor(() => expect(request).toHaveBeenCalledWith('/api/v1/targets/1', expect.objectContaining({
+      method: 'DELETE',
+    })))
   })
 
   it('flags unbound targets and allows binding through Edit', async () => {

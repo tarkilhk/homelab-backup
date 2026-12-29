@@ -9,12 +9,13 @@ services:
     env_file:
       - .env
     environment:
+      HB_EXPECTED_TARGETS_FILE: /run/secrets/expected_targets
       HB_PROFILES_FILE: /run/secrets/profiles
       HB_PROXY_TOKEN_FILE: /run/secrets/proxy_token
       HB_METRICS_TOKEN_FILE: /run/secrets/metrics_token
       HB_PUBLIC_ORIGIN: ${HB_PUBLIC_ORIGIN:?required}
       HB_REPOSITORY_ID: ${HB_REPOSITORY_ID:?required}
-    secrets: [profiles, proxy_token, metrics_token]
+    secrets: [expected_targets, profiles, proxy_token, metrics_token]
     volumes:
       - type: bind
         source: ${HB_STORAGE_DIR:?required}
@@ -61,6 +62,8 @@ services:
 
 
 secrets:
+  expected_targets:
+    file: ${HB_EXPECTED_TARGETS_PATH:?required}
   profiles:
     file: ${HB_PROFILES_PATH:?required}
   proxy_token:

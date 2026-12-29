@@ -7,7 +7,7 @@ from app.models import Run as RunModel
 
 
 def test_scheduler_tick_runs_jobs_by_tag_and_skips_overlap(
-    client, db_session_override: Session, monkeypatch
+    inline_capture, client, db_session_override: Session, monkeypatch
 ) -> None:
     attempts = []
 
@@ -16,7 +16,7 @@ def test_scheduler_tick_runs_jobs_by_tag_and_skips_overlap(
             attempts.append(context.target_id)
             raise RuntimeError("Synthetic capture failure")
 
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _: LocalPlugin())
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _: LocalPlugin())
     monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *_: None)
 
     # Create two targets

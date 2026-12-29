@@ -280,8 +280,12 @@ class RestoreService:
                 source_identity = json.loads(source_tr.source_identity_json or "{}")
             except (TypeError, ValueError, json.JSONDecodeError):
                 source_identity = {}
-            if isinstance(source_identity, dict) and source_identity:
-                metadata["source_database_identity"] = source_identity
+            if isinstance(source_identity, dict):
+                # The source profile is catalog provenance, not part of the native
+                # database identity hashed by the plugin at capture time.
+                source_identity.pop("profile_id", None)
+                if source_identity:
+                    metadata["source_database_identity"] = source_identity
         if artifact_bytes:
             metadata["artifact_bytes"] = artifact_bytes
         if artifact_sha256:

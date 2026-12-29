@@ -888,7 +888,7 @@ def test_target_service_persists_only_exact_flat_configuration(
     )
 
     assert target.plugin_name == "invoiceninja"
-    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
+    assert json.loads(target.plugin_config_json) == {"profile_id": "test"}
 
     invalid_target_configs = (
         {**exact_config, "legacy_url": "http://legacy.invalid"},
@@ -2748,6 +2748,7 @@ async def test_restore_marker_poll_cancellation_propagates_without_deleting_arti
 
 
 def test_scheduler_records_invoice_ninja_source_origin_without_token(
+    inline_capture,
     db_session: Session,
     approved_profile,
     tmp_path: Path,
@@ -2789,7 +2790,7 @@ def test_scheduler_records_invoice_ninja_source_origin_without_token(
         return {"artifact_path": str(artifact)}
 
     monkeypatch.setattr(plugin, "backup", local_backup)
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _name: plugin)
 
     result = _perform_target_run(
         db_session,
@@ -2801,7 +2802,8 @@ def test_scheduler_records_invoice_ninja_source_origin_without_token(
     assert result["status"] == "success"
     target_run = db_session.query(TargetRun).one()
     assert json.loads(target_run.source_identity_json or "{}") == {
-        "base_url": "https://invoice-source.local:443"
+        "profile_id": "test",
+        "base_url": "https://invoice-source.local:443",
     }
     audit = "\n".join(
         filter(None, (target_run.message, target_run.logs_text, target_run.source_identity_json))

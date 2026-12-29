@@ -341,7 +341,7 @@ def test_postgresql_target_persistence_enforces_the_runtime_contract(
         name="PostgreSQL exact source",
         profile_id=approved_profile("postgresql", source),
     )
-    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
+    assert json.loads(target.plugin_config_json) == {"profile_id": "test"}
 
     invalid_configs = (
         {key: value for key, value in source.items() if key != "mode"},

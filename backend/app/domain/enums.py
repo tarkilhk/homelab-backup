@@ -33,6 +33,7 @@ class ProtectionGapReason(str, Enum):
     NOT_SCHEDULED = "not_scheduled"
     NEVER_SUCCEEDED = "never_succeeded"
     SCHEDULED_BACKUP_MISSING = "scheduled_backup_missing"
+    EVIDENCE_UNAVAILABLE = "evidence_unavailable"
 
 
 class MaintenanceJobType(str, Enum):

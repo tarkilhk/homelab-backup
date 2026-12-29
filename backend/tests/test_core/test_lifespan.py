@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Generator
 
 import pytest
@@ -43,10 +44,19 @@ async def test_application_lifespan_initializes_and_stops_scheduler(
         ),
     )
 
+    async def observe():
+        events.append("observe")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("stop.observer")
+
+    monkeypatch.setattr(main_module, "observe_storage", observe, raising=False)
     previous_overrides = dict(main_module.app.dependency_overrides)
     main_module.app.dependency_overrides[get_session] = override_session
     try:
         async with main_module.lifespan(main_module.app):
+            await asyncio.sleep(0)
             assert events == [
                 "logging",
                 "db.init",
@@ -54,9 +64,10 @@ async def test_application_lifespan_initializes_and_stops_scheduler(
                 "jobs.schedule",
                 "session.close",
                 "scheduler.start",
+                "observe",
             ]
     finally:
         main_module.app.dependency_overrides.clear()
         main_module.app.dependency_overrides.update(previous_overrides)
 
-    assert events[-1] == "scheduler.shutdown"
+    assert events[-2:] == ["stop.observer", "scheduler.shutdown"]

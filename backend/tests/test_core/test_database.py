@@ -19,7 +19,6 @@ from app.core.db import (
     DEFAULT_DB_FILENAME,
     _build_sqlite_url,
     _ensure_dir,
-    _resolve_sql_echo,
     bootstrap_db,
     get_engine,
     get_session,
@@ -116,23 +115,11 @@ def test_build_sqlite_url_creates_valid_url(temp_db_dir):
     assert url.endswith(f"/{DEFAULT_DB_FILENAME}")
 
 
-def test_resolve_sql_echo_defaults_to_false():
-    """Test that _resolve_sql_echo defaults to False when not set."""
-    # Clear any existing environment variable
-    with patch.dict(os.environ, {}, clear=True):
-        result = _resolve_sql_echo()
-        assert result is False
-
-
-def test_resolve_sql_echo_reads_environment_variable():
-    """Test that _resolve_sql_echo reads LOG_SQL_ECHO environment variable."""
-    with patch.dict(os.environ, {"LOG_SQL_ECHO": "true"}):
-        result = _resolve_sql_echo()
-        assert result is True
-
-    with patch.dict(os.environ, {"LOG_SQL_ECHO": "false"}):
-        result = _resolve_sql_echo()
-        assert result is False
+def test_database_never_echoes_private_parameters(mock_db_dir, monkeypatch):
+    monkeypatch.setenv("LOG_SQL_ECHO", "debug")
+    engine = get_engine()
+    assert not engine.echo
+    assert engine.hide_parameters
 
 
 def test_get_engine_creates_engine_successfully(mock_db_dir):

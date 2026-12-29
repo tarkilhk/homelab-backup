@@ -4,7 +4,7 @@ import logging
 import queue
 import threading
 import time as _time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -23,10 +23,6 @@ from app.schemas import UpcomingJob
 from app.schemas.settings import normalize_retention_policy_json
 
 
-class JobDeletionConflictError(RuntimeError):
-    """Raised when deleting a job is refused because linked run history exists."""
-
-
 class JobService:
     """Business logic for Jobs.
 
@@ -38,23 +34,14 @@ class JobService:
 
     # CRUD
     def list(self) -> List[JobModel]:
-        """List jobs excluding internal archive sentinels.
-
-        We identify archive sentinels as jobs we create during deletion to keep
-        historical runs: enabled == False, cron == "0 0 1 1 *", and name in
-        {"N/A"}.
-        """
-        q = self.db.query(JobModel).filter(
-            ~(
-                JobModel.enabled.is_(False)
-                & (JobModel.schedule_cron == "0 0 1 1 *")
-                & (JobModel.name.in_(["N/A"]))
-            )
-        )
-        return list(q.all())
+        """List active (non-archived) jobs."""
+        return list(self.db.query(JobModel).filter(JobModel.archived_at.is_(None)).all())
 
     def get(self, job_id: int) -> Optional[JobModel]:
-        return self.db.get(JobModel, job_id)
+        job = self.db.get(JobModel, job_id)
+        if job is None or job.archived_at is not None:
+            return None
+        return job
 
     def create(
         self,
@@ -95,7 +82,7 @@ class JobService:
         return job
 
     def update(self, job_id: int, **fields: object) -> JobModel:
-        job = self.db.get(JobModel, job_id)
+        job = self.get(job_id)
         if job is None:
             raise KeyError("job_not_found")
         # Field validations
@@ -136,36 +123,34 @@ class JobService:
         return job
 
     def delete(self, job_id: int) -> None:
-        job = self.db.get(JobModel, job_id)
+        job = self.get(job_id)
         if job is None:
             raise KeyError("job_not_found")
-        has_history = (
-            self.db.query(RunModel.id).filter(RunModel.job_id == job.id).first() is not None
-        )
-        if has_history:
-            raise JobDeletionConflictError(
-                "Cannot delete job with linked run history; job deletion with history is "
-                "temporarily disabled to preserve backup history"
-            )
 
-        deleted_job_id = int(job.id)
-        self.db.delete(job)
+        archived_job_id = int(job.id)
+        job.enabled = False
+        job.archived_at = datetime.now(timezone.utc)
+        self.db.add(job)
         self.db.commit()
 
-        # Remove from scheduler after deletion is committed
+        # Remove from scheduler after archival is committed
         try:
             from app.core.scheduler import remove_job
 
-            remove_job(deleted_job_id)
+            remove_job(archived_job_id)
         except Exception:
-            # Log but don't fail the delete if scheduler update fails
+            # Log but don't fail the archive if scheduler update fails
             pass
 
     # Domain logic
     def upcoming(self, *, limit: int = 10, tz_name: str = "Asia/Singapore") -> List[UpcomingJob]:
         tz = ZoneInfo(tz_name)
         now = datetime.now(tz)
-        rows = self.db.query(JobModel).filter(JobModel.enabled.is_(True)).all()
+        rows = (
+            self.db.query(JobModel)
+            .filter(JobModel.enabled.is_(True), JobModel.archived_at.is_(None))
+            .all()
+        )
         results: list[UpcomingJob] = []
         for job in rows:
             try:
@@ -187,7 +172,7 @@ class JobService:
 
     def run_now(self, job_id: int, *, triggered_by: str = "manual_api") -> RunModel:
         # Execute via scheduler path to ensure plugin behavior and failure handling are consistent.
-        job = self.db.get(JobModel, job_id)
+        job = self.get(job_id)
         if job is None:
             raise ValueError("Job not found")
         from app.core.scheduler import trigger_job_async
@@ -210,11 +195,11 @@ def _get_job_lock(job_id: int) -> threading.Lock:
 
 
 def resolve_tag_to_targets(db: Session, tag_id: int) -> List[TargetModel]:
-    """Return distinct targets that currently have the given tag via any origin."""
+    """Return distinct active targets that currently have the given tag via any origin."""
     q = (
         db.query(TargetModel)
         .join(TargetTagModel, TargetTagModel.target_id == TargetModel.id)
-        .filter(TargetTagModel.tag_id == tag_id)
+        .filter(TargetTagModel.tag_id == tag_id, TargetModel.archived_at.is_(None))
     )
     seen: set[int] = set()
     result: list[TargetModel] = []

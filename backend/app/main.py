@@ -1,5 +1,6 @@
 """Main FastAPI application for homelab backup system."""
 
+import asyncio
 import base64
 import logging
 from contextlib import asynccontextmanager
@@ -19,6 +20,12 @@ from app.core.db import bootstrap_db, get_engine, get_session, init_db
 from app.core.logging import setup_logging
 from app.core.profiles import ProfileError
 from app.core.scheduler import get_scheduler, schedule_jobs_on_startup
+
+
+async def observe_storage() -> None:
+    from app.services.storage import run_observer
+
+    await run_observer()
 
 
 @asynccontextmanager
@@ -54,11 +61,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     scheduler.start()
     logger.info("APScheduler started with Asia/Singapore timezone and jobs scheduled")
 
-    yield
-
-    # Shutdown
-    scheduler.shutdown()
-    logger.info("APScheduler shutdown")
+    observer = asyncio.create_task(observe_storage(), name="storage-observer")
+    try:
+        yield
+    finally:
+        observer.cancel()
+        await asyncio.gather(observer, return_exceptions=True)
+        scheduler.shutdown()
+        logger.info("APScheduler shutdown")
 
 
 app = FastAPI(

@@ -18,10 +18,9 @@ def db(approved_profile):
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     # Ensure models are imported
     import app.models  # noqa: F401
+
     Base.metadata.create_all(bind=engine)
     try:
         yield TestingSessionLocal()
     finally:
         Base.metadata.drop_all(bind=engine)
-
-

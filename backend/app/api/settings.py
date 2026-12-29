@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session
@@ -13,6 +14,7 @@ from app.models import Settings as SettingsModel
 from app.schemas import Settings, SettingsUpdate
 from app.services import RetentionService
 from app.services.maintenance import MaintenanceService
+from app.services.retention import StalePreview
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -61,7 +63,7 @@ def preview_retention(
 ) -> dict:
     """Preview what retention would delete for one pair or globally.
 
-    Returns counts and paths without actually deleting anything (dry run).
+    Return candidate IDs, sizes and reasons without changing any file.
     """
     if (job_id is None) != (target_id is None):
         raise HTTPException(
@@ -75,63 +77,58 @@ def preview_retention(
     return svc.preview(job_id, target_id)
 
 
+class CleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    preview_id: str = Field(min_length=1, max_length=64)
+
+
 @router.post("/retention/run")
 def run_retention_cleanup(
+    request: CleanupRequest,
     job_id: int | None = None,
     target_id: int | None = None,
-    confirmed: bool = False,
     db: Session = Depends(get_session),
 ) -> dict:
-    """Manually trigger retention cleanup.
-
-    If job_id and target_id are provided, cleans up only that pair (legacy behavior).
-    Otherwise, runs cleanup for all job/target pairs and creates a MaintenanceRun record.
-    """
-    if not confirmed:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Retention cleanup requires confirmed=true after reviewing a preview",
-        )
+    """Redeem a single short-lived decision after checking current evidence."""
     if (job_id is None) != (target_id is None):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="job_id and target_id must be provided together",
-        )
-
-    if job_id is not None and target_id is not None:
-        # Legacy behavior: specific job/target pair
-        svc = RetentionService(db)
-        return svc.apply_for_job_target(job_id, target_id)
-    else:
-        # New behavior: all pairs, tracked via MaintenanceRun
-        maintenance_svc = MaintenanceService(db)
-        retention_svc = RetentionService(db)
-
-        # Lookup the hidden manual retention job
-        job = maintenance_svc.get_job_by_key("retention_cleanup_manual")
+        raise HTTPException(status_code=422, detail="Supply both job and target")
+    job = MaintenanceService(db).get_job_by_key("retention_cleanup_manual")
+    svc = RetentionService(db)
+    started = datetime.now(timezone.utc)
+    try:
         if job is None:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Maintenance job 'retention_cleanup_manual' not found. Please run migrations.",
-            )
-
-        result = retention_svc.apply_all()
-        now = datetime.now(timezone.utc)
-        db.add(
-            MaintenanceRunModel(
-                maintenance_job_id=job.id,
-                started_at=now,
-                finished_at=now,
-                status=RunStatus.SKIPPED.value,
-                message=result["suspension_reason"],
-                result_json=json.dumps(
-                    {
-                        "deleted_count": 0,
-                        "targets_processed": 0,
-                        "suspension_reason": result["suspension_reason"],
-                    }
-                ),
-            )
+            # Never remove a file if the ledger cannot record this operation.
+            raise HTTPException(status_code=503, detail="Missing manual cleanup job")
+        if job_id is None or target_id is None:
+            result = svc.apply_all(preview_id=request.preview_id)
+        else:
+            result = svc.apply_for_job_target(job_id, target_id, preview_id=request.preview_id)
+    except StalePreview:
+        raise HTTPException(
+            status_code=409, detail="Preview expired or changed. Review again."
+        ) from None
+    state = (
+        RunStatus.FAILED
+        if result["failed_count"]
+        else (RunStatus.SKIPPED if result["suspension_reason"] else RunStatus.SUCCESS)
+    )
+    db.add(
+        MaintenanceRunModel(
+            maintenance_job_id=job.id,
+            started_at=started,
+            finished_at=datetime.now(timezone.utc),
+            status=state.value,
+            message=result["suspension_reason"],
+            result_json=json.dumps(
+                {
+                    "targets_processed": result["targets_processed"],
+                    "deleted_count": result["delete_count"],
+                    "kept_count": result["keep_count"],
+                    "failed_count": result["failed_count"],
+                    "suspension_reason": result["suspension_reason"],
+                }
+            ),
         )
-        db.commit()
-        return result
+    )
+    db.commit()
+    return result

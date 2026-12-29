@@ -1,85 +1,41 @@
+# Homelab Backup console
+
+The React application sends same-origin requests through the
+[API client](src/api/client.ts). Production Nginx uses
+[`auth_request`](nginx.conf) to verify each UI and API request. It requires
+`HB_SESSION_URL` and `BACKEND_ORIGIN` at startup. See the
+[access contract](../docs/ACCESS.md) for the TLS ingress, login service,
+cookies, proxy-only headers and private API network.
+
+## Local tests
+
+From `frontend/` install the locked dependencies with Node 22 and run the
+focused Vitest suites against synthetic responses.
+
+```sh
+npm ci
+npm test -- --run src/api/client.test.ts src/components/SessionBoundary.test.tsx src/pages/tests/Targets.test.tsx
+```
+
+Use `npm run lint` and `npm run build` for the frontend gates. The Vite
+development server does not provide the production authentication boundary.
+Never put a channel token, service credentials or profile file in a Vite
+variable, browser storage or frontend test fixture.
+
+## Operator behavior
+
+- Targets lists approved source profiles by ID and plugin name. **Test
+  connection** probes the selected profile. A target with no valid binding
+  displays **Unbound** and requires an approved profile before capture.
+- The client reads the current `__Host-hb-csrf` cookie for each unsafe
+  request. A 403 leaves the session intact. A 401 cancels requests and
+  clears the query cache. Check Runs after login before repeating a write.
+- Runs displays history. Recovery drills run only in the backend test lab.
+- Destructive confirmation starts on Cancel. Enter activates the focused
+  control.
+
 ## Theming
 
-This UI uses CSS variables mapped to Tailwind tokens. Dark theme is defaulted via `data-theme="dark"` when system prefers dark.
-
-- Tokens are defined in `src/styles/theme.css`:
-  - `--bg, --card, --muted, --muted-foreground, --foreground, --border, --ring`
-  - `--accent, --accent-foreground, --accent-soft`
-
-Tailwind v4 reads these via `@theme` in `src/index.css` so utilities like `bg-background`, `text-foreground`, `border-border`, and `text-[hsl(var(--accent))]` work.
-
-### Changing the accent
-
-Use the Settings → Accent color selector. It writes a hex string to localStorage and updates `--accent` at runtime.
-
-Programmatically, you can call `applyAccent('#14b8a6')` from `src/lib/theme.ts`.
-
-# React + TypeScript + Vite
-
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
-
-Currently, two official plugins are available:
-
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
-
-```js
-export default tseslint.config([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      ...tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      ...tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      ...tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
-
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
-
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
-
-export default tseslint.config([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
-```
+Tailwind utilities use CSS tokens from [theme.css](src/styles/theme.css)
+via [index.css](src/index.css). The accent selector saves the chosen color
+locally. Use [the theme helper](src/lib/theme.ts) for programmatic changes.

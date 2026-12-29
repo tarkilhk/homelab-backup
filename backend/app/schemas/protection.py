@@ -44,3 +44,6 @@ class TargetProtectionSummary(BaseModel):
     next_run_at: datetime | None
     consecutive_failures: int = Field(ge=0)
     gap_reason: ProtectionGapReason | None
+    evidence_status: str = "never_observed"
+    observed_at: datetime | None = None
+    next_action: str | None = None

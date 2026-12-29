@@ -180,6 +180,7 @@ logs/
 
 # Docker
 .dockerignore
+!backend/.dockerignore
 
 # Backup files
 *.bak

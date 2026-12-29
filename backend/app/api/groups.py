@@ -70,10 +70,16 @@ def delete_group(group_id: int, db: Session = Depends(get_session)) -> Response:
     try:
         ok = svc.delete(group_id)
     except IntegrityError:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Group is in use") from None
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Group is in use"
+        ) from None
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _active_targets(group: GroupModel) -> list[TargetModel]:
+    return [t for t in group.targets if t.archived_at is None]
 
 
 @router.get("/{group_id}/targets", response_model=GroupWithTargets)
@@ -82,14 +88,14 @@ def get_group_targets(group_id: int, db: Session = Depends(get_session)) -> dict
     g = svc.get(group_id)
     if g is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
-    # Eager load targets via relationship
+    # Eager load active targets via relationship
     return {
         "id": g.id,
         "name": g.name,
         "description": g.description,
         "created_at": g.created_at,
         "updated_at": g.updated_at,
-        "targets": list(g.targets),
+        "targets": _active_targets(g),
     }
 
 
@@ -100,7 +106,9 @@ def add_targets_to_group(
     svc = GroupService(db)
     try:
         svc.add_targets(group_id, payload.target_ids)
-    except KeyError:
+    except KeyError as exc:
+        if str(exc).strip("'") == "target_not_found":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     g = svc.get(group_id)
     assert g is not None
@@ -110,7 +118,7 @@ def add_targets_to_group(
         "description": g.description,
         "created_at": g.created_at,
         "updated_at": g.updated_at,
-        "targets": list(g.targets),
+        "targets": _active_targets(g),
     }
 
 
@@ -119,7 +127,12 @@ def remove_targets_from_group(
     group_id: int, payload: RemoveTargetsFromGroup, db: Session = Depends(get_session)
 ) -> dict:
     svc = GroupService(db)
-    svc.remove_targets(group_id, payload.target_ids)
+    try:
+        svc.remove_targets(group_id, payload.target_ids)
+    except KeyError as exc:
+        if str(exc).strip("'") == "target_not_found":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
+        raise
     g = svc.get(group_id)
     if g is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
@@ -129,7 +142,7 @@ def remove_targets_from_group(
         "description": g.description,
         "created_at": g.created_at,
         "updated_at": g.updated_at,
-        "targets": list(g.targets),
+        "targets": _active_targets(g),
     }
 
 

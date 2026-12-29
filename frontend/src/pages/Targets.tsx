@@ -2,7 +2,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { api, type Target, type TargetCreate, type TargetTagWithOrigin } from '../api/client'
 import { useEffect, useState } from 'react'
 import { Button } from '../components/ui/button'
-import { Trash2, Pencil, Calendar, Check, X, Plus, Tag as TagIcon } from 'lucide-react'
+import { Archive, Pencil, Calendar, Check, X, Plus, Tag as TagIcon } from 'lucide-react'
 import { formatLocalDateTime } from '../lib/dates'
 import AppCard from '../components/ui/AppCard'
 import IconButton from '../components/IconButton'
@@ -129,13 +129,12 @@ export default function TargetsPage() {
   })
   const [editor, setEditor] = useState<Target | 'new' | null>(null)
 
-  const deleteMut = useMutation({
+  const archiveMut = useMutation({
     mutationFn: (id: number) => api.deleteTarget(id),
-    onError: (error) => toast.error(getErrorStatus(error) === 409
-      ? 'This target has backup history and cannot be deleted.'
-      : 'Could not delete the target. Check your access and try again.'),
+    onError: () => toast.error('Could not archive the target. Refresh the target list and check your access.'),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['targets'] })
+      qc.invalidateQueries({ queryKey: ['protection'] })
     },
   })
 
@@ -334,20 +333,21 @@ export default function TargetsPage() {
                         <Calendar className="h-4 w-4" />
                       </Link>
                       <button
-                        aria-label="Delete"
+                        aria-label={`Archive target ${t.name}`}
+                        title="Archive target"
                         className="p-2 rounded hover:bg-muted"
                         onClick={async () => {
                           const ok = await confirm({
-                            title: 'Delete target',
-                            description: `Delete target "${t.name}"? This cannot be undone.`,
-                            confirmText: 'Delete target',
+                            title: 'Archive target',
+                            description: `Exclude “${t.name}” from future backups and remove it from active targets? Archiving keeps existing backups and run history.`,
+                            confirmText: 'Archive target',
                             cancelText: 'Cancel',
                             variant: 'danger',
                           })
-                          if (ok) deleteMut.mutate(t.id)
+                          if (ok) archiveMut.mutate(t.id)
                         }}
                       >
-                        <Trash2 className="h-4 w-4 text-red-600" />
+                        <Archive className="h-4 w-4" />
                       </button>
                     </div>
                   </td>

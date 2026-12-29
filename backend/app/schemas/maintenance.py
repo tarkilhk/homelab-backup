@@ -110,7 +110,7 @@ class MaintenanceRun(BaseModel):
                         and type(v) is int
                     },
                     suspension_reason=(
-                        "Automatic and manual cleanup are suspended for safety. Storage use will grow."
+                        "Cleanup suspended. Check storage mount and repository identity."
                         if result_dict.get("suspension_reason")
                         else None
                     ),

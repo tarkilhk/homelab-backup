@@ -335,6 +335,7 @@ def test_restore_stages_verified_artifact_and_supplies_source_database_identity(
         sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
         source_identity_json=json.dumps(
             {
+                "profile_id": "source-0",
                 "host": "source-db.internal",
                 "port": 5432,
                 "database": "source_database",

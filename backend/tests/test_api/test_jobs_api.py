@@ -38,7 +38,9 @@ def wait_for_run_completion(
     raise AssertionError(f"Run {run_id} did not complete. Last payload={last_payload}")
 
 
-def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_jobs_crud_and_run_now(
+    inline_capture, tmp_path, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Provide a minimal success plugin so the run-now path can complete
     class _SuccessPlugin(BackupPlugin):
         async def validate_config(self, config: Dict[str, Any]) -> bool:  # noqa: ARG002
@@ -49,7 +51,7 @@ def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPat
 
         async def backup(self, context: BackupContext) -> Dict[str, Any]:  # noqa: ARG002
             with tempfile.NamedTemporaryFile(
-                prefix="backup-test-", suffix=".txt", delete=False
+                dir=tmp_path, prefix="backup-test-", suffix=".txt", delete=False
             ) as artifact:
                 artifact.write(b"test backup")
                 path = artifact.name
@@ -62,9 +64,7 @@ def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPat
         async def get_status(self, context: BackupContext) -> Dict[str, Any]:  # noqa: ARG002
             return {"ok": True}
 
-    import app.core.scheduler as sched
-
-    monkeypatch.setattr(sched, "get_plugin", lambda name: _SuccessPlugin(name))
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: _SuccessPlugin(name))
     # Need a target first (auto-tag should be created for target name)
     target_payload = {
         "name": "Test Service",
@@ -129,25 +129,29 @@ def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPat
     assert r.status_code == 200
     assert r.json()["id"] == run_id
 
-    # Deleting a job with linked run history must be temporarily refused (409)
+    # Deleting a job with linked run history archives it (204) while preserving history
     r = client.delete(f"/api/v1/jobs/{job_id}")
-    assert r.status_code == 409
-    assert r.json()["detail"]
+    assert r.status_code == 204
 
-    # Job, run ownership, and target schedule ownership remain intact
-    r = client.get(f"/api/v1/jobs/{job_id}")
-    assert r.status_code == 200
-    assert r.json()["enabled"] is True
+    # Job is hidden from active endpoints and rejects further operations
+    assert client.get(f"/api/v1/jobs/{job_id}").status_code == 404
+    assert all(item["id"] != job_id for item in client.get("/api/v1/jobs/").json())
+    assert client.put(f"/api/v1/jobs/{job_id}", json={"name": "Archived Edit"}).status_code == 404
+    assert client.delete(f"/api/v1/jobs/{job_id}").status_code == 404
+    assert client.post(f"/api/v1/jobs/{job_id}/run").status_code == 404
 
+    # Historical run ownership and display fields remain intact
     r = client.get(f"/api/v1/runs/{run_id}")
     assert r.status_code == 200
     assert r.json()["job_id"] == job_id
+    assert r.json()["display_job_name"] == "Nightly Backup"
 
+    # Archived job is no longer an active schedule on the target
     r = client.get(f"/api/v1/targets/{target_id}/schedules")
     assert r.status_code == 200
-    assert r.json() == ["Nightly Backup"]
+    assert r.json() == []
 
-    # Deleting a job without history still succeeds (204)
+    # Deleting a job without history also archives it (204)
     r = client.post(
         "/api/v1/jobs/",
         json={
@@ -163,12 +167,14 @@ def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPat
     r = client.delete(f"/api/v1/jobs/{clean_job_id}")
     assert r.status_code == 204
 
-    # 404 after delete
+    # 404 after archive
     r = client.get(f"/api/v1/jobs/{clean_job_id}")
     assert r.status_code == 404
 
 
-def test_failure_triggers_email_notifier(client: TestClient, monkeypatch: object) -> None:
+def test_failure_triggers_email_notifier(
+    inline_capture, client: TestClient, monkeypatch: object
+) -> None:
     # Create target and job
     r = client.post(
         "/api/v1/targets/",
@@ -204,7 +210,7 @@ def test_failure_triggers_email_notifier(client: TestClient, monkeypatch: object
 
     import app.core.scheduler as sched
 
-    monkeypatch.setattr(sched, "get_plugin", lambda name: _FailingPlugin(name))
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: _FailingPlugin(name))
 
     sent = {"called": 0}
 
@@ -292,49 +298,62 @@ def test_delete_job_safeguards_with_and_without_history(
     db_session_override.commit()
     db_session_override.refresh(target_run)
 
-    # Deleting job WITH history returns 409 and preserves DB + scheduler ownership
+    # Deleting job WITH history archives it (204), removes from scheduler, and preserves history
     r = client.delete(f"/api/v1/jobs/{job_with_history_id}")
-    assert r.status_code == 409
-    assert "history" in r.json()["detail"].lower()
-    assert removed_job_ids == []
+    assert r.status_code == 204
+    assert removed_job_ids == [job_with_history_id]
 
-    r = client.get(f"/api/v1/jobs/{job_with_history_id}")
-    assert r.status_code == 200
-    assert r.json()["enabled"] is True
+    assert client.get(f"/api/v1/jobs/{job_with_history_id}").status_code == 404
+    assert all(item["id"] != job_with_history_id for item in client.get("/api/v1/jobs/").json())
+    assert (
+        client.put(f"/api/v1/jobs/{job_with_history_id}", json={"enabled": True}).status_code == 404
+    )
+    assert client.post(f"/api/v1/jobs/{job_with_history_id}/run").status_code == 404
+    assert client.delete(f"/api/v1/jobs/{job_with_history_id}").status_code == 404
+
+    persisted_with_history = db_session_override.get(JobModel, job_with_history_id)
+    assert persisted_with_history is not None
+    assert persisted_with_history.archived_at is not None
+    assert persisted_with_history.enabled is False
 
     r = client.get(f"/api/v1/runs/{run.id}")
     assert r.status_code == 200
     assert r.json()["job_id"] == job_with_history_id
+    assert any(
+        tr["id"] == target_run.id and tr["target_id"] == target_id for tr in r.json()["target_runs"]
+    )
 
     r = client.get(f"/api/v1/targets/{target_id}/schedules")
     assert r.status_code == 200
-    assert r.json() == ["Job With History", "Job Without History"]
+    assert r.json() == ["Job Without History"]
 
     r = client.get("/api/v1/jobs/upcoming")
     assert r.status_code == 200
-    assert any(item["job_id"] == job_with_history_id for item in r.json())
+    upcoming_ids = [item["job_id"] for item in r.json()]
+    assert job_with_history_id not in upcoming_ids
+    assert job_without_history_id in upcoming_ids
 
     # No archive sentinel tag/job created
-    assert (
-        db_session_override.query(TagModel).filter(TagModel.slug == "archived").first() is None
-    )
+    assert db_session_override.query(TagModel).filter(TagModel.slug == "archived").first() is None
     assert db_session_override.query(JobModel).filter(JobModel.name == "N/A").first() is None
 
-    # Deleting job WITHOUT history succeeds (204), removes from scheduler, creates no sentinel
+    # Deleting job WITHOUT history also archives (204), removes from scheduler, creates no sentinel
     r = client.delete(f"/api/v1/jobs/{job_without_history_id}")
     assert r.status_code == 204
-    assert removed_job_ids == [job_without_history_id]
+    assert removed_job_ids == [job_with_history_id, job_without_history_id]
 
     r = client.get(f"/api/v1/jobs/{job_without_history_id}")
     assert r.status_code == 404
+    persisted_without_history = db_session_override.get(JobModel, job_without_history_id)
+    assert persisted_without_history is not None
+    assert persisted_without_history.archived_at is not None
+    assert persisted_without_history.enabled is False
 
     r = client.get(f"/api/v1/targets/{target_id}/schedules")
     assert r.status_code == 200
-    assert r.json() == ["Job With History"]
+    assert r.json() == []
 
-    assert (
-        db_session_override.query(TagModel).filter(TagModel.slug == "archived").first() is None
-    )
+    assert db_session_override.query(TagModel).filter(TagModel.slug == "archived").first() is None
     assert db_session_override.query(JobModel).filter(JobModel.name == "N/A").first() is None
 
     # Deleting unknown job still returns 404

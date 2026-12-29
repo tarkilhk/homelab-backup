@@ -112,3 +112,19 @@ def test_sidecar_log_excludes_writer_error(
             str(artifact), plugin, BackupContext(job_id="1", target_id="1", config={})
         )
     _assert_private(caplog)
+
+
+@pytest.mark.asyncio
+async def test_observer_failures_do_not_log_private_payloads(monkeypatch, caplog):
+    from app.services import storage
+
+    async def failed_observation(**kwargs):
+        raise RuntimeError(_MARKER)
+
+    def failed_write(*args, **kwargs):
+        raise OSError(_MARKER)
+
+    monkeypatch.setattr(storage, "observe_once", failed_observation)
+    monkeypatch.setattr(storage, "save_observation", failed_write)
+    await storage.run_observer(max_iterations=1)
+    _assert_private(caplog)

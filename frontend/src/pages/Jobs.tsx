@@ -6,7 +6,7 @@ import { formatLocalDateTime } from '../lib/dates'
 import { Button } from '../components/ui/button'
 import { useConfirm } from '../components/confirm-context'
 import {
-  Trash2,
+  Archive,
   Pencil,
   Play,
   Check,
@@ -140,7 +140,7 @@ export default function JobsPage() {
   // sparkles button. When false, we never modify a non-empty name.
   const [nameSuggested, setNameSuggested] = useState<boolean>(false)
 
-  // Edit/Delete state (edit happens via the top form)
+  // Edit/Archive state (edit happens via the top form)
   const [editingId, setEditingId] = useState<number | null>(null)
   // Controls visibility of the create/edit card; hidden by default
   const [showEditor, setShowEditor] = useState<boolean>(false)
@@ -339,10 +339,11 @@ export default function JobsPage() {
     },
   })
 
-  const deleteMut = useMutation({
+  const archiveMut = useMutation({
     mutationFn: (id: number) => api.deleteJob(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['jobs'] })
+      qc.invalidateQueries({ queryKey: ['protection'] })
     },
   })
 
@@ -918,20 +919,21 @@ export default function JobsPage() {
                           </span>
                         </button>
                         <button
-                          aria-label="Delete"
+                          aria-label={`Archive job ${j.name}`}
+                          title="Archive job"
                           className="p-2 rounded hover:bg-muted cursor-pointer"
                           onClick={async () => {
                             const ok = await confirm({
-                              title: 'Delete job',
-                              description: `Delete job "${j.name}"? This cannot be undone.`,
-                              confirmText: 'Delete job',
+                              title: 'Archive job',
+                              description: `Stop the schedule for “${j.name}” and remove it from active jobs? Archiving keeps existing backups and run history.`,
+                              confirmText: 'Archive job',
                               cancelText: 'Cancel',
                               variant: 'danger',
                             })
-                            if (ok) deleteMut.mutate(j.id)
+                            if (ok) archiveMut.mutate(j.id)
                           }}
                         >
-                          <Trash2 className="h-4 w-4 text-red-600" />
+                          <Archive className="h-4 w-4" />
                         </button>
                       </div>
                     </td>

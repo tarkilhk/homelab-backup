@@ -328,11 +328,13 @@ def test_calcom_public_test_api_and_target_persistence_use_the_exact_contract(
         name="Cal.com source",
         profile_id=approved_profile("calcom", config),
     )
-    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
+    assert json.loads(target.plugin_config_json) == {"profile_id": "test"}
     with pytest.raises(ValueError, match="plugin schema"):
         service.create(
             name="Cal.com legacy source",
-            profile_id=approved_profile("calcom", {"database_url": "postgresql://legacy.invalid/calendso"}),
+            profile_id=approved_profile(
+                "calcom", {"database_url": "postgresql://legacy.invalid/calendso"}
+            ),
         )
 
 
@@ -902,6 +904,7 @@ async def test_calcom_backup_bounds_repeated_drift_timeout_and_cancellation(
 
 
 def test_calcom_scheduled_backup_records_private_artifact_and_source_provenance(
+    inline_capture,
     db_session: Session,
     approved_profile,
     tmp_path: Path,
@@ -983,7 +986,7 @@ def test_calcom_scheduled_backup_records_private_artifact_and_source_provenance(
         "app.plugins.calcom.plugin.postgresql_catalog_sha256",
         lambda _identity: _EXACT_CATALOG_SHA256,
     )
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _name: plugin)
 
     tag = Tag(display_name="Cal.com scheduled recovery")
     db_session.add(tag)
@@ -1015,6 +1018,7 @@ def test_calcom_scheduled_backup_records_private_artifact_and_source_provenance(
     assert target_run.artifact_bytes and target_run.artifact_bytes > 0
     assert target_run.sha256 and len(target_run.sha256) == 64
     assert json.loads(target_run.source_identity_json or "{}") == {
+        "profile_id": "test",
         "database": "calendso",
         "host": "calcom-postgres.internal",
         "port": 5432,

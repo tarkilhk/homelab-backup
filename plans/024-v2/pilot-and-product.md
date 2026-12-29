@@ -51,8 +51,8 @@ identities. All examples describe proposed behavior.
 
 ### M2.2 · Implement the composite and restore together
 
-- [ ] The 0.4.4 [generic drill](../../backend/scripts/plugin_drill.py) makes
-  two backups but restores only the last one. In v2 independently verify
+- [ ] The retired 0.4.4 generic drill made two backups and restored only
+  the last one. In v2 independently verify
   both captures against original fixture bytes and totals held outside
   both repositories. Bind one receipt to each fresh destination and restored
   capture. Fail the combined result if the first restore is skipped, even

@@ -4,13 +4,71 @@ import { STORAGE_KEYS, type ThemeMode, applyAccent, applyTheme, getStoredAccent,
 import { HexColorPicker } from 'react-colorful'
 import AppCard from '../components/ui/AppCard'
 import { cn } from '../lib/cn'
-import { api, type RetentionPolicy, type RetentionRule } from '../api/client'
+import { api, type RetentionDecision, type RetentionPolicy, type RetentionPreviewResult, type RetentionRule } from '../api/client'
 import { Button } from '../components/ui/button'
 import { toast } from 'sonner'
-import { Palette, Archive, TriangleAlert } from 'lucide-react'
+import { Palette, Archive, TriangleAlert, ShieldCheck, Eye, Trash2 } from 'lucide-react'
+import { useConfirm } from '../components/confirm-context'
+import { formatLocalDateTime } from '../lib/dates'
+import { getErrorMessage, getErrorStatus } from '../lib/errors'
+
+function normalizePolicyJson(value: string | null | undefined): string | null {
+  if (!value) return null
+  try {
+    return JSON.stringify(JSON.parse(value))
+  } catch {
+    return value
+  }
+}
+
+function formatBytes(value?: number | null): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return 'Unavailable'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let num = Math.max(0, value)
+  let unitIdx = 0
+  while (num >= 1024 && unitIdx < units.length - 1) {
+    num /= 1024
+    unitIdx += 1
+  }
+  const rounded = num >= 100 ? Math.round(num) : Math.round(num * 10) / 10
+  return `${rounded} ${units[unitIdx]}`
+}
+
+function decisionLabel(decision: RetentionDecision): string {
+  switch (decision) {
+    case 'keep':
+      return 'Keep'
+    case 'delete':
+      return 'Delete'
+    case 'deleted':
+      return 'Deleted'
+    case 'failed':
+      return 'Failed'
+  }
+}
+
+function decisionBadgeClass(decision: RetentionDecision): string {
+  switch (decision) {
+    case 'keep':
+      return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+    case 'delete':
+      return 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+    case 'deleted':
+      return 'border-sky-500/40 bg-sky-500/10 text-sky-800 dark:text-sky-300'
+    case 'failed':
+      return 'border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300'
+  }
+}
+
+type RetentionErrorState = {
+  title: string
+  message: string
+  nextAction: string
+}
 
 export default function OptionsPage() {
   const qc = useQueryClient()
+  const confirm = useConfirm()
   const [theme, setTheme] = useState<ThemeMode>('system')
   const [accentLightHex, setAccentLightHex] = useState<string>('#7c3aed')
   const [accentDarkHex, setAccentDarkHex] = useState<string>('#7c3aed')
@@ -23,6 +81,9 @@ export default function OptionsPage() {
   const [dailyWindow, setDailyWindow] = useState<number>(7)
   const [weeklyWindow, setWeeklyWindow] = useState<number>(4)
   const [monthlyWindow, setMonthlyWindow] = useState<number>(6)
+  const [previewResult, setPreviewResult] = useState<RetentionPreviewResult | null>(null)
+  const [runResult, setRunResult] = useState<RetentionPreviewResult | null>(null)
+  const [retentionError, setRetentionError] = useState<RetentionErrorState | null>(null)
 
   // Fetch current settings
   const { data: settings, isLoading: settingsLoading } = useQuery({
@@ -37,11 +98,17 @@ export default function OptionsPage() {
         const policy: RetentionPolicy = JSON.parse(settings.global_retention_policy_json)
         if (policy.rules && policy.rules.length > 0) {
           setRetentionEnabled(true)
+          let nextDaily = 0
+          let nextWeekly = 0
+          let nextMonthly = 0
           for (const rule of policy.rules) {
-            if (rule.unit === 'day') setDailyWindow(rule.window)
-            else if (rule.unit === 'week') setWeeklyWindow(rule.window)
-            else if (rule.unit === 'month') setMonthlyWindow(rule.window)
+            if (rule.unit === 'day') nextDaily = rule.window
+            else if (rule.unit === 'week') nextWeekly = rule.window
+            else if (rule.unit === 'month') nextMonthly = rule.window
           }
+          setDailyWindow(nextDaily)
+          setWeeklyWindow(nextWeekly)
+          setMonthlyWindow(nextMonthly)
         } else {
           setRetentionEnabled(false)
         }
@@ -64,17 +131,125 @@ export default function OptionsPage() {
     return JSON.stringify({ rules })
   }
 
+  const retentionIsDirty =
+    normalizePolicyJson(buildRetentionPolicyJson()) !==
+    normalizePolicyJson(settings?.global_retention_policy_json)
+
   // Save settings mutation
   const saveSettingsMut = useMutation({
     mutationFn: () => api.updateSettings({ global_retention_policy_json: buildRetentionPolicyJson() }),
     onSuccess: () => {
+      setPreviewResult(null)
+      setRunResult(null)
+      setRetentionError(null)
       qc.invalidateQueries({ queryKey: ['settings'] })
       toast.success('Retention settings saved')
     },
     onError: (err) => {
-      toast.error(`Failed to save settings: ${(err as Error).message}`)
+      toast.error(`Failed to save settings: ${getErrorMessage(err)}`)
     },
   })
+
+  const previewCleanupMut = useMutation({
+    mutationFn: () => api.previewRetention(),
+    onMutate: () => {
+      setPreviewResult(null)
+      setRunResult(null)
+      setRetentionError(null)
+    },
+    onSuccess: (data) => {
+      setPreviewResult(data)
+    },
+    onError: (err) => {
+      const message = getErrorMessage(err)
+      setPreviewResult(null)
+      setRetentionError({
+        title: 'Preview failed',
+        message,
+        nextAction:
+          getErrorStatus(err) === 403
+            ? 'Check your permissions or sign in again before previewing cleanup.'
+            : 'Run Preview Cleanup again to retry.',
+      })
+      toast.error(`Failed to preview cleanup: ${message}`)
+    },
+  })
+
+  const runCleanupMut = useMutation({
+    mutationFn: (previewId: string) => api.runRetention(previewId),
+    onMutate: () => {
+      setRetentionError(null)
+    },
+    onSuccess: (data) => {
+      setPreviewResult(null)
+      setRunResult(data)
+      qc.invalidateQueries({ queryKey: ['settings'] })
+      if (data.failed_count > 0) {
+        toast.error(`Cleanup finished with ${data.failed_count} failed ${data.failed_count === 1 ? 'item' : 'items'}`)
+      } else if (data.suspension_reason) {
+        toast.warning('Cleanup did not run because retention is suspended')
+      } else {
+        toast.success(`Deleted ${data.delete_count} ${data.delete_count === 1 ? 'backup' : 'backups'}`)
+      }
+    },
+    onError: (err) => {
+      const status = getErrorStatus(err)
+      if (status === 409) {
+        setPreviewResult(null)
+        setRunResult(null)
+        setRetentionError({
+          title: 'Preview is stale',
+          message: 'Backups or retention policy changed since this preview was generated. No backups were deleted.',
+          nextAction: 'Run Preview Cleanup again to review current eligibility before confirming cleanup.',
+        })
+        toast.error('Preview is stale. Run Preview Cleanup again before deleting.')
+        return
+      }
+      const message = getErrorMessage(err)
+      setRetentionError({
+        title: 'Cleanup failed',
+        message,
+        nextAction:
+          status === 403
+            ? 'Check your permissions or sign in again before retrying cleanup.'
+            : 'Run Preview Cleanup again to check current backup state before retrying.',
+      })
+      toast.error(`Failed to run cleanup: ${message}`)
+    },
+  })
+
+  const canRunCleanup = Boolean(
+    previewResult &&
+      !retentionIsDirty &&
+      !previewResult.suspension_reason &&
+      previewResult.delete_count > 0 &&
+      !saveSettingsMut.isPending &&
+      !previewCleanupMut.isPending &&
+      !runCleanupMut.isPending,
+  )
+
+  const handleRequestCleanup = async () => {
+    if (!previewResult || !canRunCleanup) return
+    const deleteBytes = previewResult.items
+      .filter((item) => item.decision === 'delete')
+      .reduce((sum, item) => sum + item.bytes, 0)
+    const countLabel = `${previewResult.delete_count} ${previewResult.delete_count === 1 ? 'backup' : 'backups'}`
+    const keepLabel = `${previewResult.keep_count} ${previewResult.keep_count === 1 ? 'backup' : 'backups'}`
+    const accepted = await confirm({
+      title: 'Confirm retention cleanup',
+      description: [
+        `Permanently delete ${countLabel} (${formatBytes(deleteBytes)}) and keep ${keepLabel} (${formatBytes(previewResult.held_bytes)} held)?`,
+        `Preview ${previewResult.preview_id} observed at ${formatLocalDateTime(previewResult.observed_at)} (policy ${previewResult.policy_revision}).`,
+        'Deleted backup files cannot be recovered. Run history records remain.',
+      ].join('\n\n'),
+      confirmText: `Delete ${countLabel}`,
+      cancelText: 'Cancel',
+      variant: 'danger',
+    })
+    if (accepted) {
+      runCleanupMut.mutate(previewResult.preview_id)
+    }
+  }
 
   // Two curated palettes tuned for each theme (pastel for light, vivid for dark)
   const lightPalette = useMemo(() => ([
@@ -346,12 +521,12 @@ export default function OptionsPage() {
 
         {/* Retention Policy */}
         <AppCard title="Backup Retention">
-          <div role="note" className="mb-5 flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
-            <TriangleAlert aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="mb-5 flex items-start gap-3 rounded-xl border border-border/70 bg-muted/30 p-4 text-sm">
+            <ShieldCheck aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
             <div>
-              <p className="font-semibold">Cleanup is suspended to protect existing backups.</p>
-              <p className="mt-1">
-                Backups continue, so storage may fill. Monitor free space. Saving a policy here does not resume deletion.
+              <p className="font-semibold">Protected floor</p>
+              <p className="mt-1 text-muted-foreground">
+                Retention always keeps at least the 2 newest verified backups per target (when available), the last proven recovery point, and held copies. Free-space pressure never lowers this floor.
               </p>
             </div>
           </div>
@@ -460,21 +635,223 @@ export default function OptionsPage() {
                     {dailyWindow === 0 && weeklyWindow === 0 && monthlyWindow === 0 && 'No retention rules configured — all backups will be kept.'}
                   </p>
                   <p className="text-muted-foreground mt-2 text-xs">
-                    A backup can satisfy multiple tiers.
+                    A backup can satisfy multiple tiers. Preview before confirming manual cleanup.
                   </p>
                 </div>
               )}
 
-              <div className="pt-2">
+              <div className="flex flex-wrap items-center gap-3 pt-2">
                 <Button
                   type="button"
-                  disabled={saveSettingsMut.isPending}
+                  disabled={saveSettingsMut.isPending || previewCleanupMut.isPending || runCleanupMut.isPending}
                   onClick={() => saveSettingsMut.mutate()}
                   className="min-w-[160px]"
                 >
                   {saveSettingsMut.isPending ? 'Saving...' : 'Save Retention Settings'}
                 </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={
+                    retentionIsDirty ||
+                    saveSettingsMut.isPending ||
+                    previewCleanupMut.isPending ||
+                    runCleanupMut.isPending
+                  }
+                  onClick={() => previewCleanupMut.mutate()}
+                  className="inline-flex items-center gap-2"
+                  title={retentionIsDirty ? 'Save retention settings before previewing cleanup' : 'Preview retention cleanup'}
+                >
+                  <Eye className="h-4 w-4" aria-hidden="true" />
+                  {previewCleanupMut.isPending ? 'Previewing...' : 'Preview Cleanup'}
+                </Button>
               </div>
+
+              {retentionIsDirty && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  Save retention settings before previewing or running cleanup.
+                </p>
+              )}
+
+              {previewCleanupMut.isPending && (
+                <div role="status" className="rounded-xl border border-border/70 bg-muted/30 p-4 text-sm text-muted-foreground">
+                  Evaluating retention policy and verifying backup copies...
+                </div>
+              )}
+
+              {runCleanupMut.isPending && (
+                <div role="status" className="rounded-xl border border-border/70 bg-muted/30 p-4 text-sm text-muted-foreground">
+                  Running retention cleanup for preview {previewResult?.preview_id}...
+                </div>
+              )}
+
+              {retentionError && (
+                <div role="alert" className="flex items-start gap-3 rounded-xl border border-red-500/40 bg-red-500/10 p-4 text-sm">
+                  <TriangleAlert aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{retentionError.title}</p>
+                    <p>{retentionError.message}</p>
+                    <p className="text-muted-foreground">{retentionError.nextAction}</p>
+                  </div>
+                </div>
+              )}
+
+              {(previewResult || runResult) && (() => {
+                const activeResult = previewResult ?? runResult!
+                const isPreview = previewResult !== null
+                const targetDecision = isPreview ? 'delete' : 'deleted'
+                const affectedBytes = activeResult.items
+                  .filter((item) => item.decision === targetDecision)
+                  .reduce((sum, item) => sum + item.bytes, 0)
+
+                return (
+                  <div className="rounded-xl border border-border/80 bg-card/50 p-4 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="text-base font-semibold">
+                          {isPreview ? 'Cleanup Preview' : 'Cleanup Result'}
+                        </h3>
+                        <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground tabular-nums">
+                          <div className="inline-flex gap-1">
+                            <dt>Observed:</dt>
+                            <dd className="text-foreground">{formatLocalDateTime(activeResult.observed_at)}</dd>
+                          </div>
+                          <div className="inline-flex gap-1">
+                            <dt>Preview ID:</dt>
+                            <dd className="font-mono text-foreground">{activeResult.preview_id}</dd>
+                          </div>
+                          <div className="inline-flex gap-1">
+                            <dt>Policy revision:</dt>
+                            <dd className="font-mono text-foreground">{activeResult.policy_revision}</dd>
+                          </div>
+                        </dl>
+                      </div>
+                      {isPreview && (
+                        <Button
+                          type="button"
+                          variant="cancel"
+                          disabled={!canRunCleanup}
+                          onClick={handleRequestCleanup}
+                          className="inline-flex items-center gap-2"
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          {runCleanupMut.isPending ? 'Running...' : 'Run Cleanup'}
+                        </Button>
+                      )}
+                    </div>
+
+                    {activeResult.suspension_reason && (
+                      <div role="alert" className="flex items-start gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-sm">
+                        <TriangleAlert aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <div className="space-y-1">
+                          <p className="font-semibold">Cleanup is suspended</p>
+                          <p>{activeResult.suspension_reason}</p>
+                          <p className="text-muted-foreground">
+                            Existing backups remain untouched and storage may grow. Resolve this condition, then run Preview Cleanup again.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 tabular-nums">
+                      <div className="rounded-lg border bg-background/70 p-3">
+                        <dt className="text-xs text-muted-foreground">Targets</dt>
+                        <dd className="mt-1 text-base font-semibold">{activeResult.targets_processed}</dd>
+                      </div>
+                      <div className="rounded-lg border bg-background/70 p-3">
+                        <dt className="text-xs text-muted-foreground">Kept</dt>
+                        <dd className="mt-1 text-base font-semibold">{activeResult.keep_count}</dd>
+                      </div>
+                      <div className="rounded-lg border bg-background/70 p-3">
+                        <dt className="text-xs text-muted-foreground">
+                          {isPreview ? 'Eligible to delete' : 'Deleted'}
+                        </dt>
+                        <dd className="mt-1 text-base font-semibold">
+                          {activeResult.delete_count}
+                          {affectedBytes > 0 && (
+                            <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                              ({formatBytes(affectedBytes)})
+                            </span>
+                          )}
+                        </dd>
+                      </div>
+                      <div className="rounded-lg border bg-background/70 p-3">
+                        <dt className="text-xs text-muted-foreground">Held bytes</dt>
+                        <dd className="mt-1 text-base font-semibold">{formatBytes(activeResult.held_bytes)}</dd>
+                      </div>
+                      <div className="rounded-lg border bg-background/70 p-3">
+                        <dt className="text-xs text-muted-foreground">Free space</dt>
+                        <dd className="mt-1 text-base font-semibold">{formatBytes(activeResult.free_bytes)}</dd>
+                      </div>
+                      <div className="rounded-lg border bg-background/70 p-3">
+                        <dt className="text-xs text-muted-foreground">Failures</dt>
+                        <dd className={cn('mt-1 text-base font-semibold', activeResult.failed_count > 0 && 'text-red-600 dark:text-red-400')}>
+                          {activeResult.failed_count}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    {activeResult.failed_count > 0 && (
+                      <div role="alert" className="flex items-start gap-3 rounded-xl border border-red-500/40 bg-red-500/10 p-3.5 text-sm">
+                        <TriangleAlert aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+                        <div className="space-y-1">
+                          <p className="font-semibold">
+                            {activeResult.failed_count} {activeResult.failed_count === 1 ? 'backup item' : 'backup items'} failed
+                          </p>
+                          <p>
+                            Failed items were left untouched and remain in history. Inspect the failed backup IDs and reasons below, resolve storage or verification issues, then run Preview Cleanup again.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {isPreview && !activeResult.suspension_reason && activeResult.delete_count === 0 && (
+                      <p role="status" className="rounded-lg border border-border/70 bg-muted/30 px-3.5 py-2.5 text-sm text-muted-foreground">
+                        No backups are eligible for deletion. All inspected copies are protected by the active retention policy, protected floor, or holds.
+                      </p>
+                    )}
+
+                    {!isPreview && !activeResult.suspension_reason && activeResult.failed_count === 0 && (
+                      <p role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm">
+                        Deleted {activeResult.delete_count} {activeResult.delete_count === 1 ? 'backup' : 'backups'}. Run Preview Cleanup if you want to check current eligibility.
+                      </p>
+                    )}
+
+                    {activeResult.items.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">No backup copies were found to evaluate.</p>
+                    ) : (
+                      <div className="overflow-x-auto rounded-lg border">
+                        <table className="w-full text-sm">
+                          <thead>
+                            <tr className="border-b bg-muted/30 text-left text-xs text-muted-foreground">
+                              <th className="px-3 py-2 font-medium">Backup ID</th>
+                              <th className="px-3 py-2 font-medium">Target ID</th>
+                              <th className="px-3 py-2 font-medium">Size</th>
+                              <th className="px-3 py-2 font-medium">Decision</th>
+                              <th className="px-3 py-2 font-medium">Reason</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border/60">
+                            {activeResult.items.map((item) => (
+                              <tr key={`${item.target_id}-${item.id}`}>
+                                <td className="px-3 py-2 font-mono tabular-nums">{item.id}</td>
+                                <td className="px-3 py-2 font-mono tabular-nums">{item.target_id}</td>
+                                <td className="px-3 py-2 tabular-nums">{formatBytes(item.bytes)}</td>
+                                <td className="px-3 py-2">
+                                  <span className={cn('inline-flex rounded-full border px-2 py-0.5 text-xs font-medium', decisionBadgeClass(item.decision))}>
+                                    {decisionLabel(item.decision)}
+                                  </span>
+                                </td>
+                                <td className="px-3 py-2 font-mono text-xs">{item.reason}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )
+              })()}
             </div>
           )}
         </AppCard>

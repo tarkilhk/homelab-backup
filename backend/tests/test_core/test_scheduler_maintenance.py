@@ -376,3 +376,19 @@ def test_nightly_cleanup_never_bypasses_maintenance_job(db_session, monkeypatch,
         nightly_retention_cleanup()
     cleanup.assert_not_called()
     assert db_session.query(MaintenanceRunModel).count() == 0
+
+
+def test_queued_maintenance_cannot_run_after_disable(db_session, monkeypatch):
+    job = MaintenanceJobModel(
+        key="retention_cleanup_nightly",
+        job_type="retention_cleanup",
+        name="Disabled",
+        schedule_cron="0 3 * * *",
+        enabled=False,
+    )
+    db_session.add(job)
+    db_session.commit()
+    monkeypatch.setattr("app.core.db.get_session", lambda: iter([db_session]))
+    with patch("app.core.scheduler.apply_retention_all") as cleanup:
+        scheduled_dispatch("maintenance", job.id)
+    cleanup.assert_not_called()

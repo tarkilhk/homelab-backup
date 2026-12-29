@@ -53,7 +53,7 @@ class _ArtifactPlugin(BackupPlugin):
 
 @pytest.mark.parametrize("entry", ["post_capture", "maintenance", "nightly"])
 def test_scheduler_respects_retention_suspension(
-    entry, db_session, tmp_path, monkeypatch, caplog
+    inline_capture, entry, db_session, tmp_path, monkeypatch, caplog
 ) -> None:
     """Use the real retention service against an otherwise expired backup."""
     _database_profiles(tmp_path, monkeypatch)
@@ -105,7 +105,7 @@ def test_scheduler_respects_retention_suspension(
     db_session.commit()
     history_id = history.id
     monkeypatch.setattr("app.core.db.get_session", lambda: iter([db_session]))
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _name: plugin)
 
     if entry == "post_capture":
         with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
@@ -136,6 +136,7 @@ def test_scheduler_respects_retention_suspension(
 
 
 def test_scheduled_multi_target_run_persists_every_result(
+    inline_capture,
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -176,7 +177,7 @@ def test_scheduled_multi_target_run_persists_every_result(
     _database_profiles(tmp_path, monkeypatch, count=5)
     plugin = _ArtifactPlugin(tmp_path / "artifacts")
     plugin.artifact_root.mkdir()
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _name: plugin)
 
     with session_factory() as scheduler_session:
         summary = scheduled_tick_with_session(scheduler_session, job_id)
@@ -241,6 +242,7 @@ def test_overlapping_schedule_persists_a_skipped_run(tmp_path: Path) -> None:
 
 
 def test_target_overlap_is_recorded_as_skipped(
+    inline_capture,
     db_session,
     tmp_path: Path,
     monkeypatch,
@@ -265,7 +267,7 @@ def test_target_overlap_is_recorded_as_skipped(
     db_session.commit()
     plugin = _ArtifactPlugin(tmp_path / "busy-artifacts")
     plugin.artifact_root.mkdir()
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _name: plugin)
     lock = get_target_operation_lock(int(target.id))
     assert lock.acquire(blocking=False)
     try:
@@ -315,6 +317,7 @@ def test_scheduled_job_with_no_targets_persists_a_failed_run(tmp_path: Path) -> 
 
 
 def test_scheduled_retry_persists_each_target_attempt(
+    inline_capture,
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -364,7 +367,7 @@ def test_scheduled_retry_persists_each_target_attempt(
         return await original_backup(context)
 
     monkeypatch.setattr(plugin, "backup", fail_once)
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _name: plugin)
 
     with session_factory() as scheduler_session:
         summary = scheduled_tick_with_session(scheduler_session, job_id)
@@ -413,7 +416,7 @@ def _database_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: i
     ],
 )
 def test_scheduler_rejects_unapproved_target_before_io(
-    db_session, tmp_path, monkeypatch, scheduled, plugin_name, binding, caplog
+    inline_capture, db_session, tmp_path, monkeypatch, scheduled, plugin_name, binding, caplog
 ) -> None:
     _database_profiles(tmp_path, monkeypatch)
     job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
@@ -425,7 +428,7 @@ def test_scheduler_rejects_unapproved_target_before_io(
     db_session.add(TargetTag(target_id=target.id, tag_id=job.tag_id, origin="DIRECT"))
     db_session.commit()
     calls = []
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda name: calls.append(name))
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: calls.append(name))
     monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *args: calls.append(args))
     with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
         if scheduled:
@@ -446,7 +449,7 @@ def test_scheduler_rejects_unapproved_target_before_io(
 @pytest.mark.parametrize("scheduled", [False, True])
 @pytest.mark.parametrize("error", [RuntimeError, KeyError, asyncio.CancelledError])
 def test_capture_errors_are_private_across_logs_audit_results_and_email(
-    db_session, tmp_path, monkeypatch, scheduled, error, caplog
+    inline_capture, db_session, tmp_path, monkeypatch, scheduled, error, caplog
 ) -> None:
     _database_profiles(tmp_path, monkeypatch)
     job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
@@ -469,7 +472,7 @@ def test_capture_errors_are_private_across_logs_audit_results_and_email(
         raise error(f"exception-private-marker {context.config}")
 
     monkeypatch.setattr(plugin, "backup", fail)
-    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda name: plugin)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: plugin)
     monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *args: emails.append(args))
     with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
         if scheduled:
@@ -527,3 +530,136 @@ def test_scheduled_worker_errors_do_not_escape_results_or_logs(
         result = scheduled_tick_with_session(db_session, job.id)
     assert result["results"][0]["status"] == "failed"
     assert "worker-private-marker" not in repr((result, caplog.text))
+
+
+def test_archived_job_cannot_be_dispatched(db_session) -> None:
+    from app.core.scheduler import trigger_job_async
+
+    job = Job(
+        tag=Tag(display_name="scope"),
+        name="old",
+        schedule_cron="0 2 * * *",
+        archived_at=datetime.now(timezone.utc),
+    )
+    db_session.add(job)
+    db_session.commit()
+    assert scheduled_tick_with_session(db_session, job.id)["started"] is False
+    for start in (run_job_immediately, trigger_job_async):
+        with pytest.raises(ValueError, match="Job not found"):
+            start(db_session, job.id)
+    assert not db_session.query(Run).count()
+
+
+def test_archived_target_is_never_started(db_session, tmp_path, monkeypatch) -> None:
+    _database_profiles(tmp_path, monkeypatch)
+    job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
+    target = Target(
+        name="Source",
+        slug="source",
+        plugin_name="postgresql",
+        plugin_config_json='{"profile_id":"source-0"}',
+        archived_at=datetime.now(timezone.utc),
+    )
+    run = Run(status="running", operation="backup")
+    db_session.add_all([target, job, run])
+    db_session.commit()
+    calls = []
+    monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *_: None)
+    monkeypatch.setattr("app.core.scheduler.run_capture", lambda *args: calls.append(args))
+    result = _perform_target_run(db_session, job, run, target_id=target.id)
+    assert result["status"] == "failed"
+    assert not calls
+
+
+def test_stale_run_does_not_suppress_fresh_generation_and_retry_keeps_original_failure(
+    db_session, tmp_path, monkeypatch, inline_capture
+) -> None:
+    _database_profiles(tmp_path, monkeypatch)
+    job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
+    target = Target(
+        name="Source",
+        slug="source",
+        plugin_name="postgresql",
+        plugin_config_json='{"profile_id":"source-0"}',
+    )
+    db_session.add_all([target, job])
+    db_session.flush()
+    db_session.add(TargetTag(target_id=target.id, tag_id=job.tag_id, origin="DIRECT"))
+    db_session.add(
+        Run(
+            job_id=job.id,
+            status="running",
+            started_at=datetime.now(timezone.utc) - timedelta(days=9),
+        )
+    )
+    db_session.commit()
+    plugin = _ArtifactPlugin(tmp_path)
+    original = plugin.backup
+    failures = [TimeoutError("private-marker"), PermissionError("private-marker")]
+
+    async def backup(ctx: BackupContext) -> dict[str, Any]:
+        assert get_target_operation_lock(int(ctx.target_id)).locked()
+        if failures:
+            raise failures.pop(0)
+        return await original(ctx)
+
+    monkeypatch.setattr(plugin, "backup", backup)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *_: None)
+    summary = scheduled_tick_with_session(db_session, job.id)
+    assert summary["started"] is True
+    assert "deadline" in summary["results"][0]["error"]
+    attempts = db_session.query(TargetRun).order_by(TargetRun.id).all()
+    assert "deadline" in attempts[0].message
+    assert "access denied" in attempts[1].message
+    assert all("private-marker" not in attempt.logs_text for attempt in attempts)
+    assert not get_target_operation_lock(target.id).locked()
+    for index in range(2):
+        plugin.artifact_root = tmp_path / str(index)
+        plugin.artifact_root.mkdir()
+        summary = scheduled_tick_with_session(db_session, job.id)
+        assert summary["results"][0]["status"] == "success"
+    captures = db_session.query(TargetRun).filter_by(status="success").all()
+    assert len({row.generation_id for row in captures}) == 2
+    assert all(len(row.generation_id) == 32 for row in captures)
+    assert all(json.loads(row.source_identity_json)["profile_id"] == "source-0" for row in captures)
+
+
+def test_wrong_repository_blocks_capture_before_plugin_load(
+    db_session, tmp_path, monkeypatch, inline_capture
+) -> None:
+    _database_profiles(tmp_path, monkeypatch)
+    job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
+    target = Target(
+        name="Source",
+        slug="source",
+        plugin_name="postgresql",
+        plugin_config_json='{"profile_id":"source-0"}',
+    )
+    run = Run(status="running", operation="backup")
+    db_session.add_all([target, job, run])
+    db_session.commit()
+    calls = []
+
+    def deny() -> Path:
+        raise OSError("private-marker")
+
+    monkeypatch.setattr("app.core.capture._repository", deny)
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: calls.append(name))
+    monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *_: None)
+    result = _perform_target_run(db_session, job, run, target_id=target.id)
+    assert not calls
+    assert result["status"] == "failed"
+    assert "repository" in result["error"]
+    assert "private-marker" not in result["error"]
+    assert db_session.query(TargetRun).one().generation_id is None
+
+
+def test_queued_backup_cannot_run_after_schedule_disabled(db_session):
+    job = Job(
+        tag=Tag(display_name="scope"), name="disabled", schedule_cron="0 2 * * *", enabled=False
+    )
+    db_session.add(job)
+    db_session.commit()
+    assert not scheduled_tick_with_session(db_session, job.id)["started"]
+    assert not db_session.query(Run).count()

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.models import MaintenanceJob as MaintenanceJobModel, MaintenanceRun as MaintenanceRunModel
-from app.domain.enums import RunStatus, MaintenanceJobType
+from app.domain.enums import MaintenanceJobType, RunStatus
+from app.models import MaintenanceJob as MaintenanceJobModel
+from app.models import MaintenanceRun as MaintenanceRunModel
 
 
 def test_list_maintenance_jobs_default_visible(client: TestClient, db_session_override: Session):
@@ -31,7 +33,7 @@ def test_list_maintenance_jobs_default_visible(client: TestClient, db_session_ov
     db_session_override.add(visible_job)
     db_session_override.add(hidden_job)
     db_session_override.commit()
-    
+
     response = client.get("/api/v1/maintenance/jobs")
     assert response.status_code == 200
     jobs = response.json()
@@ -58,7 +60,7 @@ def test_list_maintenance_jobs_all(client: TestClient, db_session_override: Sess
     db_session_override.add(visible_job)
     db_session_override.add(hidden_job)
     db_session_override.commit()
-    
+
     response = client.get("/api/v1/maintenance/jobs?visible_in_ui=false")
     assert response.status_code == 200
     jobs = response.json()
@@ -77,7 +79,7 @@ def test_get_maintenance_job(client: TestClient, db_session_override: Session):
     db_session_override.add(job)
     db_session_override.commit()
     db_session_override.refresh(job)
-    
+
     response = client.get(f"/api/v1/maintenance/jobs/{job.id}")
     assert response.status_code == 200
     data = response.json()
@@ -103,7 +105,7 @@ def test_list_maintenance_runs(client: TestClient, db_session_override: Session)
     db_session_override.add(job)
     db_session_override.commit()
     db_session_override.refresh(job)
-    
+
     run1 = MaintenanceRunModel(
         maintenance_job_id=job.id,
         status=RunStatus.SUCCESS.value,
@@ -119,14 +121,14 @@ def test_list_maintenance_runs(client: TestClient, db_session_override: Session)
     db_session_override.add(run1)
     db_session_override.add(run2)
     db_session_override.commit()
-    
+
     response = client.get("/api/v1/maintenance/runs")
     assert response.status_code == 200
     runs = response.json()
     assert len(runs) == 2
     # Should be sorted by most recent first
     assert runs[0]["started_at"] >= runs[1]["started_at"]
-    
+
     # Check that result_json is parsed
     assert runs[0]["result"] is not None
     if runs[0]["status"] == "success":
@@ -146,7 +148,7 @@ def test_list_maintenance_runs_with_limit(client: TestClient, db_session_overrid
     db_session_override.add(job)
     db_session_override.commit()
     db_session_override.refresh(job)
-    
+
     for i in range(5):
         run = MaintenanceRunModel(
             maintenance_job_id=job.id,
@@ -154,7 +156,7 @@ def test_list_maintenance_runs_with_limit(client: TestClient, db_session_overrid
         )
         db_session_override.add(run)
     db_session_override.commit()
-    
+
     response = client.get("/api/v1/maintenance/runs?limit=3")
     assert response.status_code == 200
     runs = response.json()
@@ -172,7 +174,7 @@ def test_get_maintenance_run(client: TestClient, db_session_override: Session):
     db_session_override.add(job)
     db_session_override.commit()
     db_session_override.refresh(job)
-    
+
     run = MaintenanceRunModel(
         maintenance_job_id=job.id,
         status=RunStatus.SUCCESS.value,
@@ -182,7 +184,7 @@ def test_get_maintenance_run(client: TestClient, db_session_override: Session):
     db_session_override.add(run)
     db_session_override.commit()
     db_session_override.refresh(run)
-    
+
     response = client.get(f"/api/v1/maintenance/runs/{run.id}")
     assert response.status_code == 200
     data = response.json()

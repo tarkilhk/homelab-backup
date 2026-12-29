@@ -1,7 +1,7 @@
 import React from 'react'
 import '@testing-library/jest-dom/vitest'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { cleanup, render, screen, within, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, within, waitFor, fireEvent } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import DashboardPage from '../Dashboard'
@@ -33,7 +33,7 @@ vi.mock('../../api/client', () => {
 })
 
 // Import the mocked api to configure behaviors per test
-import { api } from '../../api/client'
+import { api, type TargetProtectionSummary } from '../../api/client'
 
 function renderWithClient(ui: React.ReactNode) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -55,6 +55,11 @@ describe('DashboardPage', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(api.listTargets).mockResolvedValue([])
+    vi.mocked(api.listJobs).mockResolvedValue([])
+    vi.mocked(api.listPlugins).mockResolvedValue([])
+    vi.mocked(api.listRuns).mockResolvedValue([])
+    vi.mocked(api.upcomingJobs).mockResolvedValue([])
     vi.mocked(api.listProtection).mockResolvedValue([])
   })
 
@@ -112,7 +117,7 @@ describe('DashboardPage', () => {
     expect(within(runsCard).getByText('2')).toBeInTheDocument()
 
     // Success rate shows 50%
-    await screen.findByText('Success rate')
+    await screen.findByText('Run success (24h)')
     expect(screen.getByText('50%')).toBeInTheDocument()
 
     // Recent Runs list shows job names
@@ -151,6 +156,7 @@ describe('DashboardPage', () => {
         next_run_at: '2026-08-15T02:00:00Z',
         consecutive_failures: 2,
         gap_reason: 'scheduled_backup_missing',
+        evidence_status: 'ok', observed_at: '2026-08-14T04:00:00Z', next_action: null,
       },
       {
         target_id: 2,
@@ -163,6 +169,7 @@ describe('DashboardPage', () => {
         next_run_at: null,
         consecutive_failures: 0,
         gap_reason: 'not_scheduled',
+        evidence_status: 'ok', observed_at: '2026-08-14T04:00:00Z', next_action: null,
       },
       {
         target_id: 3,
@@ -175,6 +182,7 @@ describe('DashboardPage', () => {
         next_run_at: '2026-08-15T03:00:00Z',
         consecutive_failures: 0,
         gap_reason: 'never_succeeded',
+        evidence_status: 'ok', observed_at: '2026-08-14T04:00:00Z', next_action: null,
       },
     ])
 
@@ -188,8 +196,10 @@ describe('DashboardPage', () => {
     ).toBeInTheDocument()
     expect(within(postgresqlRow).getByText('2')).toBeInTheDocument()
     expect(within(postgresqlRow).getByText('Nightly databases')).toBeInTheDocument()
+    expect(within(postgresqlRow).getByRole('link', { name: 'Review last run' })).toHaveAttribute('href', '/runs')
     expect(screen.getByText('Not scheduled')).toBeInTheDocument()
-    expect(screen.getByText('Never succeeded')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Set up a schedule' })).toHaveAttribute('href', '/targets/2/jobs')
+    expect(screen.getByText('No verified backup')).toBeInTheDocument()
   })
 
   it('does not present an API failure as an empty target list', async () => {
@@ -198,11 +208,158 @@ describe('DashboardPage', () => {
     vi.mocked(api.listPlugins).mockResolvedValue([])
     vi.mocked(api.listRuns).mockResolvedValue([])
     vi.mocked(api.upcomingJobs).mockResolvedValue([])
-    vi.mocked(api.listProtection).mockRejectedValue(new Error('unavailable'))
+    vi.mocked(api.listProtection).mockRejectedValueOnce(new Error('unavailable'))
 
     renderWithClient(<DashboardPage />)
 
     expect(await screen.findByText('Protection facts could not be loaded.')).toBeInTheDocument()
     expect(screen.queryByText('No targets configured.')).not.toBeInTheDocument()
+    const warning = screen.getByRole('alert')
+    expect(warning).toHaveTextContent(/check.*api/i)
+    fireEvent.click(within(warning).getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('No targets configured.')).toBeInTheDocument()
+  })
+
+  it('distinguishes unavailable history and schedule evidence from empty lists', async () => {
+    vi.mocked(api.listRuns).mockRejectedValue(new Error('unavailable'))
+    vi.mocked(api.upcomingJobs).mockRejectedValue(new Error('unavailable'))
+
+    renderWithClient(<DashboardPage />)
+
+    expect(await screen.findByText(/run history unavailable/i)).toBeInTheDocument()
+    expect(await screen.findByText(/upcoming schedule unavailable/i)).toBeInTheDocument()
+    expect(screen.queryByText(/no recent runs|no jobs scheduled/i)).not.toBeInTheDocument()
+  })
+
+  it('warns about targets omitted from the protection response', async () => {
+    vi.mocked(api.listTargets).mockResolvedValue([{
+      id: 42, name: 'Work invoices', slug: 'work-invoices', plugin_name: 'invoiceninja',
+      configured: true, profile_id: 'billing', group_id: null, created_at: '', updated_at: '',
+    }])
+
+    renderWithClient(<DashboardPage />)
+
+    const warning = await screen.findByRole('alert')
+    expect(warning).toHaveTextContent(/missing.*work invoices/i)
+    expect(screen.queryByText('No targets configured.')).not.toBeInTheDocument()
+  })
+
+  it('warns when the reported next run has already passed and offers a fresh check', async () => {
+    const stale: TargetProtectionSummary = {
+      target_id: 4, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
+      covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2000-01-02T03:00:00Z' }],
+      latest_attempt: { run_id: 19, target_run_id: 29, status: 'success', started_at: '2000-01-01T03:00:00Z', finished_at: '2000-01-01T03:01:00Z', message: null },
+      latest_success: { run_id: 19, target_run_id: 29, finished_at: '2000-01-01T03:01:00Z', artifact_path: '/redacted', artifact_bytes: 128, sha256: 'a'.repeat(64), age_seconds: 30 },
+      next_run_at: '2000-01-02T03:00:00Z', consecutive_failures: 0, gap_reason: null,
+      evidence_status: 'ok', observed_at: '2000-01-01T03:01:30Z', next_action: null,
+    }
+    vi.mocked(api.listProtection).mockResolvedValueOnce([stale]).mockResolvedValue([{
+      ...stale, gap_reason: 'scheduled_backup_missing',
+    }])
+    renderWithClient(<DashboardPage />)
+
+    const row = await screen.findByRole('row', { name: /Billing/ })
+    expect(row).toHaveTextContent('Schedule information is stale')
+    expect(row).not.toHaveTextContent(/no gap|30s old|backup recorded/i)
+    fireEvent.click(within(row).getByRole('button', { name: 'Refresh protection' }))
+    expect(await screen.findByText('Backup overdue')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['stale', 'Repository scan is stale'],
+    ['absent', 'Repository missing'],
+    ['wrong', 'Wrong repository'],
+    ['full', 'Repository full'],
+    ['read_only', 'Read-only repository'],
+    ['unreadable', 'Repository unreadable'],
+    ['timeout', 'Repository scan timed out'],
+    ['error', 'Repository scan failed'],
+    ['unrecognized_status', 'Evidence unavailable'],
+  ])('shows %s storage evidence and the server action without claiming a fresh backup', async (status, label) => {
+    const observed = '2026-08-13T04:00:00Z'
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      target_id: 4, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
+      covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2099-01-02T03:00:00Z' }],
+      latest_attempt: { run_id: 19, target_run_id: 29, status: 'success', started_at: '2026-08-13T03:00:00Z', finished_at: '2026-08-13T03:01:00Z', message: null },
+      latest_success: null, next_run_at: '2099-01-02T03:00:00Z', consecutive_failures: 0,
+      gap_reason: 'evidence_unavailable', evidence_status: status, observed_at: observed,
+      next_action: 'Review the storage observer on the backup host.',
+    }])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Billing/ })
+    expect(row).toHaveTextContent(label)
+    expect(row).toHaveTextContent('Review the storage observer on the backup host.')
+    expect(row.querySelector('time')).toHaveAttribute('datetime', observed)
+    expect(row).not.toHaveTextContent(/backup recorded|unrecognized_status/i)
+  })
+
+  it('distinguishes a successful run from a readable backup when storage is full', async () => {
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      target_id: 4, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
+      covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2099-01-02T03:00:00Z' }],
+      latest_attempt: { run_id: 19, target_run_id: 29, status: 'success', started_at: '2026-08-13T03:00:00Z', finished_at: '2026-08-13T03:01:00Z', message: null },
+      latest_success: null, next_run_at: '2099-01-02T03:00:00Z', consecutive_failures: 0,
+      gap_reason: 'never_succeeded', evidence_status: 'full', observed_at: '2026-08-13T04:00:00Z',
+      next_action: 'Free space on /backups before the next backup run.',
+    }])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Billing/ })
+    expect(row).toHaveTextContent('No verified backup')
+    expect(row).toHaveTextContent('Repository full')
+    expect(row).toHaveTextContent('Free space on /backups before the next backup run.')
+    expect(row).not.toHaveTextContent(/never succeeded|run its first backup/i)
+  })
+
+  it('keeps missing schedules visible while waiting for the first observation', async () => {
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      target_id: 1, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
+      covering_jobs: [], latest_attempt: null, latest_success: null, next_run_at: null, consecutive_failures: 0,
+      gap_reason: 'not_scheduled', evidence_status: 'never_observed', observed_at: null,
+      next_action: 'Wait for the background storage observer to complete its first scan.',
+    }])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Billing/ })
+    expect(row).toHaveTextContent('Not scheduled')
+    expect(row).toHaveTextContent('No repository scan yet')
+    expect(row).toHaveTextContent('Wait for the background storage observer to complete its first scan.')
+    expect(row.querySelector('time')).toBeNull()
+  })
+
+  it.each([
+    ['ok', '2026-08-13T04:00:00Z', 'Backup recorded'],
+    ['ok', null, 'Evidence unavailable'],
+    ['stale', '2026-08-13T04:00:00Z', 'Repository scan is stale'],
+  ])('requires a successful scan with a timestamp to show a recorded backup (%s, %s)', async (status, observed, label) => {
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      target_id: 4, target_name: 'Billing', target_slug: 'billing', plugin_name: 'invoiceninja',
+      covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2099-01-02T03:00:00Z' }],
+      latest_attempt: { run_id: 19, target_run_id: 29, status: 'success', started_at: '2026-08-13T03:00:00Z', finished_at: '2026-08-13T03:01:00Z', message: null },
+      latest_success: { run_id: 19, target_run_id: 29, finished_at: '2026-08-13T03:01:00Z', artifact_path: '/redacted', artifact_bytes: 128, sha256: 'a'.repeat(64), age_seconds: 3540 },
+      next_run_at: '2099-01-02T03:00:00Z', consecutive_failures: 0,
+      gap_reason: null, evidence_status: status, observed_at: observed, next_action: null,
+    }])
+    renderWithClient(<DashboardPage />)
+    const row = await screen.findByRole('row', { name: /Billing/ })
+    expect(row).toHaveTextContent(label)
+    if (label !== 'Backup recorded') expect(row).not.toHaveTextContent('Backup recorded')
+    else expect(row.querySelector('time')).toHaveAttribute('datetime', observed)
+  })
+
+  it.each([null, 'unknown_reason'])('does not infer protection from missing evidence or an unknown reason (%s)', async (gap) => {
+    vi.mocked(api.listProtection).mockResolvedValue([{
+      target_id: 3, target_name: 'Vaultwarden', target_slug: 'vaultwarden', plugin_name: 'vaultwarden',
+      covering_jobs: [{ job_id: 11, name: 'Nightly apps', schedule_cron: '0 3 * * *', next_run_at: '2027-08-15T03:00:00Z' }],
+      latest_attempt: null,
+      latest_success: gap ? { run_id: 19, target_run_id: 29, finished_at: '2026-08-13T01:01:00Z', artifact_path: '/redacted', artifact_bytes: 128, sha256: 'a'.repeat(64), age_seconds: 30 } : null,
+      evidence_status: 'ok', observed_at: '2026-08-14T04:00:00Z', next_action: null,
+      next_run_at: '2027-08-15T03:00:00Z', consecutive_failures: 0, gap_reason: gap as TargetProtectionSummary['gap_reason'],
+    }])
+
+    renderWithClient(<DashboardPage />)
+
+    const row = await screen.findByRole('row', { name: /Vaultwarden/ })
+    expect(row).toHaveTextContent('Evidence unavailable')
+    expect(row).toHaveTextContent(/check.*repository/i)
+    expect(row).not.toHaveTextContent(/no gap|30s old|unknown_reason/i)
   })
 })

@@ -40,15 +40,12 @@ class TagService:
         return tag
 
     def get(self, tag_id: int) -> Optional[Tag]:
-        tag = self.db.get(Tag, tag_id)
-        if tag is not None and (tag.slug or "").lower() == "archived":
-            return None
-        return tag
+        return self.db.get(Tag, tag_id)
 
     def list(self) -> List[Tag]:
-        # Ensure auto-tags are created for existing targets missing them (idempotent)
+        # Ensure auto-tags are created for existing active targets missing them (idempotent)
         # This helps API tests that expect auto-tags after creating targets via API adapter.
-        targets = self.db.query(Target).all()
+        targets = self.db.query(Target).filter(Target.archived_at.is_(None)).all()
         for t in targets:
             from app.models import slugify
 
@@ -78,8 +75,7 @@ class TagService:
                     )
                 )
         self.db.commit()
-        # Hide internal archived tag from all listings
-        q = self.db.query(Tag).filter(Tag.slug != "archived").order_by(Tag.slug.asc())
+        q = self.db.query(Tag).order_by(Tag.slug.asc())
         return list(q.all())
 
     def delete(self, tag_id: int) -> bool:

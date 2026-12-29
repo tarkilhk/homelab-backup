@@ -7,7 +7,6 @@ from sqlalchemy.orm import Session
 from app.models import Job, Run, Tag, Target, TargetRun, TargetTag
 from app.services import GroupService, TargetService
 from app.services.jobs import resolve_tag_to_targets
-from app.services.targets import TargetDeletionConflictError
 
 
 def test_target_create_creates_auto_tag_and_optional_group_propagation(db):
@@ -17,7 +16,11 @@ def test_target_create_creates_auto_tag_and_optional_group_propagation(db):
     gsvc.add_tags(g.id, ["A", "B"])  # create tags and link group
     tgt = tsvc.create(name="svc", profile_id="test", group_id=g.id)
     # Has AUTO
-    auto = db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO").one_or_none()
+    auto = (
+        db.query(TargetTag)
+        .filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO")
+        .one_or_none()
+    )
     assert auto is not None
     # Has GROUP for group's auto-tag plus A and B
     group_rows = (
@@ -46,7 +49,9 @@ def test_target_rename_updates_auto_tag_and_detects_collision(db):
     updated = tsvc.rename(t1.id, "x-new")
     assert updated.name == "x-new"
     # Auto-tag should be normalized to x-new
-    auto_tt = db.query(TargetTag).filter(TargetTag.target_id == t1.id, TargetTag.origin == "AUTO").one()
+    auto_tt = (
+        db.query(TargetTag).filter(TargetTag.target_id == t1.id, TargetTag.origin == "AUTO").one()
+    )
     auto_tag = db.get(Tag, auto_tt.tag_id)
     assert auto_tag is not None and auto_tag.slug == "x-new"
 
@@ -77,24 +82,26 @@ def test_target_move_and_remove_group_adjusts_only_group_origin(db):
     rows = db.query(TargetTag).filter(TargetTag.target_id == tgt.id).all()
     origins = sorted([(r.origin, r.source_group_id) for r in rows])
     assert ("DIRECT", None) in origins
-    assert all(r.origin != "GROUP" or r.source_group_id == g2.id for r in rows if r.origin == "GROUP")
+    assert all(
+        r.origin != "GROUP" or r.source_group_id == g2.id for r in rows if r.origin == "GROUP"
+    )
 
     # Remove from group clears g2 origin rows
     tsvc.remove_from_group(tgt.id)
-    rows = db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "GROUP").all()
+    rows = (
+        db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "GROUP").all()
+    )
     assert rows == []
 
 
-def test_target_delete_without_history_succeeds_and_preserves_jobs(db: Session) -> None:
+def test_target_delete_without_history_archives_and_preserves_jobs(db: Session) -> None:
     gsvc = GroupService(db)
     tsvc = TargetService(db)
 
     group = gsvc.create("Apps")
     tgt = tsvc.create(name="clean-svc", profile_id="test", group_id=group.id)
     auto_tt = (
-        db.query(TargetTag)
-        .filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO")
-        .one()
+        db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO").one()
     )
     job = Job(tag_id=auto_tt.tag_id, name="Auto Schedule", schedule_cron="0 2 * * *", enabled=True)
     db.add(job)
@@ -103,24 +110,31 @@ def test_target_delete_without_history_succeeds_and_preserves_jobs(db: Session) 
 
     tsvc.delete(tgt.id)
 
-    assert db.get(Target, tgt.id) is None
-    assert db.query(TargetTag).filter(TargetTag.target_id == tgt.id).count() == 0
+    persisted_target = db.get(Target, tgt.id)
+    assert persisted_target is not None
+    assert persisted_target.archived_at is not None
+    assert tsvc.get(tgt.id) is None
+    assert all(item.id != tgt.id for item in tsvc.list_targets())
+    assert tsvc.list_enabled_job_names_for_target(tgt.id) == []
     persisted_job = db.get(Job, job.id)
     assert persisted_job is not None
     assert persisted_job.enabled is True
     assert resolve_tag_to_targets(db, job.tag_id) == []
 
     with pytest.raises(KeyError, match="target_not_found"):
+        tsvc.delete(tgt.id)
+    with pytest.raises(KeyError, match="target_not_found"):
         tsvc.delete(999999)
 
 
-def test_target_delete_with_history_refuses_and_preserves_schedule_ownership(
+def test_target_delete_with_history_archives_and_preserves_history_and_jobs(
     db: Session,
 ) -> None:
     gsvc = GroupService(db)
     tsvc = TargetService(db)
 
     group = gsvc.create("Core")
+    other_group = gsvc.create("Other")
     gsvc.add_tags(group.id, ["prod"])
     tgt = tsvc.create(name="db-main", profile_id="test", group_id=group.id)
 
@@ -132,9 +146,7 @@ def test_target_delete_with_history_refuses_and_preserves_schedule_ownership(
     db.commit()
 
     auto_tt = (
-        db.query(TargetTag)
-        .filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO")
-        .one()
+        db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO").one()
     )
     prod_tag = db.query(Tag).filter(Tag.slug == "prod").one()
 
@@ -161,34 +173,57 @@ def test_target_delete_with_history_refuses_and_preserves_schedule_ownership(
     db.commit()
     db.refresh(target_run)
 
-    tags_before = sorted(
-        (tt.tag_id, tt.origin, tt.source_group_id)
-        for tt in db.query(TargetTag).filter(TargetTag.target_id == tgt.id).all()
-    )
     assert tsvc.list_enabled_job_names_for_target(tgt.id) == ["Auto Job", "Group Job"]
 
-    with pytest.raises(TargetDeletionConflictError, match="history"):
-        tsvc.delete(tgt.id)
+    tsvc.delete(tgt.id)
 
     persisted_target = db.get(Target, tgt.id)
     assert persisted_target is not None
-    assert persisted_target.group_id == group.id
-    assert db.get(Run, run.id) is not None
+    assert persisted_target.archived_at is not None
+    assert tsvc.get(tgt.id) is None
+    assert all(item.id != tgt.id for item in tsvc.list_targets())
+
+    # History stays attached to the original target and job
+    persisted_run = db.get(Run, run.id)
+    assert persisted_run is not None
+    assert persisted_run.job_id == auto_job.id
     persisted_tr = db.get(TargetRun, target_run.id)
     assert persisted_tr is not None
     assert persisted_tr.target_id == tgt.id
 
-    tags_after = sorted(
-        (tt.tag_id, tt.origin, tt.source_group_id)
-        for tt in db.query(TargetTag).filter(TargetTag.target_id == tgt.id).all()
-    )
-    assert tags_after == tags_before
-    assert tsvc.list_enabled_job_names_for_target(tgt.id) == ["Auto Job", "Group Job"]
-    assert [t.id for t in resolve_tag_to_targets(db, auto_job.tag_id)] == [tgt.id]
-    assert [t.id for t in resolve_tag_to_targets(db, group_job.tag_id)] == [tgt.id]
+    # Jobs stay intact and enabled, but archived target is skipped by tag resolution and schedules
+    assert db.get(Job, auto_job.id) is not None and db.get(Job, auto_job.id).enabled is True
+    assert db.get(Job, group_job.id) is not None and db.get(Job, group_job.id).enabled is True
+    assert tsvc.list_enabled_job_names_for_target(tgt.id) == []
+    assert resolve_tag_to_targets(db, auto_job.tag_id) == []
+    assert resolve_tag_to_targets(db, group_job.tag_id) == []
+
+    # Mutating operations on archived targets are refused
+    with pytest.raises(KeyError, match="target_not_found"):
+        tsvc.update(tgt.id, name="renamed-archived")
+    with pytest.raises(KeyError, match="target_not_found"):
+        tsvc.rename(tgt.id, "renamed-archived")
+    with pytest.raises(KeyError, match="target_not_found"):
+        tsvc.move_to_group(tgt.id, other_group.id)
+    with pytest.raises(KeyError, match="target_not_found"):
+        tsvc.remove_from_group(tgt.id)
+    with pytest.raises(KeyError, match="target_not_found"):
+        tsvc.delete(tgt.id)
 
 
-def test_target_delete_with_failed_or_restore_history_refuses(db: Session) -> None:
+@pytest.mark.asyncio
+async def test_target_connectivity_rejects_archived_target(db: Session) -> None:
+    tsvc = TargetService(db)
+    tgt = tsvc.create(name="archived-probe", profile_id="test")
+    tsvc.delete(tgt.id)
+
+    with pytest.raises(KeyError, match="target_not_found"):
+        await tsvc.test_connectivity(tgt.id)
+
+
+def test_target_delete_with_failed_or_restore_history_archives_and_preserves_history(
+    db: Session,
+) -> None:
     tsvc = TargetService(db)
 
     # Target with failed backup history (no artifact path)
@@ -218,10 +253,12 @@ def test_target_delete_with_failed_or_restore_history_refuses(db: Session) -> No
     db.add(failed_tr)
     db.commit()
 
-    with pytest.raises(TargetDeletionConflictError, match="history"):
-        tsvc.delete(failed_target.id)
-    assert db.get(Target, failed_target.id) is not None
+    tsvc.delete(failed_target.id)
+    persisted_failed = db.get(Target, failed_target.id)
+    assert persisted_failed is not None
+    assert persisted_failed.archived_at is not None
     assert db.get(TargetRun, failed_tr.id) is not None
+    assert db.get(TargetRun, failed_tr.id).target_id == failed_target.id
 
     # Target with restore-only history (file-based restore where Run.job_id is None)
     restore_target = tsvc.create(name="restore-svc", profile_id="test")
@@ -239,10 +276,11 @@ def test_target_delete_with_failed_or_restore_history_refuses(db: Session) -> No
     db.add(restore_tr)
     db.commit()
 
-    with pytest.raises(TargetDeletionConflictError, match="history"):
-        tsvc.delete(restore_target.id)
-    assert db.get(Target, restore_target.id) is not None
+    tsvc.delete(restore_target.id)
+    persisted_restore = db.get(Target, restore_target.id)
+    assert persisted_restore is not None
+    assert persisted_restore.archived_at is not None
     assert db.get(Run, restore_run.id) is not None
-    assert db.get(TargetRun, restore_tr.id) is not None
-
-
+    persisted_restore_tr = db.get(TargetRun, restore_tr.id)
+    assert persisted_restore_tr is not None
+    assert persisted_restore_tr.target_id == restore_target.id

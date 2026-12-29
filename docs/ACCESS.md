@@ -1,86 +1,144 @@
-# Application access
+# Application access and approved sources
 
-Homelab Backup expects one authenticated HTTPS origin for the SPA and API.
-Only the trusted authentication proxy may reach the backend application
-port. Keep that port private, restrict it to the proxy and the necessary
-probe and monitoring clients, and protect credentials in transit. Direct
-browser access to a published backend port is unsupported.
+Use one HTTPS origin for the UI and API. The
+[Compose stack](../deploy/docker-compose.yml) publishes only the frontend on
+`127.0.0.1:8081`. A trusted TLS ingress on that host accepts the configured
+hostname and handles login. The backend has no published port. Keep the
+Compose network private to the app and required monitoring clients. A secure
+session verifier, login flow and TLS ingress must be supplied separately.
 
-## Proxy contract
+## Request path
 
-Authenticate the SPA, assets, API and API documentation before forwarding
-requests. Validate the current login on each request, including expiry,
-logout and revocation. Reject untrusted hostnames. Map the identity to
-one exact role. Remove every client-supplied copy of each proxy-only
-header below, then set a single value based on the validated session.
-Reject ambiguous or duplicate inputs. Never append a value to an incoming
-identity header. Keep proxy credentials and session data out of logs.
+1. Set `HB_PUBLIC_ORIGIN` to the exact browser origin such as
+   `https://backup.example.test` without a trailing slash. Reject other
+   hostnames at ingress. Keep cross-origin resource sharing disabled.
+2. Set `HB_SESSION_URL` to a trusted private HTTPS verification endpoint
+   reachable from the frontend container. Its certificate must validate
+   against the container's CA bundle. Keep this URL under infrastructure
+   control. The verifier receives the browser's Cookie header.
+3. [Nginx](../frontend/nginx.conf) uses `auth_request` on the SPA, assets,
+   API and API documentation. The internal `/_session` subrequest forwards
+   cookies without the request body, bearer credentials or identity headers.
+   Check session expiry, logout and revocation on every request. Return
+   401 for missing or expired sessions, 403 for denied access, or 2xx with
+   all five response headers below for a valid session. Return errors
+   directly on API requests so the SPA can handle expiry.
+4. Nginx overwrites the five proxy-only headers on `/api/` with values
+   from the verifier. It removes Cookie and Authorization, preserves
+   `Origin` and the browser's `X-HB-CSRF`, and forwards to
+   `BACKEND_ORIGIN=http://backend:8080` on the private bridge. Protect that
+   channel against interception. Reject ambiguous headers at ingress.
+   Never log request headers, cookies, tokens, bodies or session details.
 
-| Proxy-only header | Value |
+| Proxy-only header | Value supplied by the verifier |
 | --- | --- |
-| `X-HB-Proxy-Token` | Private token shared by the proxy and backend |
-| `X-HB-User` | Stable nonempty printable ASCII account identifier without commas |
-| `X-HB-Role` | `viewer` or `operator` |
-| `X-HB-Expires` | Session expiration as integer Unix seconds |
-| `X-HB-Session-CSRF` | CSRF secret from the authenticated server-side session |
+| `X-HB-Proxy-Token` | Private channel token matching the backend file |
+| `X-HB-User` | Stable nonempty printable ASCII account ID without commas |
+| `X-HB-Role` | Exactly `viewer` or `operator` |
+| `X-HB-Expires` | Future session expiration in integer Unix seconds |
+| `X-HB-Session-CSRF` | CSRF value bound to this authenticated session |
 
-Preserve the browser's original `Origin` and `X-HB-CSRF`. Never fill in a
-missing browser header or derive a trusted session value from it. Do not
-forward login cookies or external identity-provider bearer credentials to
-the application. A client that can supply the proxy token can impersonate
-an operator. Limit access to its file accordingly.
+Keep the verifier private. Anyone who obtains the channel token can forge an
+operator identity. At login, deliver a separate HttpOnly session cookie and
+an unpredictable per-session CSRF token in a JavaScript-readable
+`__Host-hb-csrf` cookie with Secure, SameSite=Strict, Path=/ and no Domain.
+Rotate both on login. The verifier must derive its CSRF response from trusted
+session state. Nginx's internal check does not establish a login or issue
+browser cookies.
 
-## Session and CSRF handling
+For every method except GET and HEAD the client sends the current CSRF value
+as `X-HB-CSRF`. The API compares it with the trusted session value and
+requires the exact Origin. Reads may omit Origin. A foreign Origin, a CSRF
+mismatch or insufficient permissions returns 403. Missing, expired or
+unverified identity returns 401. The UI clears private query data, cancels
+outstanding requests and asks for a new login after 401. Check Runs before
+retrying an operation that might already have started. Never replay a write
+automatically. Responses use `Cache-Control: no-store`.
 
-At authentication, create an independent, unpredictable CSRF token per
-session. Use a secure server-side random generator and a cookie-safe ASCII
-encoding such as base64url. Rotate the token with the session. Keep the
-login credential in a separate HttpOnly cookie.
+Viewers may read data and POST `/api/v1/settings/retention/preview` with the
+same Origin and CSRF checks. Other writes, including connection tests,
+require an operator. Neither role can initiate a restore. The API exposes
+only the verified actor and role to route handlers through `request.state`.
 
-Give the SPA the CSRF value in `__Host-hb-csrf` with `Secure`,
-`SameSite=Strict`, `Path=/` and no Domain attribute. This cookie must be
-readable by the SPA. For each request other than GET or HEAD, the SPA
-copies the current token to `X-HB-CSRF`. The backend compares that header
-against the proxy-supplied session value. Cookie contents alone grant no
-access. Do not place tokens in URLs or local storage.
+## Deployment inputs
 
-Set `HB_PUBLIC_ORIGIN` to the exact browser origin, for example
-`https://backup.example.test`, with no trailing slash. Keep cross-origin
-resource sharing disabled. A foreign Origin is rejected on application
-reads as well. An absent Origin is permitted only for reads.
+Use [the sample environment](../deploy/.env.sample) for file **paths** and
+non-secret settings. Provide the following files outside Git. They must be
+readable by the backend container's non-root user.
 
-## Backend and monitoring
+| Compose host path | Backend setting | Purpose |
+| --- | --- | --- |
+| `HB_PROXY_TOKEN_PATH` | `HB_PROXY_TOKEN_FILE` | Channel token shared with the verifier |
+| `HB_METRICS_TOKEN_PATH` | `HB_METRICS_TOKEN_FILE` | Separate private monitoring token |
+| `HB_PROFILES_PATH` | `HB_PROFILES_FILE` | Infrastructure-approved source profiles |
 
-Install `AccessMiddleware` from `app.core.access` on the entire FastAPI app.
-Mount two independently generated high-entropy tokens as read-only files.
-Use one printable ASCII token per file without spaces or commas. A trailing
-newline is allowed. Supply each file path through its own setting.
+Generate the two tokens independently with high entropy. Use one printable
+ASCII value per file without commas or spaces. A trailing newline is allowed.
+Missing, unreadable or empty token files deny access. The backend reads the
+mounted files per request. After rotation, verify the container sees the
+new files, especially when replacing a bind-mounted file by rename.
 
-- `HB_PROXY_TOKEN_FILE` authenticates the proxy.
-- `HB_METRICS_TOKEN_FILE` authenticates the private scraper using
-  `Authorization: Bearer <token>` on `/metrics`.
+The frontend's `/health` checks Nginx only. Private backend `/health` and
+`/ready` accept anonymous reads. A private scraper must use
+`Authorization: Bearer <token>` against backend `/metrics`. Keep monitoring
+off the browser ingress. A session grants no metrics access.
 
-Missing, unreadable or empty token files deny access to their respective
-surface. Updated file contents take effect on the next request. Keep
-`/metrics` off public ingress. Only `/health` and `/ready` allow anonymous
-reads. These endpoints must expose minimal process and readiness results.
+## Source profiles
 
-Viewers can read application data and POST a retention preview at
-`/api/v1/settings/retention/preview`. The preview still requires both
-Origin and CSRF protection. Other writes require an operator. Neither
-role grants production restore authority. Handlers receive
-`request.state.actor` and `request.state.role`. The middleware removes
-credentials and sets `Cache-Control: no-store`.
+The JSON file maps a stable profile ID to exactly `plugin_name` and
+`config`. This example uses the controller's own SQLite source.
 
-Invalid or expired authentication returns 401. Clear cached private data
-and require a fresh login. A forbidden operation or failed request-origin
-or CSRF check returns 403. Never automatically replay a write after a new
-login. A session expiring during an already admitted operation prevents
-new requests and does not establish whether the earlier operation finished.
+```json
+{
+  "catalog": {
+    "plugin_name": "homelab_backup",
+    "config": {"database_path": "/app/db/homelab_backup.db"}
+  }
+}
+```
+
+Choose non-sensitive IDs of 1–80 ASCII letters, digits, dots, underscores
+or hyphens, starting with a letter or digit. Profiles can contain service
+credentials. Keep them read-only, out of browser state and logs, and
+separately recoverable. Use dedicated least-privilege source accounts.
+Where the plugin defines a mode, supply `source`. Provision only the
+necessary read-only source mounts and network routes. The sample stack
+mounts the backup store and application database only.
+
+The UI lists profile IDs and plugin names. The API validates the chosen
+configuration against the plugin schema when saving or probing a binding.
+Only a profile reference is stored on new targets. Missing or invalid
+bindings appear as **Unbound**. This includes old targets with embedded
+configuration. An operator must explicitly rebind each one. Recheck the
+source identity and schedule before relying on it. Rebinding does not erase
+previous database copies or logs. Protect them and rotate exposed credentials.
+
+## Host privileges unavailable in the web scheduler
+
+[Profile resolution](../backend/app/core/profiles.py) excludes restore
+destinations and the plugins below. Their presence in the plugin registry
+or previous drill evidence does not mean they can currently capture data.
+
+| Plugin | Operations requiring separation |
+| --- | --- |
+| Gitea | Docker socket inspection, exec, stop/start, helper containers and archive transfer |
+| Vaultwarden | Docker socket reads of image and container metadata and files, exec, stop/start and a snapshot helper with access to sensitive vault data |
+| WordPress | Executes a configurable WP-CLI binary against a mounted site and accesses its files and database |
+
+Keep the Docker socket and host execution credentials out of the web
+deployment. These sources require a separately restricted executor before
+capture can resume. Other plugins can require dedicated database clients,
+read-only file access or narrowly scoped HTTP credentials. A successful
+profile check establishes connectivity only.
 
 ## Local verification
 
-From `backend/`, run `.venv/bin/python -m pytest -q tests/test_access.py`.
-These tests use a disposable application and synthetic credentials.
-They do not establish that a deployed proxy strips client headers,
-isolates the backend port or enforces session revocation.
+From `backend/` run the synthetic middleware and application tests.
+
+```sh
+.venv/bin/python -m pytest -q tests/test_access.py tests/test_api/test_profile_privacy.py
+```
+
+The tests use a disposable catalog and temporary credentials. Deployment
+verification still needs evidence for the actual TLS boundary, session
+revocation, header replacement, token rotation and backend isolation.

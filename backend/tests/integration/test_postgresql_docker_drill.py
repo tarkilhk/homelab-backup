@@ -135,6 +135,9 @@ def _managed_drill_resources(
         _docker("network", "create", "--internal", "--label", f"{_LABEL}=1", network)
         for volume in volumes:
             _docker("volume", "create", "--label", f"{_LABEL}=1", volume)
+        # Provision once. Rewriting the marker on capture could hide a wrong mount.
+        with (backup_root / ".hb-repository-id").open("x", encoding="utf-8") as marker:
+            marker.write("synthetic-drill")
         yield runner_image
     finally:
         names = _docker("ps", "--all", "--format", "{{.Names}}", check=False).stdout.splitlines()
@@ -426,27 +429,21 @@ from app.plugins.postgresql.plugin import PostgreSQLPlugin
 from app.models import Job, Tag, Target, TargetRun, TargetTag
 
 request = json.load(sys.stdin)
-with tempfile.NamedTemporaryFile(mode="w", dir="/tmp", delete=False) as profile:
-    json.dump({"drill": {"plugin_name": "postgresql", "config": request["config"]}}, profile)
-    os.environ["HB_PROFILES_FILE"] = profile.name
+os.environ["HB_REPOSITORY_ID"] = "synthetic-drill"
 if request.get("pg_dump_path"):
     postgresql_core.PG_DUMP16 = request["pg_dump_path"]
-    backup = PostgreSQLPlugin.backup
-    dump_failed = False
-
-    async def verify_dump_failure(self, context):
-        global dump_failed
-        try:
-            return await backup(self, context)
-        except RuntimeError as exc:
-            dump_failed = "pg_dump failed" in str(exc)
-            raise
-
-    PostgreSQLPlugin.backup = verify_dump_failure
 
 async def main():
     plugin = PostgreSQLPlugin(name="postgresql")
     config = request["config"]
+    if request.get("pg_dump_path"):
+        # Exercise the injected failing binary directly. A fresh scheduler
+        # process deliberately inherits no monkeypatched module constants.
+        await plugin.backup(BackupContext(
+            job_id="drill", target_id="postgresql-source", config=config,
+            metadata={"target_slug": "postgresql-source"},
+        ))
+        raise AssertionError("Injected dump failure did not occur")
     assert await plugin.test(config) is True
     status = await plugin.get_status(BackupContext(
         job_id="postgresql-exact-drill-status",
@@ -483,9 +480,6 @@ async def main():
         run = run_job_immediately(session, job.id, triggered_by="exact_postgresql_drill")
         target_run = session.query(TargetRun).filter(TargetRun.run_id == run.id).one()
         if run.status != "success" or target_run.status != "success":
-            if request.get("pg_dump_path") and dump_failed:
-                assert target_run.message == "Backup capture failed"
-                raise RuntimeError("pg_dump failed as injected")
             raise RuntimeError(target_run.message or run.message or "backup run failed")
         if not target_run.artifact_path:
             raise RuntimeError("backup run did not record an artifact")
@@ -493,6 +487,7 @@ async def main():
             "artifact_path": target_run.artifact_path,
             "run_status": run.status,
             "target_status": target_run.status,
+            "generation_id": target_run.generation_id,
             "artifact_bytes": target_run.artifact_bytes,
             "sha256": target_run.sha256,
             "source_identity": json.loads(target_run.source_identity_json),
@@ -501,7 +496,11 @@ async def main():
         json.dumps({"status": status, **result}) + "\n"
     )
 
-asyncio.run(main())
+with tempfile.NamedTemporaryFile(mode="w", dir="/tmp") as profile:
+    json.dump({"drill": {"plugin_name": "postgresql", "config": request["config"]}}, profile)
+    profile.flush()
+    os.environ["HB_PROFILES_FILE"] = profile.name
+    asyncio.run(main())
 """
 
 _RESTORE_SCRIPT = r"""
@@ -525,14 +524,11 @@ engine = create_engine(
 Base.metadata.create_all(bind=engine)
 Session = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 with Session() as session:
-    source_config = (
-        request["config"] if request.get("same_target") else {"mode": "source"}
-    )
     source = Target(
         name="PostgreSQL drill source",
         slug="postgresql-source",
         plugin_name="postgresql",
-        plugin_config_json=json.dumps(source_config),
+        plugin_config_json='{"profile_id":"drill"}',
     )
     destination = Target(
         name="PostgreSQL drill destination",
@@ -659,6 +655,17 @@ asyncio.run(main())
 """
 
 
+def _check_runner_mounts(name: str, *, restore: bool) -> None:
+    mounts = json.loads(_docker("inspect", "--format", "{{json .Mounts}}", name).stdout)
+    expected = [("/backups", True)]
+    if restore:
+        expected.append(("/app/restore_lab.py", False))
+    assert sorted((mount["Destination"], mount["RW"]) for mount in mounts) == sorted(expected)
+    assert _docker(
+        "inspect", "--format", "{{json .HostConfig.PortBindings}}", name
+    ).stdout.strip() in {"null", "{}"}
+
+
 def _run_backup(
     *,
     name: str,
@@ -715,17 +722,7 @@ def _run_backup(
         _BACKUP_SCRIPT,
     )
     try:
-        mounts = json.loads(_docker("inspect", "--format", "{{json .Mounts}}", name).stdout)
-        assert mounts == [
-            {
-                **mounts[0],
-                "Destination": "/backups",
-                "RW": True,
-            }
-        ]
-        assert _docker(
-            "inspect", "--format", "{{json .HostConfig.PortBindings}}", name
-        ).stdout.strip() in {"null", "{}"}
+        _check_runner_mounts(name, restore=False)
         completed = _docker(
             "start",
             "--attach",
@@ -775,6 +772,7 @@ def _run_restore(
                 "password": password,
             },
             "source_database_identity": {
+                "profile_id": "drill",
                 "host": source,
                 "port": 5432,
                 "database": _DATABASE,
@@ -828,6 +826,7 @@ def _run_restore(
         _RESTORE_SCRIPT,
     )
     try:
+        _check_runner_mounts(name, restore=True)
         completed = _docker(
             "start",
             "--attach",
@@ -1247,6 +1246,7 @@ RESET ROLE;
         assert not list(tmp_path.rglob("*.meta.json"))
 
         artifacts: list[Path] = []
+        generations: set[str] = set()
         sidecars: list[dict[str, Any]] = []
         for index, runner in enumerate(backup_runners):
             if index == 1:
@@ -1266,11 +1266,16 @@ RESET ROLE;
             assert status["database"] == _DATABASE
             assert result["run_status"] == "success"
             assert result["target_status"] == "success"
+            generation = result["generation_id"]
+            assert isinstance(generation, str) and uuid.UUID(generation).version == 4
+            assert generation not in generations
+            generations.add(generation)
             container_artifact = Path(cast(str, result["artifact_path"]))
             artifact = tmp_path / container_artifact.relative_to("/backups")
             assert result["artifact_bytes"] == artifact.stat().st_size
             assert result["sha256"] == _sha256(artifact)
             assert result["source_identity"] == {
+                "profile_id": "drill",
                 "database": _DATABASE,
                 "host": source,
                 "port": 5432,

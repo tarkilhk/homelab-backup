@@ -135,9 +135,11 @@ class GroupService:
 
         self.db.flush()
 
-        # Propagate to member targets: add TargetTag with origin='GROUP'
+        # Propagate to active member targets: add TargetTag with origin='GROUP'
         member_targets: list[Target] = (
-            self.db.query(Target).filter(Target.group_id == group_id).all()
+            self.db.query(Target)
+            .filter(Target.group_id == group_id, Target.archived_at.is_(None))
+            .all()
         )
         for tgt in member_targets:
             # Fetch existing GROUP-origin attachments for this group to avoid duplicates
@@ -179,12 +181,20 @@ class GroupService:
             GroupTag.group_id == group_id, GroupTag.tag_id.in_(tag_ids)
         ).delete(synchronize_session="fetch")
 
-        # De-propagate GROUP-origin attachments contributed by this group
-        self.db.query(TargetTag).filter(
-            TargetTag.origin == "GROUP",
-            TargetTag.source_group_id == group_id,
-            TargetTag.tag_id.in_(tag_ids),
-        ).delete(synchronize_session="fetch")
+        # De-propagate GROUP-origin attachments contributed by this group for active targets
+        active_target_ids = [
+            tid
+            for (tid,) in self.db.query(Target.id)
+            .filter(Target.group_id == group_id, Target.archived_at.is_(None))
+            .all()
+        ]
+        if active_target_ids and tag_ids:
+            self.db.query(TargetTag).filter(
+                TargetTag.origin == "GROUP",
+                TargetTag.source_group_id == group_id,
+                TargetTag.target_id.in_(active_target_ids),
+                TargetTag.tag_id.in_(tag_ids),
+            ).delete(synchronize_session="fetch")
 
         self.db.commit()
 
@@ -194,7 +204,19 @@ class GroupService:
         if g is None:
             raise KeyError("group_not_found")
 
-        targets: list[Target] = self.db.query(Target).filter(Target.id.in_(list(target_ids))).all()
+        ids = list(target_ids)
+        if ids:
+            archived_exists = (
+                self.db.query(Target.id)
+                .filter(Target.id.in_(ids), Target.archived_at.is_not(None))
+                .first()
+                is not None
+            )
+            if archived_exists:
+                raise KeyError("target_not_found")
+        targets: list[Target] = (
+            self.db.query(Target).filter(Target.id.in_(ids), Target.archived_at.is_(None)).all()
+        )
         # Get group tags to propagate
         group_tags = self.db.query(GroupTag).filter(GroupTag.group_id == group_id).all()
         tag_ids = [gt.tag_id for gt in group_tags]
@@ -237,8 +259,20 @@ class GroupService:
         return targets
 
     def remove_targets(self, group_id: int, target_ids: Sequence[int]) -> None:
-        # Move targets out of the group; remove only GROUP-origin rows for this group
-        targets: list[Target] = self.db.query(Target).filter(Target.id.in_(list(target_ids))).all()
+        # Move active targets out of the group; remove only GROUP-origin rows for this group
+        ids = list(target_ids)
+        if ids:
+            archived_exists = (
+                self.db.query(Target.id)
+                .filter(Target.id.in_(ids), Target.archived_at.is_not(None))
+                .first()
+                is not None
+            )
+            if archived_exists:
+                raise KeyError("target_not_found")
+        targets: list[Target] = (
+            self.db.query(Target).filter(Target.id.in_(ids), Target.archived_at.is_(None)).all()
+        )
         for tgt in targets:
             if tgt.group_id == group_id:
                 tgt.group_id = None

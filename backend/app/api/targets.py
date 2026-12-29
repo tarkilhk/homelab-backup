@@ -19,7 +19,6 @@ from app.schemas import (
     TargetUpdate,
 )
 from app.services import TagService, TargetService
-from app.services.targets import TargetDeletionConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -71,13 +70,13 @@ def delete_target(target_id: int, db: Session = Depends(get_session)) -> None:
         if str(exc).strip("'") == "target_not_found":
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
         raise
-    except TargetDeletionConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     return None
 
 
 @router.post("/{target_id}/test")
-async def test_target_connectivity(target_id: int, request: Request, db: Session = Depends(get_session)) -> dict:
+async def test_target_connectivity(
+    target_id: int, request: Request, db: Session = Depends(get_session)
+) -> dict:
     if request.query_params or await request.body():
         raise HTTPException(status_code=422, detail="Overrides are forbidden")
     try:
@@ -88,17 +87,17 @@ async def test_target_connectivity(target_id: int, request: Request, db: Session
 
 @router.get("/{target_id}/schedules", response_model=List[str])
 def list_target_schedules(target_id: int, db: Session = Depends(get_session)) -> List[str]:
-    # Ensure target exists
-    target = db.get(TargetModel, target_id)
+    # Ensure active target exists
+    svc = TargetService(db)
+    target = svc.get(target_id)
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
-    svc = TargetService(db)
     return svc.list_enabled_job_names_for_target(target_id)
 
 
 @router.get("/{target_id}/tags", response_model=List[TargetTagWithOrigin])
 def list_target_tags(target_id: int, db: Session = Depends(get_session)) -> List[dict]:
-    target = db.get(TargetModel, target_id)
+    target = TargetService(db).get(target_id)
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
     rows = (
@@ -117,8 +116,8 @@ def list_target_tags(target_id: int, db: Session = Depends(get_session)) -> List
 def add_direct_tags_to_target(
     target_id: int, payload: AddTagsToTarget, db: Session = Depends(get_session)
 ) -> List[dict]:
-    # Ensure target exists
-    target = db.get(TargetModel, target_id)
+    # Ensure active target exists
+    target = TargetService(db).get(target_id)
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
     # Create-if-missing tags and attach with origin='DIRECT'
@@ -154,7 +153,7 @@ def add_direct_tags_to_target(
 def remove_direct_tags_from_target(
     target_id: int, payload: RemoveTagsFromTarget, db: Session = Depends(get_session)
 ) -> List[dict]:
-    target = db.get(TargetModel, target_id)
+    target = TargetService(db).get(target_id)
     if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Target not found")
     # Normalize names

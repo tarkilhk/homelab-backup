@@ -79,4 +79,3 @@ def test_runs_filters_status_date_target(client: TestClient, db_session_override
     items = r.json()
     # All items should belong to runs of jobs associated with T1's tag
     assert all(it["job"]["tag_id"] == t1_tag_id for it in items)
-

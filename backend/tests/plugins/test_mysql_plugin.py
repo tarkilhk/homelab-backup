@@ -246,7 +246,7 @@ def test_mysql_target_persistence_enforces_the_runtime_contract(
         name="MySQL exact source",
         profile_id=approved_profile("mysql", source),
     )
-    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
+    assert json.loads(target.plugin_config_json) == {"profile_id": "test"}
 
     invalid_configs = (
         {key: value for key, value in source.items() if key != "mode"},

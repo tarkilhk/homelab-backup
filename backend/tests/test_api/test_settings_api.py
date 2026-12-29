@@ -59,7 +59,7 @@ class TestGetSettings:
     """Tests for GET /settings/ endpoint."""
 
     def test_returns_default_settings_on_first_call(self, app_with_db):
-        """First call creates and returns default settings."""
+        """First call returns unsaved defaults."""
         app, _ = app_with_db
         client = _test_client(app)
 
@@ -161,7 +161,7 @@ class TestRetentionPreview:
         data = response.json()
         assert "keep_count" in data
         assert "delete_count" in data
-        assert "deleted_paths" in data
+        assert "items" in data
         assert "suspended" in data["suspension_reason"]
 
     def test_preview_all_without_pair(self, app_with_db):
@@ -174,14 +174,9 @@ class TestRetentionPreview:
         assert response.status_code == 200
         data = response.json()
         assert "suspended" in data.pop("suspension_reason")
-        assert data == {
-            "targets_processed": 0,
-            "keep_count": 0,
-            "delete_count": 0,
-            "deleted_paths": [],
-            "failed_count": 0,
-            "failed_paths": [],
-        }
+        assert data["items"] == []
+        assert data["keep_count"] == data["delete_count"] == data["failed_count"] == 0
+        assert data["preview_id"] and data["observed_at"] and data["policy_revision"]
 
     def test_preview_rejects_partial_pair(self, app_with_db):
         """A pair-specific preview requires both identifiers."""
@@ -220,7 +215,16 @@ class TestRetentionRun:
         db.close()
 
         client = _test_client(app)
-        response = client.post("/settings/retention/run?confirmed=true")
+        preview = client.post("/settings/retention/preview").json()
+        response = client.post(
+            "/settings/retention/run", json={"preview_id": preview["preview_id"]}
+        )
+        assert (
+            client.post(
+                "/settings/retention/run", json={"preview_id": preview["preview_id"]}
+            ).status_code
+            == 409
+        )
 
         assert response.status_code == 200
         assert "suspended" in response.json()["suspension_reason"]
@@ -247,29 +251,15 @@ class TestRetentionRun:
         assert latest_run.started_at is not None
         db.close()
 
-    def test_run_retention_specific_pair_suspended(self, app_with_db):
-        """Pair-specific requests must enforce the same suspension."""
-        app, SessionLocal = app_with_db
-
-        # Create settings
-        db = SessionLocal()
-        settings = SettingsModel(
-            id=1,
-            global_retention_policy_json='{"rules": [{"unit": "day", "window": 7, "keep": 1}]}',
-        )
-        db.add(settings)
-        db.commit()
-        db.close()
-
+    def test_pair_cannot_apply_without_maintenance_ledger(self, app_with_db):
+        app, _ = app_with_db
         client = _test_client(app)
-        response = client.post("/settings/retention/run?job_id=1&target_id=1&confirmed=true")
-
-        # Should return retention result (even if empty)
-        assert response.status_code == 200
-        data = response.json()
-        assert "keep_count" in data
-        assert data["delete_count"] == 0
-        assert "suspended" in data["suspension_reason"]
+        pair = "?job_id=1&target_id=1"
+        token = client.post("/settings/retention/preview" + pair).json()["preview_id"]
+        assert (
+            client.post("/settings/retention/run" + pair, json={"preview_id": token}).status_code
+            == 503
+        )
 
     def test_run_requires_explicit_confirmation(self, app_with_db):
         """Destructive retention cannot be invoked without an explicit gate."""
@@ -278,7 +268,7 @@ class TestRetentionRun:
 
         response = client.post("/settings/retention/run")
 
-        assert response.status_code == 400
+        assert response.status_code == 422
         from app.models import MaintenanceRun as MaintenanceRunModel
 
         db = SessionLocal()
@@ -286,3 +276,21 @@ class TestRetentionRun:
             assert db.query(MaintenanceRunModel).count() == 0
         finally:
             db.close()
+
+
+def test_manual_apply_rejects_unknown_preview(client, db_session_override):
+    from app.models import MaintenanceJob
+
+    db_session_override.add(
+        MaintenanceJob(
+            key="retention_cleanup_manual",
+            job_type="retention_cleanup",
+            name="Manual",
+            schedule_cron="0 0 1 1 *",
+        )
+    )
+    db_session_override.commit()
+    assert (
+        client.post("/api/v1/settings/retention/run", json={"preview_id": "invalid"}).status_code
+        == 409
+    )

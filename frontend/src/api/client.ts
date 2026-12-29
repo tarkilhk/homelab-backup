@@ -108,6 +108,7 @@ export type ProtectionGapReason =
   | 'not_scheduled'
   | 'never_succeeded'
   | 'scheduled_backup_missing'
+  | 'evidence_unavailable'
 
 export type TargetProtectionSummary = {
   target_id: number
@@ -140,6 +141,9 @@ export type TargetProtectionSummary = {
   next_run_at: string | null
   consecutive_failures: number
   gap_reason: ProtectionGapReason | null
+  evidence_status: string
+  observed_at: string | null
+  next_action: string | null
 }
 
 // Retention policy types
@@ -164,16 +168,31 @@ export type SettingsUpdate = {
   global_retention_policy_json?: string | null
 }
 
+export type RetentionDecision = 'keep' | 'delete' | 'failed' | 'deleted'
+
+export type RetentionItem = {
+  id: number
+  target_id: number
+  bytes: number
+  decision: RetentionDecision
+  reason: string
+}
+
 export type RetentionPreviewResult = {
-  suspension_reason: string
-  targets_processed?: number
+  preview_id: string
+  observed_at: string
+  policy_revision: string
+  suspension_reason: string | null
+  targets_processed: number
   keep_count: number
   delete_count: number
-  deleted_paths: string[]
-  kept_paths: string[]
+  held_bytes: number
+  free_bytes: number | null
   failed_count: number
-  failed_paths: string[]
+  items: RetentionItem[]
 }
+
+export type RetentionRunResult = RetentionPreviewResult
 
 // Maintenance types
 export type MaintenanceJob = {
@@ -356,13 +375,15 @@ export const api = {
     const q = params.toString()
     return request<RetentionPreviewResult>(`/settings/retention/preview${q ? `?${q}` : ''}`, { method: 'POST' })
   },
-  runRetention: (confirmed: boolean, jobId?: number, targetId?: number) => {
+  runRetention: (previewId: string, jobId?: number, targetId?: number) => {
     const params = new URLSearchParams()
     if (jobId != null) params.set('job_id', String(jobId))
     if (targetId != null) params.set('target_id', String(targetId))
-    params.set('confirmed', String(confirmed))
     const q = params.toString()
-    return request<RetentionPreviewResult>(`/settings/retention/run${q ? `?${q}` : ''}`, { method: 'POST' })
+    return request<RetentionRunResult>(`/settings/retention/run${q ? `?${q}` : ''}`, {
+      method: 'POST',
+      body: JSON.stringify({ preview_id: previewId }),
+    })
   },
   // Maintenance
   listMaintenanceJobs: (visibleInUi?: boolean) => {

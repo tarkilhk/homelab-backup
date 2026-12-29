@@ -28,7 +28,7 @@ Each executor must read its plan fully, honor STOP conditions, and update status
 | 021 | Revalidate Jellyfin 10.11.11 recovery | P2 | L | 001 foundation; boundary/downtime/authority decisions | BLOCKED |
 | 022 | Revalidate Radarr, Sonarr, and Lidarr native recovery | P2 | L | 014 Servarr foundation | DONE (local) |
 | 023 | Promote plugin-local services through production rollout | P0 | XL | completed local plugin milestones; approved production changes | TODO |
-| [024](024-v2/README.md) | Build service-level recovery in Homelab Backup v2 | P0 | XL | 0.4.4 baseline and service inventory | TODO |
+| [024](024-v2/README.md) | Build service-level recovery in Homelab Backup v2 | P0 | XL | 0.4.4 baseline and service inventory | IN PROGRESS |
 
 Status: `TODO`, `IN PROGRESS`, `DONE`, `BLOCKED`, or `REJECTED`.
 

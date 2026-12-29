@@ -15,7 +15,6 @@ from app.models import Job
 from app.models import Run as RunModel
 from app.models import Tag, Target, TargetRun, TargetTag
 from app.services.jobs import (
-    JobDeletionConflictError,
     JobService,
     resolve_tag_to_targets,
     run_job_for_tag,
@@ -49,7 +48,12 @@ def session(approved_profile) -> Generator[Session, None, None]:
 
 
 def make_target(db: Session, name: str) -> Target:
-    t = Target(name=name, slug=name.lower(), plugin_name="profilarr", plugin_config_json='{"profile_id":"test"}' )
+    t = Target(
+        name=name,
+        slug=name.lower(),
+        plugin_name="profilarr",
+        plugin_config_json='{"profile_id":"test"}',
+    )
     db.add(t)
     db.commit()
     db.refresh(t)
@@ -156,6 +160,22 @@ def test_resolve_tag_to_targets_dedupes_origins(session: Session) -> None:
     targets = resolve_tag_to_targets(session, tag.id)
     ids = {t.id for t in targets}
     assert ids == {a.id, b.id}
+
+
+def test_resolve_tag_to_targets_skips_archived_targets(session: Session) -> None:
+    tag = make_tag(session, "ProdArchive")
+    a = make_target(session, "ArchivedTarget")
+    b = make_target(session, "ActiveTarget")
+    attach(session, a, tag, origin="DIRECT")
+    attach(session, b, tag, origin="DIRECT")
+
+    TargetService(session).delete(a.id)
+
+    targets = resolve_tag_to_targets(session, tag.id)
+    assert [t.id for t in targets] == [b.id]
+    persisted_a = session.get(Target, a.id)
+    assert persisted_a is not None
+    assert persisted_a.archived_at is not None
 
 
 def test_no_overlap_skip_when_running(session: Session) -> None:
@@ -498,11 +518,16 @@ def test_scheduler_update_failure_does_not_fail_job_operation(monkeypatch, sessi
 
     # Job deletion should still succeed even if scheduler update fails
     svc.delete(job.id)
-    # Verify job was deleted from DB
-    assert session.query(Job).filter(Job.id == job.id).first() is None
+    # Verify job was archived in DB and hidden from active queries
+    persisted = session.get(Job, job.id)
+    assert persisted is not None
+    assert persisted.archived_at is not None
+    assert persisted.enabled is False
+    assert svc.get(job.id) is None
+    assert all(item.id != job.id for item in svc.list())
 
 
-def test_scheduled_job_execution_success(monkeypatch, session):
+def test_scheduled_job_execution_success(inline_capture, tmp_path, monkeypatch, session):
     """Test that _scheduled_job creates run and marks success."""
     import tempfile
 
@@ -536,7 +561,7 @@ def test_scheduled_job_execution_success(monkeypatch, session):
 
         async def backup(self, context):
             with tempfile.NamedTemporaryFile(
-                prefix="backup-test-", suffix=".txt", delete=False
+                dir=tmp_path, prefix="backup-test-", suffix=".txt", delete=False
             ) as artifact:
                 artifact.write(b"test backup")
                 path = artifact.name
@@ -549,9 +574,7 @@ def test_scheduled_job_execution_success(monkeypatch, session):
         async def get_status(self, context):
             return {"ok": True}
 
-    import app.core.scheduler as sched
-
-    monkeypatch.setattr(sched, "get_plugin", lambda name: SuccessPlugin())
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: SuccessPlugin())
 
     # Execute scheduled job
     _scheduled_job(job.id)
@@ -567,7 +590,7 @@ def test_scheduled_job_execution_success(monkeypatch, session):
     assert run.finished_at is not None
 
 
-def test_scheduled_job_handles_plugin_errors(monkeypatch, session):
+def test_scheduled_job_handles_plugin_errors(inline_capture, monkeypatch, session):
     """Test that _scheduled_job handles plugin errors gracefully."""
     from app.core.db import get_session
     from app.core.scheduler import _scheduled_job
@@ -605,7 +628,7 @@ def test_scheduled_job_handles_plugin_errors(monkeypatch, session):
 
     import app.core.scheduler as sched
 
-    monkeypatch.setattr(sched, "get_plugin", lambda name: FailingPlugin())
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: FailingPlugin())
     monkeypatch.setattr(sched, "send_failure_email", lambda *_: None)
 
     # Execute scheduled job
@@ -623,7 +646,9 @@ def test_scheduled_job_handles_plugin_errors(monkeypatch, session):
     assert "failed" in run.message.lower()
 
 
-def test_run_job_immediately_shares_logic_with_scheduled_job(monkeypatch, session):
+def test_run_job_immediately_shares_logic_with_scheduled_job(
+    inline_capture, tmp_path, monkeypatch, session
+):
     """Test that run_job_immediately uses the same execution logic."""
     import tempfile
 
@@ -648,7 +673,7 @@ def test_run_job_immediately_shares_logic_with_scheduled_job(monkeypatch, sessio
 
         async def backup(self, context):
             with tempfile.NamedTemporaryFile(
-                prefix="backup-test-", suffix=".txt", delete=False
+                dir=tmp_path, prefix="backup-test-", suffix=".txt", delete=False
             ) as artifact:
                 artifact.write(b"test backup")
                 path = artifact.name
@@ -661,9 +686,7 @@ def test_run_job_immediately_shares_logic_with_scheduled_job(monkeypatch, sessio
         async def get_status(self, context):
             return {"ok": True}
 
-    import app.core.scheduler as sched
-
-    monkeypatch.setattr(sched, "get_plugin", lambda name: SuccessPlugin())
+    monkeypatch.setattr("app.core.capture.get_plugin", lambda name: SuccessPlugin())
 
     # Execute job immediately
     run = run_job_immediately(session, job.id, triggered_by="manual_test")
@@ -697,6 +720,8 @@ def test_run_jobs_by_tag_creates_real_auditable_runs(session: Session) -> None:
     tag = make_tag(session, "RunByTag")
     first = make_job(session, tag, name="First")
     second = make_job(session, tag, name="Second")
+    archived = make_job(session, tag, name="ArchivedJob")
+    JobService(session).delete(archived.id)
 
     runs = run_jobs_by_tag(tag.id, session)
 
@@ -706,7 +731,7 @@ def test_run_jobs_by_tag_creates_real_auditable_runs(session: Session) -> None:
     assert session.query(RunModel).count() == 2
 
 
-def test_job_delete_without_history_does_not_create_archive_sentinel(
+def test_job_delete_without_history_archives_and_does_not_create_sentinel(
     monkeypatch: pytest.MonkeyPatch,
     session: Session,
 ) -> None:
@@ -726,14 +751,20 @@ def test_job_delete_without_history_does_not_create_archive_sentinel(
 
     svc.delete(job.id)
 
-    assert session.get(Job, job.id) is None
+    persisted_job = session.get(Job, job.id)
+    assert persisted_job is not None
+    assert persisted_job.archived_at is not None
+    assert persisted_job.enabled is False
+    assert svc.get(job.id) is None
+    assert all(item.id != job.id for item in svc.list())
+    assert all(item.job_id != job.id for item in svc.upcoming())
     assert removed_job_ids == [job.id]
     assert TargetService(session).list_enabled_job_names_for_target(target.id) == []
     assert session.query(Tag).filter(Tag.slug == "archived").first() is None
     assert session.query(Job).filter(Job.name == "N/A").first() is None
 
 
-def test_job_delete_with_history_refuses_and_preserves_runs_and_schedule_ownership(
+def test_job_delete_with_history_archives_and_preserves_runs_and_disables_schedule(
     monkeypatch: pytest.MonkeyPatch,
     session: Session,
 ) -> None:
@@ -766,17 +797,19 @@ def test_job_delete_with_history_refuses_and_preserves_runs_and_schedule_ownersh
     session.commit()
     session.refresh(target_run)
 
-    with pytest.raises(JobDeletionConflictError, match="history"):
-        svc.delete(job.id)
+    svc.delete(job.id)
 
-    # Scheduler ownership and DB state must remain completely untouched
-    assert removed_job_ids == []
+    # Scheduler disabled and job archived in DB without deleting or reparenting
+    assert removed_job_ids == [job.id]
     persisted_job = session.get(Job, job.id)
     assert persisted_job is not None
-    assert persisted_job.enabled is True
+    assert persisted_job.archived_at is not None
+    assert persisted_job.enabled is False
     assert persisted_job.schedule_cron == "0 2 * * *"
-    assert any(item.job_id == job.id for item in svc.upcoming())
-    assert TargetService(session).list_enabled_job_names_for_target(target.id) == ["GuardedJob"]
+    assert svc.get(job.id) is None
+    assert all(item.id != job.id for item in svc.list())
+    assert all(item.job_id != job.id for item in svc.upcoming())
+    assert TargetService(session).list_enabled_job_names_for_target(target.id) == []
 
     # History stays attached to the original job with no sentinel created
     persisted_run = session.get(RunModel, run.id)
@@ -788,6 +821,14 @@ def test_job_delete_with_history_refuses_and_preserves_runs_and_schedule_ownersh
     assert persisted_tr.target_id == target.id
     assert session.query(Tag).filter(Tag.slug == "archived").first() is None
     assert session.query(Job).filter(Job.name == "N/A").first() is None
+
+    # Operations on archived jobs are rejected
+    with pytest.raises(KeyError, match="job_not_found"):
+        svc.update(job.id, name="Nope")
+    with pytest.raises(KeyError, match="job_not_found"):
+        svc.delete(job.id)
+    with pytest.raises(ValueError, match="Job not found"):
+        svc.run_now(job.id)
 
 
 def test_job_delete_with_failed_or_restore_run_and_existing_sentinel_does_not_reparent(
@@ -801,13 +842,12 @@ def test_job_delete_with_failed_or_restore_run_and_existing_sentinel_does_not_re
     )
 
     # Pre-seed a legacy archived sentinel to prove delete never reparents runs to it
+    # and active listing no longer relies on the sentinel name/cron filter.
     archived_tag = Tag(display_name="Archived")
     session.add(archived_tag)
     session.commit()
     session.refresh(archived_tag)
-    sentinel = Job(
-        tag_id=archived_tag.id, name="N/A", schedule_cron="0 0 1 1 *", enabled=False
-    )
+    sentinel = Job(tag_id=archived_tag.id, name="N/A", schedule_cron="0 0 1 1 *", enabled=False)
     session.add(sentinel)
     session.commit()
     session.refresh(sentinel)
@@ -827,13 +867,19 @@ def test_job_delete_with_failed_or_restore_run_and_existing_sentinel_does_not_re
     session.refresh(restore_run)
 
     for job, run in ((failed_job, failed_run), (restore_job, restore_run)):
-        with pytest.raises(JobDeletionConflictError, match="history"):
-            svc.delete(job.id)
-        assert session.get(Job, job.id) is not None
+        svc.delete(job.id)
+        persisted = session.get(Job, job.id)
+        assert persisted is not None
+        assert persisted.archived_at is not None
+        assert persisted.enabled is False
         refreshed_run = session.get(RunModel, run.id)
         assert refreshed_run is not None
         assert refreshed_run.job_id == job.id
         assert refreshed_run.job_id != sentinel.id
 
-    assert removed_job_ids == []
+    assert removed_job_ids == [failed_job.id, restore_job.id]
     assert session.query(RunModel).filter(RunModel.job_id == sentinel.id).count() == 0
+    listed_ids = [item.id for item in svc.list()]
+    assert sentinel.id in listed_ids
+    assert failed_job.id not in listed_ids
+    assert restore_job.id not in listed_ids

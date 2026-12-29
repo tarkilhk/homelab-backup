@@ -737,6 +737,7 @@ from app.models import Job, Tag, Target, TargetRun, TargetTag
 from app.plugins.calcom import CalcomPlugin
 
 request = json.load(sys.stdin)
+os.environ["HB_REPOSITORY_ID"] = "synthetic-drill"
 with tempfile.NamedTemporaryFile(mode="w", dir="/tmp", delete=False) as profile:
     json.dump({"drill": {"plugin_name": "calcom", "config": request["config"]}}, profile)
     os.environ["HB_PROFILES_FILE"] = profile.name
@@ -851,6 +852,7 @@ def _run_backup(
     password: str,
     runner_image: str,
 ) -> dict[str, object]:
+    (backup_root / ".hb-repository-id").write_text("synthetic-drill")
     request = json.dumps(
         {
             "config": {

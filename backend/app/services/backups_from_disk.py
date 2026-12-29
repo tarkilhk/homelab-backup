@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
+from app.core.plugins.loader import list_plugins
 from app.core.plugins.sidecar import read_backup_sidecar
-from app.models import TargetRun
+from app.services.storage import repository_root
 
 
 class BackupFromDisk:
@@ -48,148 +50,89 @@ class BackupsFromDiskService:
         *,
         backup_base_path: Optional[str] = None,
     ) -> List[BackupFromDisk]:
-        """Scan the backup directory and return all backup artifacts found on disk.
+        """Scan the verified backup repository and return finalized backup artifacts on disk.
 
-        This method returns ALL backup artifacts found on disk, regardless of whether
-        they are tracked in the database. This allows users to restore from any
-        backup file available on disk.
-
-        Args:
-            backup_base_path: Base path for backups (defaults to /backups or BACKUP_BASE_PATH env)
-
-        Returns:
-            List of BackupFromDisk objects representing artifacts found on disk
+        Raises OSError / RepositoryError / PermissionError if the repository identity
+        cannot be verified or if any directory or file cannot be read during the scan.
+        Never silently returns partial results on midway permission or I/O failures.
         """
-        if backup_base_path is None:
-            backup_base_path = os.environ.get("BACKUP_BASE_PATH", "/backups")
-
-        if not os.path.exists(backup_base_path):
-            return []
+        root = repository_root(Path(backup_base_path) if backup_base_path is not None else None)
+        known_plugins = {plugin["key"] for plugin in list_plugins()}
 
         artifacts: List[BackupFromDisk] = []
 
-        # Walk the directory structure: /backups/<target_slug>/<YYYY-MM-DD>/...
-        try:
-            for target_slug_dir in Path(backup_base_path).iterdir():
-                if not target_slug_dir.is_dir():
+        # Walk the directory structure: <root>/<target_slug>/<YYYY-MM-DD>/...
+        for target_slug_dir in root.iterdir():
+            if target_slug_dir.is_symlink() or not target_slug_dir.is_dir():
+                continue
+
+            target_slug = target_slug_dir.name
+
+            # Skip hidden directories and special directories
+            if target_slug.startswith("."):
+                continue
+
+            for date_dir in target_slug_dir.iterdir():
+                if date_dir.is_symlink() or not date_dir.is_dir():
                     continue
 
-                target_slug = target_slug_dir.name
-
-                # Skip hidden directories and special directories
-                if target_slug.startswith("."):
+                date_str = date_dir.name
+                # Validate date format YYYY-MM-DD
+                if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
                     continue
 
-                for date_dir in target_slug_dir.iterdir():
-                    if not date_dir.is_dir():
+                # Scan for artifact files in this date directory
+                for file_path in date_dir.iterdir():
+                    if file_path.is_symlink() or not file_path.is_file():
                         continue
 
-                    date_str = date_dir.name
-                    # Validate date format YYYY-MM-DD
-                    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+                    # Skip sidecar files and hidden files
+                    if file_path.name.endswith(".meta.json") or file_path.name.startswith("."):
                         continue
 
-                    # Scan for artifact files in this date directory
-                    for file_path in date_dir.iterdir():
-                        if not file_path.is_file() or file_path.is_symlink():
-                            continue
+                    artifact_path = str(file_path)
 
-                        # Skip sidecar files and hidden files
-                        if file_path.name.endswith(".meta.json") or file_path.name.startswith("."):
-                            continue
+                    # Fail loudly on stat errors rather than silently dropping unreadable files
+                    stat_result = file_path.stat(follow_symlinks=False)
+                    file_size = stat_result.st_size
+                    modified_at = datetime.fromtimestamp(stat_result.st_mtime).isoformat()
 
-                        artifact_path = str(file_path)
+                    if file_size <= 0:
+                        continue
 
-                        # Get file metadata
-                        try:
-                            stat = file_path.stat()
-                            file_size = stat.st_size
-                            modified_at = datetime.fromtimestamp(stat.st_mtime).isoformat()
-                        except OSError:
-                            continue
+                    # Check sidecar readability explicitly so permission errors are never swallowed
+                    sidecar_path = Path(f"{artifact_path}.meta.json")
+                    try:
+                        sidecar_stat = sidecar_path.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if (
+                        not stat.S_ISREG(sidecar_stat.st_mode)
+                        or not 0 < sidecar_stat.st_size <= 4 * 1024 * 1024
+                    ):
+                        continue
+                    if not os.access(sidecar_path, os.R_OK):
+                        raise PermissionError(f"Sidecar is not readable: {sidecar_path.name}")
 
-                        if file_size <= 0:
-                            continue
-
-                        # Only finalized artifacts with valid recovery metadata
-                        # are exposed to destructive restore workflows.
-                        sidecar_data = read_backup_sidecar(artifact_path)
-                        sidecar_artifact = (
-                            sidecar_data.get("artifact_path") if sidecar_data is not None else None
-                        )
-                        if (
-                            sidecar_data
-                            and isinstance(sidecar_artifact, str)
-                            and Path(sidecar_artifact).resolve() == file_path.resolve()
-                        ):
-                            # Use sidecar metadata
-                            artifacts.append(
-                                BackupFromDisk(
-                                    artifact_path=artifact_path,
-                                    target_slug=sidecar_data.get("target_slug") or target_slug,
-                                    date=(
-                                        sidecar_data.get("created_at", "").split("T")[0]
-                                        if sidecar_data.get("created_at")
-                                        else date_str
-                                    ),
-                                    plugin_name=sidecar_data.get("plugin_name"),
-                                    file_size=file_size,
-                                    modified_at=modified_at,
-                                    metadata_source="sidecar",
-                                )
+                    # A sidecar is untrusted input. Never echo arbitrary metadata.
+                    sidecar_data = read_backup_sidecar(artifact_path)
+                    if (
+                        sidecar_data
+                        and sidecar_data.get("artifact_path") == artifact_path
+                        and sidecar_data.get("target_slug") == target_slug
+                        and isinstance(sidecar_data.get("plugin_name"), str)
+                        and sidecar_data["plugin_name"] in known_plugins
+                    ):
+                        artifacts.append(
+                            BackupFromDisk(
+                                artifact_path=artifact_path,
+                                target_slug=target_slug,
+                                date=date_str,
+                                plugin_name=sidecar_data["plugin_name"],
+                                file_size=file_size,
+                                modified_at=modified_at,
+                                metadata_source="sidecar",
                             )
-
-        except PermissionError:
-            # If we can't read the directory, return empty list
-            pass
-        except Exception:
-            # Log but don't fail - return what we found so far
-            pass
+                        )
 
         return artifacts
-
-    def _infer_plugin_from_filename(self, filename: str) -> Optional[str]:
-        """Infer plugin name from filename pattern.
-
-        Common patterns:
-        - {plugin}-backup-{timestamp}.{ext}
-        - {plugin}-dump-{timestamp}.{ext}
-        - {plugin}-teleporter-{timestamp}.{ext}
-        - {plugin}-export-{timestamp}.{ext}
-        - {plugin}-db-{timestamp}.{ext}
-        """
-        # Remove extension
-        name_without_ext = os.path.splitext(filename)[0]
-
-        # Common patterns to match
-        patterns = [
-            r"^([a-z]+)-backup-",
-            r"^([a-z]+)-dump-",
-            r"^([a-z]+)-dumpall-",
-            r"^([a-z]+)-teleporter-",
-            r"^([a-z]+)-export-",
-            r"^([a-z]+)-db-",
-        ]
-
-        for pattern in patterns:
-            match = re.match(pattern, name_without_ext.lower())
-            if match:
-                plugin_candidate = match.group(1)
-                # Validate against known plugin names
-                known_plugins = {
-                    "pihole",
-                    "postgresql",
-                    "mysql",
-                    "vaultwarden",
-                    "jellyfin",
-                    "wordpress",
-                    "calcom",
-                    "sonarr",
-                    "lidarr",
-                    "radarr",
-                    "invoiceninja",
-                }
-                if plugin_candidate in known_plugins:
-                    return plugin_candidate
-
-        return None

@@ -10,11 +10,11 @@ Responsibilities:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
 import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Literal, Optional
@@ -25,11 +25,10 @@ from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.capture import CaptureError, Failure, run_capture
 from app.core.db import SessionLocal
 from app.core.notifier import send_failure_email
-from app.core.plugins.artifacts import validate_backup_artifact
 from app.core.plugins.base import BackupContext
-from app.core.plugins.loader import get_plugin
 from app.core.profiles import ProfileError, bound_source
 from app.core.target_locks import get_target_operation_lock
 from app.domain.enums import (
@@ -50,8 +49,8 @@ from app.services.retention import apply_retention, apply_retention_all
 
 logger = logging.getLogger(__name__)
 
-_PROFILE_REJECTED = "Target requires an approved source profile"
-_CAPTURE_FAILED = "Backup capture failed"
+_PROFILE_REJECTED = Failure.PROFILE.value
+_CAPTURE_FAILED = Failure.FAILED.value
 
 
 def _canonical_source_origin(value: object) -> str:
@@ -259,7 +258,7 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
 
     try:
         target = db.get(TargetModel, target_id)
-        if target is None:
+        if target is None or target.archived_at is not None or job.archived_at is not None:
             raise ProfileError("Target missing")
         profile = bound_source(target.plugin_name, target.plugin_config_json)
         plugin_key = profile.plugin_name
@@ -267,7 +266,7 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         target_slug = target.slug
 
         # Snapshot only restore provenance before handing mutable config to the plugin.
-        source_identity = {}
+        source_identity: dict[str, object] = {}
         if plugin_key in {"postgresql", "calcom", "hindsight"}:
             source_identity = {
                 key: config_dict[key]
@@ -277,16 +276,13 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         if plugin_key == "invoiceninja":
             source_identity["base_url"] = _canonical_source_origin(config_dict["base_url"])
 
+        source_identity["profile_id"] = profile.profile_id
         ctx = BackupContext(
             job_id=str(job.id),
             target_id=str(target_id),
             config=config_dict,
-            metadata={"target_slug": target_slug},
+            metadata={"target_slug": target_slug, "profile_id": profile.profile_id},
         )
-        plugin = get_plugin(plugin_key)
-
-        result_container: dict[str, object] = {}
-
         _log_event(
             "plugin_start",
             job_id=job.id,
@@ -295,40 +291,19 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
             plugin=plugin_key,
         )
 
-        def _runner() -> None:
-            try:
-                result_container["result"] = asyncio.run(plugin.backup(ctx))
-            except (Exception, asyncio.CancelledError):
-                # Exceptions can include complete vendor payloads and credentials.
-                result_container["failed"] = True
-
-        th = threading.Thread(target=_runner, daemon=True)
-        th.start()
-        th.join()
-        if result_container.get("failed"):
-            raise RuntimeError(_CAPTURE_FAILED)
-        result = result_container.get("result")
-        artifact_path = result.get("artifact_path") if isinstance(result, dict) else None  # type: ignore[assignment]
-        if not artifact_path:
-            raise RuntimeError("Plugin did not return artifact_path")
-        validated_artifact = validate_backup_artifact(
-            str(artifact_path),
-            plugin,
-            ctx,
-        )
-        artifact_path = str(validated_artifact.path)
+        validated_artifact = run_capture(plugin_key, ctx)
+        artifact_path = validated_artifact.path
 
         finished_at = datetime.now(timezone.utc)
         target_run.finished_at = finished_at
         target_run.status = TargetRunStatus.SUCCESS.value
         target_run.message = "Run completed successfully"
+        target_run.generation_id = uuid.uuid4().hex
         target_run.artifact_path = artifact_path
         target_run.artifact_bytes = validated_artifact.size_bytes
         target_run.sha256 = validated_artifact.sha256
-        target_run.source_identity_json = (
-            json.dumps(source_identity, sort_keys=True, separators=(",", ":"))
-            if source_identity
-            else None
+        target_run.source_identity_json = json.dumps(
+            source_identity, sort_keys=True, separators=(",", ":")
         )
         target_run.logs_text = (
             target_run.logs_text or ""
@@ -347,7 +322,29 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
 
         # Apply retention cleanup for this job/target after successful backup
         try:
-            retention_result = apply_retention(db, job.id, target_id)
+            retention_result = apply_retention(db, job.id, target_id, lock_held=True)
+            if retention_result["failed_count"]:
+                from app.services.maintenance import MaintenanceService
+
+                maintenance = MaintenanceService(db).get_job_by_key("retention_cleanup_nightly")
+                if maintenance is not None:
+                    db.add(
+                        MaintenanceRunModel(
+                            maintenance_job_id=maintenance.id,
+                            started_at=finished_at,
+                            finished_at=datetime.now(timezone.utc),
+                            status=RunStatus.FAILED.value,
+                            message="Post-capture expiry failed",
+                            result_json=json.dumps(
+                                {
+                                    "failed_count": retention_result["failed_count"],
+                                    "deleted_count": retention_result["delete_count"],
+                                }
+                            ),
+                        )
+                    )
+                    db.commit()
+                _log_event("retention_post_backup_error", job_id=job.id, target_id=target_id)
             if reason := retention_result.get("suspension_reason"):
                 _log_event(
                     "retention_post_backup_suspended",
@@ -364,7 +361,8 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
                     kept=retention_result["keep_count"],
                 )
         except Exception:
-            # Log but don't fail the backup due to retention errors
+            db.rollback()
+            # Cleanup has its own outcome. The capture has already committed.
             _log_event(
                 "retention_post_backup_error",
                 job_id=job.id,
@@ -381,6 +379,9 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         # Only fixed diagnostics may cross the capture boundary.
         rejected = isinstance(exc, ProfileError)
         reason = _PROFILE_REJECTED if rejected else _CAPTURE_FAILED
+        if isinstance(exc, CaptureError):
+            reason = exc.failure.value
+            rejected = exc.failure == Failure.PROFILE
         finished_at = datetime.now(timezone.utc)
         target_run.finished_at = finished_at
         target_run.status = TargetRunStatus.FAILED.value
@@ -421,7 +422,7 @@ def run_job_immediately(db: Session, job_id: int, triggered_by: str = "manual") 
     """
     _log_event("manual_run_trigger", job_id=job_id, triggered_by=triggered_by)
     job = db.get(JobModel, job_id)
-    if job is None:
+    if job is None or job.archived_at is not None:
         _log_event("manual_job_missing", job_id=job_id)
         raise ValueError("Job not found")
     # Create parent run and perform per-target runs
@@ -535,6 +536,9 @@ def _run_manual_job_in_background(
     try:
         job = db.get(JobModel, job_id)
         run = db.get(RunModel, run_id)
+        if job is not None and job.archived_at is not None and run is not None:
+            _fail_run(db, run, message="Job was archived before dispatch")
+            return
         if job is None or run is None:
             _log_event("manual_run_missing", job_id=job_id, run_id=run_id)
             return
@@ -573,7 +577,7 @@ def trigger_job_async(db: Session, job_id: int, triggered_by: str = "manual") ->
     """Create a Run and dispatch job execution in a background thread."""
     _log_event("manual_run_trigger", job_id=job_id, triggered_by=triggered_by)
     job = db.get(JobModel, job_id)
-    if job is None:
+    if job is None or job.archived_at is not None:
         _log_event("manual_job_missing", job_id=job_id)
         raise ValueError("Job not found")
     run = _create_run(db, job, triggered_by)
@@ -610,7 +614,7 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
     """
     _log_event("scheduled_tick_start", job_id=job_id)
     job = db.get(JobModel, job_id)
-    if job is None:
+    if job is None or job.archived_at is not None or not job.enabled:
         _log_event("job_missing", job_id=job_id)
         return {"started": False, "results": []}
     if not job.tag_id:
@@ -620,6 +624,7 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
     persisted_job_id = int(job.id)
     session_factory = _session_factory_for(db)
     run_holder: dict[str, RunModel | int] = {}
+    first_failures: dict[int, str] = {}
 
     def start_run() -> None:
         run = _create_run(db, job, triggered_by="scheduler")
@@ -636,12 +641,15 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
             worker_run = worker_db.get(RunModel, run_id)
             if worker_job is None or worker_run is None:
                 raise RuntimeError("Scheduled run context no longer exists")
-            return _perform_target_run(
+            result = _perform_target_run(
                 worker_db,
                 worker_job,
                 worker_run,
                 target_id=target_id,
             )
+            if result["status"] == TargetRunStatus.FAILED.value:
+                first_failures.setdefault(target_id, result["error"])
+            return result
         finally:
             worker_db.close()
 
@@ -682,7 +690,13 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
     results = summary.get("results", [])
     # The generic worker can also return an unexpected exception as text.
     for result in results:
-        if result.get("error") not in (None, "target_busy", _PROFILE_REJECTED):
+        if (
+            result["status"] != TargetRunStatus.SUCCESS.value
+            and result["target_id"] in first_failures
+        ):
+            result["status"] = TargetRunStatus.FAILED.value
+            result["error"] = first_failures[result["target_id"]]
+        if result.get("error") not in (None, "target_busy", *Failure):
             result["error"] = _CAPTURE_FAILED
     _finalize_run_from_results(db, run, results)
     # Emit a run_finished event for scheduled runs as well
@@ -745,7 +759,7 @@ def _scheduled_job(job_id: int) -> None:
     db = next(get_session())
     try:
         job = db.get(JobModel, job_id)
-        if job is None:
+        if job is None or job.archived_at is not None:
             _log_event("job_missing", job_id=job_id)
             return
         scheduled_tick_with_session(db, job_id)
@@ -768,7 +782,7 @@ def execute_maintenance_job(maintenance_job_id: int) -> None:
     try:
         svc = MaintenanceService(db)
         job = svc.get_job(maintenance_job_id)
-        if job is None:
+        if job is None or not job.enabled:
             _log_event("maintenance_job_missing", maintenance_job_id=maintenance_job_id)
             return
 
@@ -798,7 +812,11 @@ def execute_maintenance_job(maintenance_job_id: int) -> None:
                 result = apply_retention_all(db)
                 run.finished_at = datetime.now(timezone.utc)
                 reason = result.get("suspension_reason")
-                run.status = RunStatus.SKIPPED.value if reason else RunStatus.SUCCESS.value
+                run.status = (
+                    RunStatus.FAILED.value
+                    if result.get("failed_count")
+                    else (RunStatus.SKIPPED.value if reason else RunStatus.SUCCESS.value)
+                )
                 run.message = reason or (
                     f"Retention cleanup completed: {result.get('targets_processed', 0)} targets processed"
                 )
@@ -807,12 +825,16 @@ def execute_maintenance_job(maintenance_job_id: int) -> None:
                         "targets_processed": result.get("targets_processed", 0),
                         "deleted_count": result.get("delete_count", 0),
                         "kept_count": result.get("keep_count", 0),
-                        "deleted_paths": result.get("deleted_paths", []),
+                        "failed_count": result.get("failed_count", 0),
                         "suspension_reason": reason,
                     }
                 )
                 _log_event(
-                    "maintenance_run_skipped" if reason else "maintenance_run_success",
+                    (
+                        "maintenance_run_failed"
+                        if result.get("failed_count")
+                        else ("maintenance_run_skipped" if reason else "maintenance_run_success")
+                    ),
                     maintenance_job_id=job.id,
                     maintenance_run_id=run.id,
                     targets_processed=result.get("targets_processed", 0),
@@ -931,7 +953,9 @@ def schedule_jobs_on_startup(scheduler: AsyncIOScheduler, db: Session) -> None:
         return
 
     # Load enabled backup jobs
-    enabled_backup_jobs = db.query(JobModel).filter(JobModel.enabled.is_(True)).all()
+    enabled_backup_jobs = (
+        db.query(JobModel).filter(JobModel.enabled.is_(True), JobModel.archived_at.is_(None)).all()
+    )
 
     # Load enabled maintenance jobs
     enabled_maintenance_jobs = (

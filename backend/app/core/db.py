@@ -50,23 +50,6 @@ def _build_sqlite_url(db_dir: Path) -> str:
     return f"sqlite:///{db_file.resolve()}"
 
 
-def _resolve_sql_echo() -> bool | str:
-    """Resolve SQL echo flag from environment.
-
-    Supports the following values for `LOG_SQL_ECHO`:
-    - "" (unset or empty): returns False (no SQL echo)
-    - truthy ("1", "true", "yes", "on"): returns True (INFO-level statements)
-    - "debug": returns "debug" (DEBUG-level with parameter values)
-    Any other value defaults to False.
-    """
-    raw = os.getenv("LOG_SQL_ECHO", "").strip().lower()
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("debug", "2", "verbose"):
-        return "debug"
-    return False
-
-
 _engine: Engine | None = None
 SessionLocal: sessionmaker[Session] | None = None
 
@@ -264,17 +247,6 @@ def init_db() -> None:
         _verify_history_schema(conn)
         _check_foreign_keys(conn)
         conn.exec_driver_sql(f"PRAGMA user_version={SCHEMA_VERSION}")
-
-
-def drop_all_tables() -> None:  # pragma: no cover - utility, run manually only
-    """Dangerous helper to drop all tables.
-
-    Not called anywhere by the application. Use only during development or
-    via explicit operator action.
-    """
-    eng = get_engine()
-    Base.metadata.drop_all(bind=eng)
-    logger.warning("All database tables dropped.")
 
 
 def bootstrap_db() -> None:

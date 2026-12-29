@@ -88,9 +88,9 @@ async function defaultFetchStub(url: string, init?: RequestInit) {
       updated_at: new Date().toISOString(),
     }), { status: 200 })
   }
-  // Delete job
+  // Archive job
   if (u.endsWith('/jobs/9') && init?.method === 'DELETE') {
-    return new Response('', { status: 204 })
+    return new Response(null, { status: 204 })
   }
   return new Response('not found', { status: 404 })
 }
@@ -228,7 +228,7 @@ describe('JobsPage', () => {
     await waitFor(() => expect(nameInput.value).toBe('Monthly Pi-hole Backup'))
   })
 
-  it('shows edit/delete actions and supports editing a job', async () => {
+  it('shows edit/archive actions and supports editing a job', async () => {
     renderWithProviders('/targets/1/jobs')
     await screen.findByText('Existing Jobs')
     await screen.findByText('Pi-hole Backup')
@@ -248,9 +248,9 @@ describe('JobsPage', () => {
     if (putBody.tag_id != null) expect(putBody.tag_id).toBe(101)
   })
 
-  it('focuses Cancel and ignores global Enter when deleting a job', async () => {
+  it('focuses Cancel and ignores global Enter when archiving a job', async () => {
     renderWithProviders('/targets/1/jobs')
-    fireEvent.click(await screen.findByLabelText('Delete'))
+    fireEvent.click(await screen.findByLabelText('Archive job Pi-hole Backup'))
     const cancel = within(await screen.findByRole('dialog')).getByRole('button', { name: 'Cancel' })
     expect(cancel).toHaveFocus()
     fireEvent.keyDown(window, { key: 'Enter' })
@@ -260,15 +260,16 @@ describe('JobsPage', () => {
     expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'DELETE')).toBe(false)
   })
 
-  it('deletes a job via trash icon', async () => {
+  it('explains the schedule and history consequences before archiving a job', async () => {
     // Simulate user confirming via our modal by clicking its confirm button
     renderWithProviders('/targets/1/jobs')
     await screen.findByText('Existing Jobs')
     await screen.findByText('Pi-hole Backup')
-    const delBtn = await screen.findByLabelText('Delete')
-    fireEvent.click(delBtn)
-    await screen.findByRole('dialog', { name: 'Delete job' })
-    fireEvent.click(screen.getByRole('button', { name: 'Delete job' }))
+    fireEvent.click(await screen.findByLabelText('Archive job Pi-hole Backup'))
+    const dialog = await screen.findByRole('dialog', { name: 'Archive job' })
+    expect(dialog).toHaveTextContent(/stop.*schedule/i)
+    expect(dialog).toHaveTextContent(/keep.*backup.*run history/i)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Archive job' }))
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0].toString().endsWith('/jobs/9') && c[1]?.method === 'DELETE')).toBe(true))
   })
 

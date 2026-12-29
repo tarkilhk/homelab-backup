@@ -1,18 +1,13 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.profiles import ProfileRef, resolve, bound_source, probe
-from app.models import Group, Job, Tag, Target, TargetRun, TargetTag, slugify
-
-
-
-
-class TargetDeletionConflictError(RuntimeError):
-    """Raised when deleting a target is refused because linked run history exists."""
+from app.core.profiles import ProfileRef, bound_source, probe, resolve
+from app.models import Group, Job, Tag, Target, TargetTag, slugify
 
 
 class TargetService:
@@ -28,15 +23,21 @@ class TargetService:
         self.db = db
 
     def list_targets(self) -> list[Target]:
-        # Return plain targets; schedule data is provided by a separate endpoint
-        return self.db.query(Target).all()
+        # Return active (non-archived) targets; schedule data is provided by a separate endpoint
+        return self.db.query(Target).filter(Target.archived_at.is_(None)).all()
 
     def list_enabled_job_names_for_target(self, target_id: int) -> list[str]:
-        """Return names of enabled jobs that apply to this target via tags."""
+        """Return names of active enabled jobs that apply to an active target via tags."""
         rows = (
             self.db.query(Job.name)
             .join(TargetTag, TargetTag.tag_id == Job.tag_id)
-            .filter(TargetTag.target_id == target_id, Job.enabled.is_(True))
+            .join(Target, Target.id == TargetTag.target_id)
+            .filter(
+                TargetTag.target_id == target_id,
+                Target.archived_at.is_(None),
+                Job.enabled.is_(True),
+                Job.archived_at.is_(None),
+            )
             .all()
         )
         # Deduplicate while preserving order alphabetically for determinism
@@ -44,7 +45,10 @@ class TargetService:
         return names
 
     def get(self, target_id: int) -> Optional[Target]:
-        return self.db.get(Target, target_id)
+        target = self.db.get(Target, target_id)
+        if target is None or target.archived_at is not None:
+            return None
+        return target
 
     def create(
         self,
@@ -125,8 +129,10 @@ class TargetService:
         self.db.refresh(target)
         return target
 
-    def update(self, target_id: int, *, name: str | None = None, profile_id: str | None = None) -> Target:
-        target = self.db.get(Target, target_id)
+    def update(
+        self, target_id: int, *, name: str | None = None, profile_id: str | None = None
+    ) -> Target:
+        target = self.get(target_id)
         if target is None:
             raise KeyError("target_not_found")
         if profile_id is not None:
@@ -141,23 +147,15 @@ class TargetService:
         return target
 
     def delete(self, target_id: int) -> None:
-        target = self.db.get(Target, target_id)
+        target = self.get(target_id)
         if target is None:
             raise KeyError("target_not_found")
-        has_history = (
-            self.db.query(TargetRun.id).filter(TargetRun.target_id == target.id).first()
-            is not None
-        )
-        if has_history:
-            raise TargetDeletionConflictError(
-                "Cannot delete target with linked run history; target deletion with history is "
-                "temporarily disabled to preserve backup history"
-            )
-        self.db.delete(target)
+        target.archived_at = datetime.now(timezone.utc)
+        self.db.add(target)
         self.db.commit()
 
     def rename(self, target_id: int, new_name: str) -> Target:
-        target = self.db.get(Target, target_id)
+        target = self.get(target_id)
         if target is None:
             raise KeyError("target_not_found")
 
@@ -201,13 +199,13 @@ class TargetService:
         return target
 
     async def test_connectivity(self, target_id: int) -> dict:
-        target = self.db.get(Target, target_id)
+        target = self.get(target_id)
         if target is None:
             raise KeyError("target_not_found")
         return await probe(bound_source(target.plugin_name, target.plugin_config_json))
 
     def move_to_group(self, target_id: int, group_id: int) -> Target:
-        target = self.db.get(Target, target_id)
+        target = self.get(target_id)
         if target is None:
             raise KeyError("target_not_found")
         group = self.db.get(Group, group_id)
@@ -255,7 +253,7 @@ class TargetService:
         return target
 
     def remove_from_group(self, target_id: int) -> Target:
-        target = self.db.get(Target, target_id)
+        target = self.get(target_id)
         if target is None:
             raise KeyError("target_not_found")
         if target.group_id is None:

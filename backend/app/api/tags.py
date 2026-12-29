@@ -49,7 +49,7 @@ def list_targets_for_tag(tag_id: int, db: Session = Depends(get_session)) -> Lis
     rows = (
         db.query(TargetModel, TargetTagModel)
         .join(TargetTagModel, TargetTagModel.target_id == TargetModel.id)
-        .filter(TargetTagModel.tag_id == tag_id)
+        .filter(TargetTagModel.tag_id == tag_id, TargetModel.archived_at.is_(None))
         .all()
     )
     # Return per-attachment entries

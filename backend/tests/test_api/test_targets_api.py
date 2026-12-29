@@ -52,7 +52,11 @@ def test_targets_crud(client: TestClient, db_session_override: Session) -> None:
     assert "plugin_config_json" not in renamed.json()
     assert client.delete(url).status_code == 204
     assert client.get(url).status_code == 404
+    assert client.get("/api/v1/targets/").json() == []
     assert client.post(url + "/test").status_code == 404
+    archived = db_session_override.get(Target, target["id"])
+    assert archived is not None
+    assert archived.archived_at is not None
 
 
 def test_only_valid_source_profiles_can_be_bound(
@@ -192,7 +196,7 @@ def test_targets_has_schedule_computed(client: TestClient) -> None:
     assert r.json() == ["Nightly"]
 
 
-def test_delete_target_with_history_returns_409_and_preserves_schedule_ownership(
+def test_delete_target_with_history_archives_and_preserves_history_and_jobs(
     client: TestClient,
     db_session_override: Session,
 ) -> None:
@@ -235,38 +239,54 @@ def test_delete_target_with_history_returns_409_and_preserves_schedule_ownership
     db_session_override.commit()
     db_session_override.refresh(target_run)
 
-    # Deleting target with history must return 409
+    # Deleting target with history archives it (204) instead of deleting or refusing
     r = client.delete(f"/api/v1/targets/{target_id}")
-    assert r.status_code == 409
-    assert "history" in r.json()["detail"].lower()
+    assert r.status_code == 204
 
-    # Target, history, tags, and schedule ownership remain completely unchanged
-    r = client.get(f"/api/v1/targets/{target_id}")
+    # Target is hidden from active endpoints and rejects all target operations
+    assert client.get(f"/api/v1/targets/{target_id}").status_code == 404
+    assert all(t["id"] != target_id for t in client.get("/api/v1/targets/").json())
+    assert client.put(f"/api/v1/targets/{target_id}", json={"name": "Nope"}).status_code == 404
+    assert client.delete(f"/api/v1/targets/{target_id}").status_code == 404
+    assert client.post(f"/api/v1/targets/{target_id}/test").status_code == 404
+    assert client.get(f"/api/v1/targets/{target_id}/schedules").status_code == 404
+    assert client.get(f"/api/v1/targets/{target_id}/tags").status_code == 404
+    assert (
+        client.post(f"/api/v1/targets/{target_id}/tags", json={"tag_names": ["x"]}).status_code
+        == 404
+    )
+    assert (
+        client.request(
+            "DELETE", f"/api/v1/targets/{target_id}/tags", json={"tag_names": ["backup"]}
+        ).status_code
+        == 404
+    )
+
+    # Archived target is hidden from tag target listings; job remains intact and enabled
+    r = client.get(f"/api/v1/tags/{backup_tag_id}/targets")
     assert r.status_code == 200
-    assert r.json()["id"] == target_id
+    assert r.json() == []
 
-    r = client.get(f"/api/v1/targets/{target_id}/schedules")
+    r = client.get(f"/api/v1/jobs/{job_id}")
     assert r.status_code == 200
-    assert r.json() == ["Nightly Protected"]
+    assert r.json()["enabled"] is True
 
-    r = client.get(f"/api/v1/targets/{target_id}/tags")
-    assert r.status_code == 200
-    origins = {(entry["tag"]["slug"], entry["origin"]) for entry in r.json()}
-    assert ("protected-db", "AUTO") in origins
-    assert ("backup", "DIRECT") in origins
-
+    # Historical run and target_run remain linked to the archived target
     r = client.get(f"/api/v1/runs/{run.id}")
     assert r.status_code == 200
     assert any(
         tr["id"] == target_run.id and tr["target_id"] == target_id for tr in r.json()["target_runs"]
     )
 
+    persisted_target = db_session_override.get(Target, target_id)
+    assert persisted_target is not None
+    assert persisted_target.archived_at is not None
     persisted_tr = db_session_override.get(TargetRun, target_run.id)
     assert persisted_tr is not None
     assert persisted_tr.target_id == target_id
 
 
-def test_delete_target_with_restore_only_history_returns_409(
+def test_delete_target_with_restore_only_history_archives_and_preserves_history(
     client: TestClient,
     db_session_override: Session,
 ) -> None:
@@ -289,15 +309,21 @@ def test_delete_target_with_restore_only_history_returns_409(
     db_session_override.refresh(target_run)
 
     r = client.delete(f"/api/v1/targets/{target_id}")
-    assert r.status_code == 409
-    assert "history" in r.json()["detail"].lower()
+    assert r.status_code == 204
 
-    r = client.get(f"/api/v1/targets/{target_id}")
-    assert r.status_code == 200
-    assert db_session_override.get(TargetRun, target_run.id) is not None
+    assert client.get(f"/api/v1/targets/{target_id}").status_code == 404
+    persisted_target = db_session_override.get(Target, target_id)
+    assert persisted_target is not None
+    assert persisted_target.archived_at is not None
+    persisted_tr = db_session_override.get(TargetRun, target_run.id)
+    assert persisted_tr is not None
+    assert persisted_tr.target_id == target_id
 
 
-def test_delete_target_without_history_succeeds_and_keeps_job_intact(client: TestClient) -> None:
+def test_delete_target_without_history_archives_and_keeps_job_intact(
+    client: TestClient,
+    db_session_override: Session,
+) -> None:
     target_id = _create_target(client, "Ephemeral Target")
 
     r = client.post(f"/api/v1/targets/{target_id}/tags", json={"tag_names": ["shared"]})
@@ -319,12 +345,15 @@ def test_delete_target_without_history_succeeds_and_keeps_job_intact(client: Tes
     assert r.status_code == 201
     job_id = r.json()["id"]
 
-    # Target has a schedule but NO linked history -> removal succeeds (204)
+    # Target without history is also archived (204)
     r = client.delete(f"/api/v1/targets/{target_id}")
     assert r.status_code == 204
 
     r = client.get(f"/api/v1/targets/{target_id}")
     assert r.status_code == 404
+    persisted_target = db_session_override.get(Target, target_id)
+    assert persisted_target is not None
+    assert persisted_target.archived_at is not None
 
     # Job remains intact and enabled
     r = client.get(f"/api/v1/jobs/{job_id}")
