@@ -78,7 +78,7 @@ class JellyfinPlugin(BackupPlugin):
         if not backup_path.is_dir():
             raise FileNotFoundError(f"Jellyfin backup path not found: {backup_path}")
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
                 response = await client.get(f"{base_url}/System/Info", headers=headers)
                 if response.status_code // 100 != 2:
                     raise RuntimeError(f"Jellyfin API returned status {response.status_code}")
@@ -95,7 +95,7 @@ class JellyfinPlugin(BackupPlugin):
         base_url, headers, backup_path = self._config(context.config or {})
         if not backup_path.is_dir():
             raise FileNotFoundError(f"Jellyfin backup path not found: {backup_path}")
-        async with httpx.AsyncClient(timeout=300.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=300.0, follow_redirects=False) as client:
             response = await client.post(
                 f"{base_url}/Backup/Create",
                 headers={**headers, "Content-Type": "application/json"},
@@ -162,7 +162,7 @@ class JellyfinPlugin(BackupPlugin):
                 temp_path.unlink(missing_ok=True)
                 raise
 
-        async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
             response = await client.post(
                 f"{base_url}/Backup/Restore",
                 headers={**headers, "Content-Type": "application/json"},

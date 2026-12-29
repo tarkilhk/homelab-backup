@@ -22,13 +22,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins.base import BackupContext, RestoreContext
 from app.core.plugins.loader import get_plugin, get_plugin_schema_path, list_plugins
 from app.core.plugins.sidecar import read_backup_sidecar
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
 
 SOURCE_CONFIG: dict[str, object] = {
     "mode": "source",
@@ -1746,9 +1746,11 @@ def test_restore_service_stages_a_verified_artifact_and_records_provenance(
 
     monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path / "backups"))
     monkeypatch.setattr(plugin, "restore", observe_staging)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
-    result = RestoreService(db_session).restore(
+    result = RestoreService(
+        db_session, lab_destination=destination_target, artifact_root=tmp_path / "backups"
+    ).restore(
         source_target_run_id=source_target_run.id,
         destination_target_id=destination_target.id,
         triggered_by="isolated_profilarr_service_test",

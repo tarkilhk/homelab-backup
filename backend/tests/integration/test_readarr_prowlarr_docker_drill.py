@@ -881,7 +881,7 @@ from app.core.plugins.base import BackupContext
 from app.core.plugins.loader import get_plugin
 from app.core.plugins.sidecar import write_backup_sidecar
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
+from restore_lab import RestoreService
 {_RUNNER_GUARDS}
 
 def digest(path):
@@ -941,7 +941,7 @@ def main():
         session.add(source_run)
         session.commit()
         try:
-            restored = RestoreService(session).restore(
+            restored = RestoreService(session, lab_destination=destination, artifact_root=Path('/backups')).restore(
                 source_target_run_id=source_run.id,
                 destination_target_id=destination.id,
                 triggered_by='isolated_readarr_prowlarr_exact_drill',
@@ -990,7 +990,10 @@ main()
             image=runner_image,
             network=network,
             script=script,
-            mounts=((artifact_root, "/backups", True),),
+            mounts=(
+                (artifact_root, "/backups", True),
+                (_BACKEND_ROOT / "tests/restore_lab.py", "/app/restore_lab.py", False),
+            ),
             environment=environment,
         )
     )

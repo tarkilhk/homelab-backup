@@ -1119,13 +1119,12 @@ class InvoiceNinjaPlugin(BackupPlugin):
             ) as client:
                 response = await client.get(url, headers=headers)
         except httpx.HTTPError:
-            _LOGGER.warning("invoiceninja_probe_connection_failed | url=%s", url)
+            _LOGGER.warning("invoiceninja_probe_connection_failed")
             raise ConnectionError("Failed to connect to Invoice Ninja server") from None
 
         if response.status_code // 100 != 2:
             _LOGGER.warning(
-                "invoiceninja_probe_http_error | url=%s status=%s",
-                url,
+                "invoiceninja_probe_http_error | status=%s",
                 response.status_code,
             )
             raise RuntimeError(f"Invoice Ninja API returned status {response.status_code}")
@@ -1213,10 +1212,9 @@ class InvoiceNinjaPlugin(BackupPlugin):
             async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
                 # 1) trigger export
                 _LOGGER.info(
-                    "invoiceninja_backup_request | job_id=%s target_id=%s url=%s",
+                    "invoiceninja_backup_request | job_id=%s target_id=%s",
                     context.job_id,
                     context.target_id,
-                    export_url,
                 )
                 post_headers = {
                     **headers,

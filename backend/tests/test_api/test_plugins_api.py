@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.plugins import loader
 from app.plugins.invoiceninja.plugin import InvoiceNinjaPlugin
 
 
@@ -51,6 +56,7 @@ def test_profilarr_discovery_exposes_flat_mode_aware_schema(client: TestClient) 
 def test_invoice_ninja_public_discovery_schema_and_connectivity(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     secret = "invoice-api-test-token-must-not-escape"
 
@@ -72,7 +78,14 @@ def test_invoice_ninja_public_discovery_schema_and_connectivity(
     assert schema_response.json()["required"] == ["base_url", "token"]
 
     config = {"base_url": "https://invoice.local", "token": secret}
-    success = client.post("/api/v1/plugins/invoiceninja/test", json=config)
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps({"billing": {"plugin_name": "invoiceninja", "config": config}}))
+    monkeypatch.setenv("HB_PROFILES_FILE", str(path))
+    profiles = client.get("/api/v1/plugins/profiles")
+    assert profiles.status_code == 200
+    assert profiles.json() == [{"profile_id": "billing", "plugin_name": "invoiceninja"}]
+    ref = {"profile_id": "billing"}
+    success = client.post("/api/v1/plugins/invoiceninja/test", json=ref)
     assert success.status_code == 200
     assert success.json() == {"ok": True}
 
@@ -80,101 +93,69 @@ def test_invoice_ninja_public_discovery_schema_and_connectivity(
         _self: InvoiceNinjaPlugin,
         _config: dict[str, object],
     ) -> tuple[str, str]:
-        raise ConnectionError("Invoice Ninja synthetic connection failure")
+        raise ConnectionError(f"Invoice Ninja rejected {secret}")
 
     monkeypatch.setattr(InvoiceNinjaPlugin, "_probe", failed_probe)
-    failure = client.post("/api/v1/plugins/invoiceninja/test", json=config)
+    failure = client.post("/api/v1/plugins/invoiceninja/test", json=ref)
     assert failure.status_code == 200
     assert failure.json() == {
         "ok": False,
-        "error": "Invoice Ninja synthetic connection failure",
+        "error": "Cannot connect to the approved source",
     }
     assert secret not in failure.text
 
 
-def test_plugins_test_endpoint(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Validate /plugins/{key}/test returns ok true/false and handles errors/404s."""
-
-    # Monkeypatch the endpoint-local get_plugin symbol
-    class _DummyPlugin:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            return True
-
-    import app.api.plugins as plugins_api
-
-    monkeypatch.setattr(plugins_api, "get_plugin", lambda key: _DummyPlugin(key))
-
-    # ok true
-    r = client.post("/api/v1/plugins/dummy/test", json={"k": 1})
-    assert r.status_code == 200
-    assert r.json()["ok"] is True
-
-    # ok false - plugin returns False, API provides default error message
-    class _FalsePlugin(_DummyPlugin):
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            return False
-
-    monkeypatch.setattr(plugins_api, "get_plugin", lambda key: _FalsePlugin(key))
-    r = client.post("/api/v1/plugins/dummy/test", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Connection test failed"
-
-    # raises RuntimeError -> ok false + error message preserved
-    class _RaisingPlugin(_DummyPlugin):
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise RuntimeError("boom")
-
-    monkeypatch.setattr(plugins_api, "get_plugin", lambda key: _RaisingPlugin(key))
-    r = client.post("/api/v1/plugins/dummy/test", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "boom"
-
-    # raises ValueError -> ok false + error message preserved
-    class _ValueErrorPlugin(_DummyPlugin):
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise ValueError("Invalid configuration: base_url and api_key are required")
-
-    monkeypatch.setattr(plugins_api, "get_plugin", lambda key: _ValueErrorPlugin(key))
-    r = client.post("/api/v1/plugins/dummy/test", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Invalid configuration: base_url and api_key are required"
-
-    # raises FileNotFoundError -> ok false + error message preserved
-    class _FileNotFoundPlugin(_DummyPlugin):
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise FileNotFoundError("Container 'xyz' not found")
-
-    monkeypatch.setattr(plugins_api, "get_plugin", lambda key: _FileNotFoundPlugin(key))
-    r = client.post("/api/v1/plugins/dummy/test", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Container 'xyz' not found"
-
-    # raises ConnectionError -> ok false + error message preserved
-    class _ConnectionErrorPlugin(_DummyPlugin):
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise ConnectionError("Failed to connect to PostgreSQL database: connection refused")
-
-    monkeypatch.setattr(plugins_api, "get_plugin", lambda key: _ConnectionErrorPlugin(key))
-    r = client.post("/api/v1/plugins/dummy/test", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Failed to connect to PostgreSQL database: connection refused"
-
-    # unknown plugin -> 404
-    monkeypatch.setattr(
-        plugins_api, "get_plugin", lambda key: (_ for _ in ()).throw(KeyError("nope"))
+@pytest.mark.parametrize(
+    ("exception", "message"),
+    [
+        (None, "Connection test failed"),
+        (RuntimeError, "Connection test failed"),
+        (ValueError, "Check the approved source configuration"),
+        (FileNotFoundError, "Check the approved source configuration"),
+        (PermissionError, "Source access denied"),
+        (ConnectionError, "Cannot connect to the approved source"),
+        (TimeoutError, "Connection timed out"),
+    ],
+)
+def test_probes_only_publish_safe_diagnostics(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    exception: type[Exception] | None,
+    message: str,
+) -> None:
+    probe = AsyncMock(
+        return_value=False, side_effect=exception("private detail") if exception else None
     )
-    r = client.post("/api/v1/plugins/unknown/test", json={})
-    assert r.status_code == 404
+    monkeypatch.setattr(loader, "get_plugin", Mock(return_value=Mock(test=probe)))
+    ref = {"profile_id": "test"}
+    created = client.post("/api/v1/targets/", json={"name": "Test source", **ref})
+    assert created.status_code == 201
+    target_id = created.json()["id"]
+    for response in (
+        client.post("/api/v1/plugins/profilarr/test", json=ref),
+        client.post(f"/api/v1/targets/{target_id}/test"),
+    ):
+        assert response.status_code == 200
+        assert response.json() == {"ok": False, "error": message}
+    assert probe.await_count == 2
+
+
+def test_rejects_invalid_plugin_and_profile_overrides_before_loading_plugin(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    load = Mock()
+    monkeypatch.setattr(loader, "get_plugin", load)
+    ref = {"profile_id": "test"}
+    for path, payload in (
+        ("unknown/test", ref),
+        ("invoiceninja/test", ref),
+        ("profilarr/test", {"profile_id": "../test"}),
+        ("profilarr/test", {"profile_id": "missing"}),
+        ("profilarr/test", {"database_path": "private"}),
+        ("profilarr/test", {**ref, "config": {"database_path": "private"}}),
+        ("profilarr/test?database_path=private", ref),
+    ):
+        response = client.post(f"/api/v1/plugins/{path}", json=payload)
+        assert response.status_code == 422
+        assert "private" not in response.text
+    load.assert_not_called()

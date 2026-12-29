@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import RunsPage from '../Runs'
 import React, { type ReactNode } from 'react'
@@ -7,12 +7,12 @@ import { MemoryRouter } from 'react-router-dom'
 
 let nowIso = new Date().toISOString()
 
-vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+vi.stubGlobal('fetch', vi.fn(async (url: string) => {
   // List runs (with optional query)
   if (url.endsWith('/runs/') || String(url).includes('/runs/?')) {
     return new Response(JSON.stringify([
       { id: 1, job_id: 1, status: 'success', operation: 'backup', started_at: nowIso, finished_at: nowIso, display_job_name: 'Daily pihole backup', display_tag_name: 'Pihole', job: { id: 1, tag_id: 1, name: 'Daily pihole backup', schedule_cron: '* * * * *', enabled: true, created_at: nowIso, updated_at: nowIso }, target_runs: [] },
-      { id: 2, job_id: 2, status: 'success', operation: 'restore', started_at: nowIso, finished_at: nowIso, display_job_name: 'Secondary Pihole Restore', display_tag_name: 'Secondary Pihole', job: { id: 2, tag_id: 2, name: 'Secondary restore job', schedule_cron: '* * * * *', enabled: true, created_at: nowIso, updated_at: nowIso }, target_runs: [{ id: 22, run_id: 2, target_id: 43, status: 'success', operation: 'restore', started_at: nowIso, finished_at: nowIso }] },
+      { id: 2, job_id: 2, status: 'success', operation: 'restore', started_at: nowIso, finished_at: nowIso, display_job_name: 'Secondary Pihole Restore', message: 'Historical import result', display_tag_name: 'Secondary Pihole', job: { id: 2, tag_id: 2, name: 'Secondary restore job', schedule_cron: '* * * * *', enabled: true, created_at: nowIso, updated_at: nowIso }, target_runs: [{ id: 22, run_id: 2, target_id: 43, status: 'success', operation: 'restore', started_at: nowIso, finished_at: nowIso }] },
     ]), { status: 200 })
   }
   // Get single run with target_runs for expansion
@@ -47,8 +47,8 @@ vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
   // Targets list used for name mapping (can be empty)
   if (url.endsWith('/targets/')) {
     return new Response(JSON.stringify([
-      { id: 42, name: 'Primary Pihole', slug: 'primary-pihole', plugin_name: 'pihole', plugin_config_json: '{}', created_at: nowIso, updated_at: nowIso },
-      { id: 43, name: 'Secondary Pihole', slug: 'secondary-pihole', plugin_name: 'pihole', plugin_config_json: '{}', created_at: nowIso, updated_at: nowIso },
+      { id: 42, name: 'Primary Pihole', slug: 'primary-pihole', plugin_name: 'pihole', profile_id: 'primary-dns', configured: true, group_id: null, created_at: nowIso, updated_at: nowIso },
+      { id: 43, name: 'Secondary Pihole', slug: 'secondary-pihole', plugin_name: 'pihole', profile_id: 'secondary-dns', configured: true, group_id: null, created_at: nowIso, updated_at: nowIso },
     ]), { status: 200 })
   }
   if (url.endsWith('/tags/')) {
@@ -56,31 +56,6 @@ vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       { id: 1, slug: 'primary-pihole', display_name: 'Primary Pihole', created_at: nowIso, updated_at: nowIso },
       { id: 2, slug: 'secondary-pihole', display_name: 'Secondary Pihole', created_at: nowIso, updated_at: nowIso },
     ]), { status: 200 })
-  }
-  if (url.endsWith('/restores/') && init?.method === 'POST') {
-    return new Response(JSON.stringify({
-      id: 99,
-      job_id: 1,
-      status: 'success',
-      operation: 'restore',
-      started_at: nowIso,
-      finished_at: nowIso,
-      job: { id: 1, tag_id: 1, name: 'Daily pihole backup', schedule_cron: '* * * * *', enabled: true, created_at: nowIso, updated_at: nowIso },
-      display_job_name: 'Secondary Pihole Restore',
-      display_tag_name: 'Secondary Pihole',
-      target_runs: [
-        {
-          id: 201,
-          run_id: 99,
-          target_id: 43,
-          status: 'success',
-          operation: 'restore',
-          started_at: nowIso,
-          finished_at: nowIso,
-          artifact_path: '/backups/pihole/2025-08-10/pihole.zip',
-        },
-      ],
-    }), { status: 201 })
   }
   return new Response('not found', { status: 404 })
 }))
@@ -104,11 +79,17 @@ function wrapper(children: ReactNode) {
 }
 
 describe('RunsPage', () => {
+  afterEach(cleanup)
+
   it('renders runs table', async () => {
     render(wrapper(<RunsPage />))
     await screen.findAllByText('Past Runs')
     await screen.findByText('success')
-    await screen.findByText('Secondary Pihole Restore')
+    const restored = await screen.findByRole('row', { name: /Secondary Pihole Restore/ })
+    fireEvent.click(within(restored).getByRole('button', { name: 'View' }))
+    expect(screen.getByText('Historical import result')).toBeInTheDocument()
+    expect(screen.getByText('restore')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /restore/i })).not.toBeInTheDocument()
   })
 
   it('applies filters and calls API with query', async () => {
@@ -151,46 +132,13 @@ describe('RunsPage', () => {
 
     // In expanded rows, there is no Artifact column; artifact details are shown in a modal
     // Open the target run details modal
-    const viewBtn = await screen.findByText('View')
-    fireEvent.click(viewBtn)
+    const target = await screen.findByRole('row', { name: /1\/1 Primary Pihole/ })
+    fireEvent.click(within(target).getByRole('button', { name: 'View' }))
 
-    // Modal shows Artifact, Size, and SHA256 with expected values
-    await screen.findByText('Artifact')
-    await screen.findByText('/backups/pihole/2025-08-10/pihole.zip')
-    await screen.findByText('12.1 KB (12,345 bytes)')
-    await screen.findByText('0f' + 'a'.repeat(62))
+    expect(screen.getByText('/backups/pihole/2025-08-10/pihole.zip')).toBeInTheDocument()
+    expect(screen.getByText('12.1 KB (12,345 bytes)')).toBeInTheDocument()
+    expect(screen.getByText('0f' + 'a'.repeat(62))).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /restore/i })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Destination Target')).not.toBeInTheDocument()
   })
-})
-
-it('allows restoring a target run to another target', async () => {
-  render(wrapper(<RunsPage />))
-  await screen.findAllByText('Past Runs')
-
-  const expandBtn = (await screen.findAllByRole('button', { name: 'Expand' }))[0]
-  fireEvent.click(expandBtn)
-
-  const viewBtn = await screen.findByText('View')
-  fireEvent.click(viewBtn)
-
-  const restoreBtn = await screen.findByText('Restore to Target')
-  fireEvent.click(restoreBtn)
-
-  const destSelect = await screen.findByLabelText('Destination Target')
-  fireEvent.change(destSelect, { target: { value: '43' } })
-
-  const confirmBtn = await screen.findByRole('button', { name: 'Confirm Restore' })
-  fireEvent.click(confirmBtn)
-
-  await waitFor(() => {
-    expect(fetchSpy).toHaveBeenCalledWith(
-      expect.stringContaining('/restores/'),
-      expect.objectContaining({ method: 'POST' }),
-    )
-  })
-
-  await waitFor(() => {
-    expect(screen.queryByRole('button', { name: 'Confirm Restore' })).toBeNull()
-  })
-
-  await screen.findByText(/Restore triggered successfully/i)
 })

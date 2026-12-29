@@ -31,7 +31,8 @@ def _get_or_create_settings(db: Session) -> SettingsModel:
 @router.get("/", response_model=Settings)
 def get_settings(db: Session = Depends(get_session)) -> SettingsModel:
     """Get global application settings including retention policy."""
-    return _get_or_create_settings(db)
+    now = datetime.now(timezone.utc)
+    return db.get(SettingsModel, 1) or SettingsModel(id=1, created_at=now, updated_at=now)
 
 
 @router.put("/", response_model=Settings)

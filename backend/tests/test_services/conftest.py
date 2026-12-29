@@ -9,7 +9,7 @@ from app.core.db import Base
 
 
 @pytest.fixture()
-def db():
+def db(approved_profile):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},

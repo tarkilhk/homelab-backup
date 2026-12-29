@@ -73,7 +73,7 @@ def delete_tag(tag_id: int, db: Session = Depends(get_session)) -> Response:
     try:
         ok = svc.delete(tag_id)
     except IntegrityError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Tag is in use")
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tag not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

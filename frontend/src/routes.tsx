@@ -5,7 +5,6 @@ import GroupsPage from './pages/Groups'
 import TagsPage from './pages/Tags'
 import JobsPage from './pages/Jobs'
 import RunsPage from './pages/Runs'
-import RestorePage from './pages/Restore'
 import OptionsPage from './pages/Options'
 import MaintenanceJobsPage from './pages/MaintenanceJobs'
 import ErrorPage from './pages/ErrorPage'
@@ -26,7 +25,6 @@ export function getRoutes(): RouteObject[] {
         { path: 'targets/:id/jobs', element: <JobsPage /> },
         { path: 'jobs', element: <JobsPage /> },
         { path: 'runs', element: <RunsPage /> },
-        { path: 'restore', element: <RestorePage /> },
         { path: 'options', element: <OptionsPage /> },
         { path: 'maintenance-jobs', element: <MaintenanceJobsPage /> },
         // Catch-all for unknown nested routes

@@ -657,13 +657,42 @@ async def test_hindsight_configuration_is_strict_and_mode_aware() -> None:
 @pytest.mark.anyio
 async def test_hindsight_api_exposes_schema_and_secret_safe_connectivity(
     monkeypatch: pytest.MonkeyPatch,
+    write_source_profiles: Any,
 ) -> None:
     supplied_password = "synthetic-api-password-must-not-leak"
+    source_config = {**SOURCE_CONFIG, "password": supplied_password}
+    write_source_profiles(
+        {
+            "hindsight-source": {
+                "plugin_name": "hindsight",
+                "config": source_config,
+            },
+            "hindsight-failing": {
+                "plugin_name": "hindsight",
+                "config": {
+                    **source_config,
+                    "host": "hindsight-broken.internal",
+                },
+            },
+            "hindsight-legacy": {
+                "plugin_name": "hindsight",
+                "config": {**source_config, "legacy": True},
+            },
+            "hindsight-restore": {
+                "plugin_name": "hindsight",
+                "config": {**source_config, "mode": "restore_destination"},
+            },
+        }
+    )
+    observed_hosts: list[str] = []
 
     async def successful_test(self: Any, config: dict[str, Any]) -> bool:
         if not await self.validate_config(config):
             raise ValueError("Invalid Hindsight configuration")
         assert config["password"] == supplied_password
+        observed_hosts.append(str(config["host"]))
+        if config["host"] == "hindsight-broken.internal":
+            raise ConnectionError(f"dial failed with {supplied_password}")
         return True
 
     monkeypatch.setattr(_plugin_class(), "test", successful_test)
@@ -675,11 +704,27 @@ async def test_hindsight_api_exposes_schema_and_secret_safe_connectivity(
         schema_response = await client.get("/api/v1/plugins/hindsight/schema")
         test_response = await client.post(
             "/api/v1/plugins/hindsight/test",
-            json={**SOURCE_CONFIG, "password": supplied_password},
+            json={"profile_id": "hindsight-source"},
+        )
+        failed_probe_response = await client.post(
+            "/api/v1/plugins/hindsight/test",
+            json={"profile_id": "hindsight-failing"},
         )
         invalid_response = await client.post(
             "/api/v1/plugins/hindsight/test",
-            json={**SOURCE_CONFIG, "password": supplied_password, "legacy": True},
+            json={"profile_id": "hindsight-legacy"},
+        )
+        restore_response = await client.post(
+            "/api/v1/plugins/hindsight/test",
+            json={"profile_id": "hindsight-restore"},
+        )
+        raw_response = await client.post(
+            "/api/v1/plugins/hindsight/test",
+            json=source_config,
+        )
+        missing_response = await client.post(
+            "/api/v1/plugins/hindsight/test",
+            json={"profile_id": "missing-profile"},
         )
 
     assert plugins_response.status_code == 200
@@ -695,9 +740,27 @@ async def test_hindsight_api_exposes_schema_and_secret_safe_connectivity(
         "user",
         "password",
     }
+    assert test_response.status_code == 200
     assert test_response.json() == {"ok": True}
-    assert invalid_response.json()["ok"] is False
-    assert supplied_password not in invalid_response.text
+    assert failed_probe_response.status_code == 200
+    assert failed_probe_response.json() == {
+        "ok": False,
+        "error": "Cannot connect to the approved source",
+    }
+    assert invalid_response.status_code == 422
+    assert restore_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert missing_response.status_code == 422
+    assert observed_hosts == [str(SOURCE_CONFIG["host"]), "hindsight-broken.internal"]
+    for response in (
+        test_response,
+        failed_probe_response,
+        invalid_response,
+        restore_response,
+        raw_response,
+        missing_response,
+    ):
+        assert supplied_password not in response.text
 
 
 @pytest.mark.asyncio

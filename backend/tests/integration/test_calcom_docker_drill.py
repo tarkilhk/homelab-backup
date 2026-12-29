@@ -726,7 +726,7 @@ for phase in request["unexpected"]:
 
 
 _BACKUP_SCRIPT = r"""
-import asyncio, json, sys
+import asyncio, json, os, sys, tempfile
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -737,6 +737,9 @@ from app.models import Job, Tag, Target, TargetRun, TargetTag
 from app.plugins.calcom import CalcomPlugin
 
 request = json.load(sys.stdin)
+with tempfile.NamedTemporaryFile(mode="w", dir="/tmp", delete=False) as profile:
+    json.dump({"drill": {"plugin_name": "calcom", "config": request["config"]}}, profile)
+    os.environ["HB_PROFILES_FILE"] = profile.name
 
 async def main():
     plugin = CalcomPlugin(name="calcom", base_dir="/backups")
@@ -754,7 +757,7 @@ async def main():
         tag = Tag(display_name="Cal.com exact drill")
         target = Target(
           name="Cal.com exact source", slug="calcom-source", plugin_name="calcom",
-          plugin_config_json=json.dumps(request["config"])
+          plugin_config_json='{"profile_id":"drill"}'
         )
         session.add_all([tag, target]); session.flush()
         session.add(TargetTag(target_id=target.id, tag_id=tag.id, origin="DIRECT"))
@@ -790,7 +793,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from app.core.db import Base
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
+from pathlib import Path
+from restore_lab import RestoreService
 
 request = json.load(sys.stdin)
 engine = create_engine(
@@ -822,7 +826,7 @@ with Session() as session:
     )
     session.add(source_run); session.commit()
     destination_id = source.id if request.get("same_target") else destination.id
-    restored = RestoreService(session).restore(
+    restored = RestoreService(session, lab_destination=destination, artifact_root=Path('/backups')).restore(
       source_target_run_id=source_run.id,
       destination_target_id=destination_id,
       triggered_by="exact_calcom_drill",
@@ -993,6 +997,8 @@ def _run_restore(
         [
             "-v",
             f"{backup_root}:/backups:rw",
+            "-v",
+            f"{_BACKEND_ROOT / 'tests/restore_lab.py'}:/app/restore_lab.py:ro",
             runner_image,
             "python",
             "-c",

@@ -1,6 +1,6 @@
 import React from 'react'
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, cleanup, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import JobsPage from '../Jobs'
@@ -22,7 +22,7 @@ async function defaultFetchStub(url: string, init?: RequestInit) {
       name: 'Pi-hole',
       slug: 'pihole',
       plugin_name: 'pihole',
-      plugin_config_json: '{}',
+      profile_id: 'primary-dns', configured: true, group_id: null,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     }), { status: 200 })
@@ -248,6 +248,18 @@ describe('JobsPage', () => {
     if (putBody.tag_id != null) expect(putBody.tag_id).toBe(101)
   })
 
+  it('focuses Cancel and ignores global Enter when deleting a job', async () => {
+    renderWithProviders('/targets/1/jobs')
+    fireEvent.click(await screen.findByLabelText('Delete'))
+    const cancel = within(await screen.findByRole('dialog')).getByRole('button', { name: 'Cancel' })
+    expect(cancel).toHaveFocus()
+    fireEvent.keyDown(window, { key: 'Enter' })
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(fetchMock.mock.calls.some((c) => c[1]?.method === 'DELETE')).toBe(false)
+  })
+
   it('deletes a job via trash icon', async () => {
     // Simulate user confirming via our modal by clicking its confirm button
     renderWithProviders('/targets/1/jobs')
@@ -255,9 +267,8 @@ describe('JobsPage', () => {
     await screen.findByText('Pi-hole Backup')
     const delBtn = await screen.findByLabelText('Delete')
     fireEvent.click(delBtn)
-    // The confirm modal appears; click OK
-    const ok = await screen.findByRole('button', { name: 'OK' })
-    fireEvent.click(ok)
+    await screen.findByRole('dialog', { name: 'Delete job' })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete job' }))
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0].toString().endsWith('/jobs/9') && c[1]?.method === 'DELETE')).toBe(true))
   })
 

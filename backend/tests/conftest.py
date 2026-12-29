@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import zipfile
 
@@ -37,7 +38,7 @@ def make_servarr_zip(tmp_path):
 
 
 @pytest.fixture()
-def db_session() -> Session:
+def db_session(approved_profile) -> Session:
     """Provide a test DB session."""
     engine = create_engine(
         "sqlite://",
@@ -53,3 +54,45 @@ def db_session() -> Session:
         yield TestingSessionLocal()
     finally:
         Base.metadata.drop_all(bind=engine)
+
+
+@pytest.fixture
+def approved_profile(monkeypatch, tmp_path_factory):
+    """Mount a disposable source profile. There are no usable network credentials."""
+    tmp_path = tmp_path_factory.mktemp("profiles")
+    path = tmp_path / "approved.json"
+    monkeypatch.setenv("HB_PROFILES_FILE", str(path))
+
+    def write(plugin, config):
+        monkeypatch.setenv("HB_PROFILES_FILE", str(path))
+        path.write_text(json.dumps({"test": {"plugin_name": plugin, "config": config}}))
+        return "test"
+
+    write(
+        "profilarr",
+        {
+            "mode": "source",
+            "database_path": str(tmp_path / "missing.db"),
+            "repository_path": str(tmp_path / "missing-repo"),
+        },
+    )
+    return write
+
+
+@pytest.fixture
+def proxy_headers(tmp_path_factory, monkeypatch):
+    import time
+
+    token = tmp_path_factory.mktemp("auth") / "proxy-token"
+    token.write_text("test-channel")
+    monkeypatch.setenv("HB_PROXY_TOKEN_FILE", str(token))
+    monkeypatch.setenv("HB_PUBLIC_ORIGIN", "https://console.invalid")
+    return {
+        "Origin": "https://console.invalid",
+        "X-HB-Proxy-Token": "test-channel",
+        "X-HB-Role": "operator",
+        "X-HB-User": "test-user",
+        "X-HB-Expires": str(int(time.time()) + 600),
+        "X-HB-Session-CSRF": "session-marker",
+        "X-HB-CSRF": "session-marker",
+    }

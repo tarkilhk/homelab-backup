@@ -48,7 +48,7 @@ def db_session_override() -> Generator[Session, None, None]:
 
 @pytest.fixture
 def client(
-    db_session_override: Session, monkeypatch: pytest.MonkeyPatch
+    approved_profile, proxy_headers, db_session_override: Session, monkeypatch: pytest.MonkeyPatch
 ) -> Generator[TestClient, None, None]:
     """FastAPI TestClient with DB and scheduler overrides."""
 
@@ -83,7 +83,9 @@ def client(
     # leave synchronous route tests blocked before their first request. Keep
     # the shared TestClient on the same deterministic uvloop backend used by
     # the newer async route tests.
-    with TestClient(app, backend_options={"use_uvloop": True}) as test_client:
+    with TestClient(
+        app, headers=proxy_headers, backend_options={"use_uvloop": True}
+    ) as test_client:
         yield test_client
 
     app.dependency_overrides.clear()

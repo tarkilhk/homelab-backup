@@ -1132,7 +1132,7 @@ from sqlalchemy.pool import StaticPool
 import app.models
 from app.core.db import Base
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
+from restore_lab import RestoreService
 {_RUNNER_GUARDS}
 
 def digest(path):
@@ -1189,7 +1189,7 @@ def main():
         session.add(source_target_run)
         session.commit()
         try:
-            restored = RestoreService(session).restore(
+            restored = RestoreService(session, lab_destination=destination, artifact_root=Path('/backups')).restore(
                 source_target_run_id=source_target_run.id,
                 destination_target_id=destination.id,
                 triggered_by='isolated_invoiceninja_exact_drill',
@@ -1241,7 +1241,10 @@ main()
             network=network,
             script=script,
             environment=environment,
-            mounts=((artifact_root, "/backups", True),),
+            mounts=(
+                (artifact_root, "/backups", True),
+                (_BACKEND_ROOT / "tests/restore_lab.py", "/app/restore_lab.py", False),
+            ),
             timeout=900,
         )
     )

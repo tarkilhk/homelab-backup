@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import threading
-import traceback
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Literal, Optional
@@ -31,6 +30,7 @@ from app.core.notifier import send_failure_email
 from app.core.plugins.artifacts import validate_backup_artifact
 from app.core.plugins.base import BackupContext
 from app.core.plugins.loader import get_plugin
+from app.core.profiles import ProfileError, bound_source
 from app.core.target_locks import get_target_operation_lock
 from app.domain.enums import (
     MaintenanceJobType,
@@ -49,6 +49,9 @@ from app.services.jobs import run_job_for_tag
 from app.services.retention import apply_retention, apply_retention_all
 
 logger = logging.getLogger(__name__)
+
+_PROFILE_REJECTED = "Target requires an approved source profile"
+_CAPTURE_FAILED = "Backup capture failed"
 
 
 def _canonical_source_origin(value: object) -> str:
@@ -201,7 +204,6 @@ def _create_run(db: Session, job: JobModel, triggered_by: str) -> RunModel:
         run_id=run.id,
         triggered_by=triggered_by,
         started_at=run.started_at,
-        job_name=job.name,
     )
     return run
 
@@ -257,27 +259,23 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
 
     try:
         target = db.get(TargetModel, target_id)
-        target_slug = target.slug if target is not None else f"target-{target_id}"
-        config_dict = {}
-        if target is not None:
-            raw_cfg = target.plugin_config_json or "{}"
-            try:
-                config_dict = json.loads(raw_cfg)
-            except Exception:
-                config_dict = {}
+        if target is None:
+            raise ProfileError("Target missing")
+        profile = bound_source(target.plugin_name, target.plugin_config_json)
+        plugin_key = profile.plugin_name
+        config_dict = profile.config
+        target_slug = target.slug
 
-        plugin_key = target.plugin_name if target is not None and target.plugin_name else None
-        _log_event(
-            "target_run_context",
-            job_id=job.id,
-            run_id=run.id,
-            target_run_id=target_run.id,
-            target_id=target_id,
-            target_slug=target_slug,
-            plugin=(plugin_key or "<missing>"),
-            config_keys=sorted(list(config_dict.keys()))[:20],
-            config_size=len(config_dict),
-        )
+        # Snapshot only restore provenance before handing mutable config to the plugin.
+        source_identity = {}
+        if plugin_key in {"postgresql", "calcom", "hindsight"}:
+            source_identity = {
+                key: config_dict[key]
+                for key in ("host", "port", "database", "user")
+                if key in config_dict
+            }
+        if plugin_key == "invoiceninja":
+            source_identity["base_url"] = _canonical_source_origin(config_dict["base_url"])
 
         ctx = BackupContext(
             job_id=str(job.id),
@@ -285,8 +283,6 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
             config=config_dict,
             metadata={"target_slug": target_slug},
         )
-        if not plugin_key:
-            raise KeyError("missing plugin on target")
         plugin = get_plugin(plugin_key)
 
         result_container: dict[str, object] = {}
@@ -302,14 +298,15 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         def _runner() -> None:
             try:
                 result_container["result"] = asyncio.run(plugin.backup(ctx))
-            except Exception as exc:  # noqa: BLE001
-                result_container["error"] = exc
+            except (Exception, asyncio.CancelledError):
+                # Exceptions can include complete vendor payloads and credentials.
+                result_container["failed"] = True
 
         th = threading.Thread(target=_runner, daemon=True)
         th.start()
         th.join()
-        if "error" in result_container:
-            raise result_container["error"]  # type: ignore[misc]
+        if result_container.get("failed"):
+            raise RuntimeError(_CAPTURE_FAILED)
         result = result_container.get("result")
         artifact_path = result.get("artifact_path") if isinstance(result, dict) else None  # type: ignore[assignment]
         if not artifact_path:
@@ -328,15 +325,6 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
         target_run.artifact_path = artifact_path
         target_run.artifact_bytes = validated_artifact.size_bytes
         target_run.sha256 = validated_artifact.sha256
-        source_identity = {
-            key: config_dict[key]
-            for key in ("host", "port", "database", "user")
-            if key in config_dict
-        }
-        if "base_url" in config_dict:
-            source_identity["base_url"] = _canonical_source_origin(config_dict["base_url"])
-        if "container_name" in config_dict:
-            source_identity["container_name"] = config_dict["container_name"]
         target_run.source_identity_json = (
             json.dumps(source_identity, sort_keys=True, separators=(",", ":"))
             if source_identity
@@ -355,7 +343,6 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
             run_id=run.id,
             target_run_id=target_run.id,
             plugin=plugin_key,
-            artifact_path=artifact_path,
         )
 
         # Apply retention cleanup for this job/target after successful backup
@@ -376,13 +363,12 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
                     deleted=retention_result["delete_count"],
                     kept=retention_result["keep_count"],
                 )
-        except Exception as retention_exc:
+        except Exception:
             # Log but don't fail the backup due to retention errors
             _log_event(
                 "retention_post_backup_error",
                 job_id=job.id,
                 target_id=target_id,
-                error=str(retention_exc),
             )
 
         return {
@@ -391,70 +377,38 @@ def _perform_target_run(db: Session, job: JobModel, run: RunModel, *, target_id:
             "error": None,
             "artifact_path": artifact_path,
         }
-    except KeyError as exc:
-        finished_at = datetime.now(timezone.utc)
-        target_run.finished_at = finished_at
-        target_run.status = TargetRunStatus.FAILED.value
-        target_run.message = "Run failed: missing plugin on target"
-        # Do not set artifact fields for missing plugins
-        target_run.logs_text = (
-            target_run.logs_text or ""
-        ) + f"\nFailed at {finished_at.isoformat()} with error: {exc}"
-        db.add(target_run)
-        db.commit()
-        db.refresh(target_run)
-        _log_event(
-            "plugin_missing",
-            job_id=job.id,
-            run_id=run.id,
-            target_run_id=target_run.id,
-            plugin="<missing>",
-            error=str(exc),
-        )
-        return {
-            "target_id": target_id,
-            "status": TargetRunStatus.FAILED.value,
-            "error": "missing_plugin",
-        }
     except Exception as exc:
+        # Only fixed diagnostics may cross the capture boundary.
+        rejected = isinstance(exc, ProfileError)
+        reason = _PROFILE_REJECTED if rejected else _CAPTURE_FAILED
         finished_at = datetime.now(timezone.utc)
         target_run.finished_at = finished_at
         target_run.status = TargetRunStatus.FAILED.value
-        target_run.message = f"Run failed: {exc}"
+        target_run.message = reason
         target_run.logs_text = (
             target_run.logs_text or ""
-        ) + f"\nFailed at {finished_at.isoformat()} with error: {exc}"
+        ) + f"\nFailed at {finished_at.isoformat()}: {reason}"
         db.add(target_run)
         db.commit()
         db.refresh(target_run)
-        try:
-            subject = f"[Backup Failure] Job {job.id} — {job.name}"
-            body = (
-                f"Job ID: {job.id}\n"
-                f"Run ID: {run.id}\n"
-                f"Target ID: {target_id}\n"
-                f"TargetRun ID: {target_run.id}\n"
-                f"Started: {target_run.started_at}\n"
-                f"Finished: {finished_at}\n"
-                f"Error: {exc}\n"
-            )
-            send_failure_email(subject, body)
-        except Exception:
-            pass
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        if not rejected:
+            try:
+                send_failure_email(
+                    f"[Backup Failure] Job {job.id}",
+                    f"Job ID: {job.id}\nRun ID: {run.id}\nTarget ID: {target_id}\n"
+                    f"TargetRun ID: {target_run.id}\nStarted: {target_run.started_at}\n"
+                    f"Finished: {finished_at}\nError: {reason}\n",
+                )
+            except Exception:
+                pass
         _log_event(
-            "plugin_error",
+            "source_rejected" if rejected else "plugin_error",
             job_id=job.id,
             run_id=run.id,
             target_run_id=target_run.id,
-            error=str(exc),
-            error_type=type(exc).__name__,
-            traceback=tb,
+            target_id=target_id,
         )
-        logger.exception(
-            "Target run failed | job_id=%s run_id=%s target_id=%s", job.id, run.id, target_id
-        )
-        return {"target_id": target_id, "status": TargetRunStatus.FAILED.value, "error": str(exc)}
+        return {"target_id": target_id, "status": TargetRunStatus.FAILED.value, "error": reason}
     finally:
         operation_lock.release()
 
@@ -594,7 +548,7 @@ def _run_manual_job_in_background(
         _emit_run_finished_event(job_id=job.id, run=run, triggered_by=triggered_by)
         _log_event("manual_run_complete", job_id=job.id, run_id=run.id, status=run.status)
     except Exception:
-        logger.exception(
+        logger.error(
             "Manual run failed in background | job_id=%s run_id=%s",
             job_id,
             run_id,
@@ -637,15 +591,10 @@ def trigger_job_async(db: Session, job_id: int, triggered_by: str = "manual") ->
             run_id=run.id,
             triggered_by=triggered_by,
         )
-    except Exception as exc:
-        _log_event(
-            "manual_run_dispatch_failed",
-            job_id=job.id,
-            run_id=run.id,
-            error=str(exc),
-        )
+    except Exception:
+        _log_event("manual_run_dispatch_failed", job_id=job.id, run_id=run.id)
         _fail_run(db, run, message="Run dispatch failed")
-        raise
+        raise RuntimeError("Run dispatch failed") from None
     return run
 
 
@@ -731,6 +680,10 @@ def scheduled_tick_with_session(db: Session, job_id: int) -> dict:
         raise RuntimeError("Scheduled run was not initialized")
     run = run_value
     results = summary.get("results", [])
+    # The generic worker can also return an unexpected exception as text.
+    for result in results:
+        if result.get("error") not in (None, "target_busy", _PROFILE_REJECTED):
+            result["error"] = _CAPTURE_FAILED
     _finalize_run_from_results(db, run, results)
     # Emit a run_finished event for scheduled runs as well
     try:
@@ -867,29 +820,21 @@ def execute_maintenance_job(maintenance_job_id: int) -> None:
                 )
             else:
                 raise ValueError(f"Unknown maintenance job_type: {job.job_type}")
-        except Exception as exc:
-            # Update run with failure
+        except Exception:
             run.finished_at = datetime.now(timezone.utc)
             run.status = RunStatus.FAILED.value
-            run.message = f"Maintenance job failed: {str(exc)}"
-            run.result_json = json.dumps(
-                {
-                    "error": str(exc),
-                }
-            )
+            run.message = "Maintenance job failed"
+            run.result_json = json.dumps({"error": run.message})
             _log_event(
                 "maintenance_run_failed",
                 maintenance_job_id=job.id,
                 maintenance_run_id=run.id,
-                error=str(exc),
             )
 
         db.add(run)
         db.commit()
-    except Exception as exc:
-        _log_event(
-            "maintenance_job_execution_error", maintenance_job_id=maintenance_job_id, error=str(exc)
-        )
+    except Exception:
+        _log_event("maintenance_job_execution_error", maintenance_job_id=maintenance_job_id)
     finally:
         db.close()
 
@@ -918,8 +863,8 @@ def nightly_retention_cleanup() -> None:
         job = svc.get_job_by_key("retention_cleanup_nightly")
         if job and job.enabled:
             execute_maintenance_job(job.id)
-    except Exception as exc:
-        _log_event("nightly_retention_error", error=str(exc))
+    except Exception:
+        _log_event("nightly_retention_error")
     finally:
         db.close()
 
@@ -1087,10 +1032,8 @@ def reschedule_job(job_id: int, schedule_cron: str, enabled: bool = True) -> boo
         _log_event("job_rescheduled", job_id=job_id, schedule_cron=schedule_cron)
         return True
 
-    except Exception as exc:
-        _log_event(
-            "job_reschedule_failed", job_id=job_id, schedule_cron=schedule_cron, error=str(exc)
-        )
+    except Exception:
+        _log_event("job_reschedule_failed", job_id=job_id, schedule_cron=schedule_cron)
         return False
 
 
@@ -1107,8 +1050,8 @@ def remove_job(job_id: int) -> bool:
             _log_event("job_removed", job_id=job_id)
             return True
         return False
-    except Exception as exc:
-        _log_event("job_remove_failed", job_id=job_id, error=str(exc))
+    except Exception:
+        _log_event("job_remove_failed", job_id=job_id)
         return False
 
 

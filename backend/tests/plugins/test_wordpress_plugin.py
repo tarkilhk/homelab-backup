@@ -5,9 +5,11 @@ import tarfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from app.core.plugins.base import BackupContext, RestoreContext
+from app.main import app
 from app.plugins.wordpress import WordPressPlugin
 
 
@@ -31,6 +33,43 @@ async def test_test_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     assert await WordPressPlugin("wordpress").test({"site_path": str(tmp_path)})
+
+
+@pytest.mark.asyncio
+async def test_public_api_rejects_privileged_wordpress_probe_without_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    write_source_profiles: Any,
+) -> None:
+    config = {"site_path": str(tmp_path)}
+    write_source_profiles(
+        {
+            "wordpress-source": {"plugin_name": "wordpress", "config": config},
+        }
+    )
+
+    async def forbidden_exec(*_cmd: Any, **_kwargs: Any) -> DummyProcess:
+        raise AssertionError("privileged WordPress HTTP probe must not execute wp")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_exec)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        profiles_response = await client.get("/api/v1/plugins/profiles")
+        profile_response = await client.post(
+            "/api/v1/plugins/wordpress/test",
+            json={"profile_id": "wordpress-source"},
+        )
+        raw_response = await client.post(
+            "/api/v1/plugins/wordpress/test",
+            json=config,
+        )
+
+    assert profiles_response.status_code == 200
+    assert all(item["profile_id"] != "wordpress-source" for item in profiles_response.json())
+    assert profile_response.status_code == 422
+    assert raw_response.status_code == 422
 
 
 @pytest.mark.asyncio

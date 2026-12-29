@@ -12,7 +12,6 @@ from .backups_from_disk import BackupsFromDiskService
 from .groups import GroupService
 from .jobs import JobService
 from .maintenance import MaintenanceService
-from .restores import RestoreService
 from .retention import RetentionService
 from .runs import RunService
 from .tags import TagService
@@ -24,7 +23,6 @@ __all__ = [
     "TargetService",
     "JobService",
     "RunService",
-    "RestoreService",
     "BackupsFromDiskService",
     "RetentionService",
     "MaintenanceService",

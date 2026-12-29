@@ -10,13 +10,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins.base import BackupContext, BackupPlugin, RestoreContext
 from app.core.plugins.sidecar import write_backup_sidecar
 from app.core.target_locks import get_target_operation_lock
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
 
 
 class _RestorePlugin(BackupPlugin):
@@ -84,10 +84,11 @@ def test_restore_validates_artifact_before_creating_run(
     plugin = _RestorePlugin("test-plugin")
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
-    result = RestoreService(db_session).restore_from_path(
+    result = RestoreService(
+        db_session, lab_destination=target, artifact_root=tmp_path
+    ).restore_from_path(
         artifact_path=str(artifact),
         destination_target_id=target.id,
     )
@@ -115,10 +116,11 @@ def test_restore_uses_immutable_input_if_retention_removes_source(
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
     artifact_holder["path"] = artifact
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
-    result = RestoreService(db_session).restore_from_path(
+    result = RestoreService(
+        db_session, lab_destination=target, artifact_root=tmp_path
+    ).restore_from_path(
         artifact_path=str(artifact),
         destination_target_id=target.id,
     )
@@ -136,11 +138,12 @@ def test_manual_restore_plugin_is_not_reported_as_automatic_success(
     plugin.restore_capability = "manual"
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
     with pytest.raises(ValueError, match="restore_not_automatic"):
-        RestoreService(db_session).restore_from_path(
+        RestoreService(
+            db_session, lab_destination=target, artifact_root=tmp_path
+        ).restore_from_path(
             artifact_path=str(artifact),
             destination_target_id=target.id,
         )
@@ -156,10 +159,11 @@ def test_partial_restore_result_is_recorded_as_partial(
     plugin = _PartialRestorePlugin("test-plugin")
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
-    result = RestoreService(db_session).restore_from_path(
+    result = RestoreService(
+        db_session, lab_destination=target, artifact_root=tmp_path
+    ).restore_from_path(
         artifact_path=str(artifact),
         destination_target_id=target.id,
     )
@@ -176,11 +180,12 @@ def test_cancelled_restore_is_audited_as_failed_before_propagation(
     plugin = _CancelledRestorePlugin("test-plugin")
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
     with pytest.raises(asyncio.CancelledError):
-        RestoreService(db_session).restore_from_path(
+        RestoreService(
+            db_session, lab_destination=target, artifact_root=tmp_path
+        ).restore_from_path(
             artifact_path=str(artifact),
             destination_target_id=target.id,
         )
@@ -201,12 +206,13 @@ def test_restore_overlap_is_recorded_as_skipped(
     plugin = _RestorePlugin("test-plugin")
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
     lock = get_target_operation_lock(int(target.id))
     assert lock.acquire(blocking=False)
     try:
-        result = RestoreService(db_session).restore_from_path(
+        result = RestoreService(
+            db_session, lab_destination=target, artifact_root=tmp_path
+        ).restore_from_path(
             artifact_path=str(artifact),
             destination_target_id=target.id,
         )
@@ -218,7 +224,13 @@ def test_restore_overlap_is_recorded_as_skipped(
     assert "already using this target" in result.message
 
 
-def test_restore_rejects_tampered_recorded_artifact_before_plugin_runs(
+@pytest.mark.parametrize(
+    ("destination_plugin", "expected_error"),
+    [("test-plugin", "hash does not match"), ("other-plugin", "plugin_mismatch")],
+)
+def test_restore_rejects_inconsistent_source_before_plugin_runs(
+    destination_plugin: str,
+    expected_error: str,
     db_session: Session,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -231,7 +243,7 @@ def test_restore_rejects_tampered_recorded_artifact_before_plugin_runs(
     destination = Target(
         name="Other Destination",
         slug="other-destination",
-        plugin_name="test-plugin",
+        plugin_name=destination_plugin,
         plugin_config_json="{}",
     )
     db_session.add(destination)
@@ -256,11 +268,12 @@ def test_restore_rejects_tampered_recorded_artifact_before_plugin_runs(
     )
     db_session.add(source_run)
     db_session.commit()
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
-    with pytest.raises(ValueError, match="hash does not match"):
-        RestoreService(db_session).restore_from_path(
+    with pytest.raises(ValueError, match=expected_error):
+        RestoreService(
+            db_session, lab_destination=destination, artifact_root=tmp_path
+        ).restore_from_path(
             artifact_path=str(artifact),
             destination_target_id=destination.id,
             source_target_run_id=source_run.id,
@@ -332,10 +345,11 @@ def test_restore_stages_verified_artifact_and_supplies_source_database_identity(
     )
     db_session.add(source_target_run)
     db_session.commit()
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
 
-    result = RestoreService(db_session).restore(
+    result = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path
+    ).restore(
         source_target_run_id=source_target_run.id,
         destination_target_id=destination.id,
     )
@@ -373,9 +387,8 @@ def test_restore_refuses_artifact_replaced_after_validation(
     plugin = GuardedPlugin("test-plugin")
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
-    from app.services import restores as restores_module
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
+    import restore_lab as restores_module
 
     real_validate = restores_module.validate_restore_artifact
 
@@ -392,7 +405,9 @@ def test_restore_refuses_artifact_replaced_after_validation(
     monkeypatch.setattr(restores_module, "validate_restore_artifact", replace_after_validation)
 
     with pytest.raises(ValueError, match="changed while preparing"):
-        RestoreService(db_session).restore_from_path(
+        RestoreService(
+            db_session, lab_destination=target, artifact_root=tmp_path
+        ).restore_from_path(
             artifact_path=str(artifact),
             destination_target_id=target.id,
         )
@@ -409,8 +424,7 @@ def test_restore_records_critical_cleanup_warning_without_reclassifying_commit(
     plugin = _RestorePlugin("test-plugin")
     target = _target(db_session)
     artifact = _artifact(tmp_path, plugin)
-    monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
     staging_directories: list[Path] = []
     real_rmtree = shutil.rmtree
 
@@ -418,9 +432,11 @@ def test_restore_records_critical_cleanup_warning_without_reclassifying_commit(
         staging_directories.append(Path(path))
         raise PermissionError("synthetic staging cleanup refusal")
 
-    monkeypatch.setattr("app.services.restores.shutil.rmtree", fail_cleanup)
+    monkeypatch.setattr("restore_lab.shutil.rmtree", fail_cleanup)
     try:
-        result = RestoreService(db_session).restore_from_path(
+        result = RestoreService(
+            db_session, lab_destination=target, artifact_root=tmp_path
+        ).restore_from_path(
             artifact_path=str(artifact),
             destination_target_id=target.id,
         )
@@ -431,3 +447,51 @@ def test_restore_records_critical_cleanup_warning_without_reclassifying_commit(
     assert result.status == "success"
     assert "CRITICAL: private staging cleanup was not confirmed" in result.logs_text
     assert "restore_staging_cleanup_failed" in caplog.text
+
+
+def test_lab_rejects_a_persistent_catalog_before_opening_it(tmp_path: Path) -> None:
+    from sqlalchemy import create_engine
+
+    catalog = tmp_path / "forbidden.sqlite"
+    with Session(create_engine(f"sqlite:///{catalog}")) as session:
+        with pytest.raises(PermissionError, match="in-memory"):
+            RestoreService(session, lab_destination=Target(), artifact_root=tmp_path)
+    assert not catalog.exists()
+
+
+def test_lab_rejects_destination_substitution_before_artifact_access(
+    db_session: Session, tmp_path: Path
+) -> None:
+    destination = _target(db_session)
+    service = RestoreService(db_session, lab_destination=destination, artifact_root=tmp_path)
+    with pytest.raises(PermissionError, match="destination"):
+        service.restore_from_path(
+            artifact_path=str(tmp_path / "absent"), destination_target_id=destination.id + 1
+        )
+    with pytest.raises(PermissionError, match="destination"):
+        service.restore(source_target_run_id=0, destination_target_id=destination.id + 1)
+    assert db_session.query(Run).count() == 0
+
+
+def test_lab_rejects_a_changed_profile_before_artifact_access(
+    db_session: Session, tmp_path: Path
+) -> None:
+    destination = _target(db_session)
+    service = RestoreService(db_session, lab_destination=destination, artifact_root=tmp_path)
+    destination.plugin_config_json = '{"host": "substituted.invalid"}'
+    db_session.commit()
+    with pytest.raises(PermissionError, match="profile changed"):
+        service.restore_from_path(
+            artifact_path=str(tmp_path / "absent"), destination_target_id=destination.id
+        )
+    assert db_session.query(Run).count() == 0
+
+
+def test_lab_rejects_missing_artifact(db_session: Session, tmp_path: Path) -> None:
+    destination = _target(db_session)
+    service = RestoreService(db_session, lab_destination=destination, artifact_root=tmp_path)
+    with pytest.raises(ValueError, match="artifact_path_not_found"):
+        service.restore_from_path(
+            artifact_path=str(tmp_path / "absent"), destination_target_id=destination.id
+        )
+    assert db_session.query(Run).count() == 0

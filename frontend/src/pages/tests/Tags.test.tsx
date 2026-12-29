@@ -101,8 +101,8 @@ describe('TagsPage', () => {
     // But exists for Linux
     const delBtn = await screen.findByLabelText('Delete tag Linux')
     fireEvent.click(delBtn)
-    const ok = await screen.findByRole('button', { name: 'OK' })
-    fireEvent.click(ok)
+    await screen.findByRole('dialog', { name: 'Delete tag' })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete tag' }))
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => /\/tags\/.+/.test(c[0]) && c[1]?.method === 'DELETE')).toBe(true))
   })
 

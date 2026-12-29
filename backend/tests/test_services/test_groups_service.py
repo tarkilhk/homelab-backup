@@ -9,8 +9,8 @@ def test_group_add_remove_tags_propagates(db):
     tsvc = TargetService(db)
     # Create group and targets
     g = gsvc.create("G1")
-    a = tsvc.create(name="A", plugin_name="p", plugin_config_json="{}")
-    b = tsvc.create(name="B", plugin_name="p", plugin_config_json="{}")
+    a = tsvc.create(name="A", profile_id="test")
+    b = tsvc.create(name="B", profile_id="test")
     # Add targets to group
     gsvc.add_targets(g.id, [a.id, b.id])
 
@@ -58,7 +58,7 @@ def test_group_add_remove_targets_moves_and_adjusts_group_origin(db):
     gsvc.add_tags(g2.id, ["B"])  # tag B on G2
 
     # Target joins G1 then move to G2
-    tgt = tsvc.create(name="T", plugin_name="p", plugin_config_json="{}")
+    tgt = tsvc.create(name="T", profile_id="test")
     gsvc.add_targets(g1.id, [tgt.id])
     # Should have GROUP:A
     rows = db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "GROUP").all()
@@ -82,8 +82,8 @@ def test_delete_group_detaches_targets_and_cleans_group_origin_tags(db):
     tsvc = TargetService(db)
     # Setup: group with two targets and two tags propagated (plus the group's auto-tag)
     g = gsvc.create("G")
-    t1 = tsvc.create(name="T1", plugin_name="p", plugin_config_json="{}")
-    t2 = tsvc.create(name="T2", plugin_name="p", plugin_config_json="{}")
+    t1 = tsvc.create(name="T1", profile_id="test")
+    t2 = tsvc.create(name="T2", profile_id="test")
     gsvc.add_targets(g.id, [t1.id, t2.id])
     gsvc.add_tags(g.id, ["prod", "db"])  # two tags + group's auto-tag -> 6 GROUP-origin rows
 

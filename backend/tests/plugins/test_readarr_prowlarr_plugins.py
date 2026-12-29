@@ -23,6 +23,7 @@ from typing import Any, Generator, cast
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session
@@ -31,7 +32,6 @@ from app.core.plugins.loader import get_plugin, list_plugins
 from app.core.plugins.sidecar import write_backup_sidecar
 from app.main import app
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
 
 READARR_CONTRACT = (
     "readarr",
@@ -696,6 +696,7 @@ def test_plugin_is_discoverable_with_flat_schema_and_automatic_restore(
                 "pattern": r"^https?://[^/?#]+$",
             },
             "api_key": {
+                "writeOnly": True,
                 "type": "string",
                 "title": "API Key",
                 "minLength": 1,
@@ -795,6 +796,7 @@ async def test_loader_plugin_accepts_only_the_exact_flat_source_config(
 )
 def test_target_api_persists_only_exact_flat_plugin_config(
     api_client: TestClient,
+    write_source_profiles: Callable[[dict[str, dict[str, Any]]], Path],
     plugin_key: str,
     app_name: str,
     version: str,
@@ -803,19 +805,7 @@ def test_target_api_persists_only_exact_flat_plugin_config(
 ) -> None:
     del app_name, version, migration
     config = _source_config(plugin_key, default_url)
-    serialized = json.dumps(config, sort_keys=True)
-    response = api_client.post(
-        "/api/v1/targets/",
-        json={
-            "name": f"{plugin_key} exact target",
-            "plugin_name": plugin_key,
-            "plugin_config_json": serialized,
-        },
-    )
-    assert response.status_code == 201, response.text
-    assert response.json()["plugin_name"] == plugin_key
-    assert response.json()["plugin_config_json"] == serialized
-
+    exact_profile_id = f"{plugin_key}-exact"
     invalid_configs: tuple[dict[str, object], ...] = (
         {},
         {"base_url": default_url},
@@ -828,16 +818,59 @@ def test_target_api_persists_only_exact_flat_plugin_config(
         {"base_url": default_url, "api_key": 123},
         {**config, "backup_directory": "relative/backups"},
     )
+    profiles: dict[str, dict[str, Any]] = {
+        exact_profile_id: {"plugin_name": plugin_key, "config": config},
+    }
     for index, invalid_config in enumerate(invalid_configs):
+        profiles[f"{plugin_key}-invalid-{index}"] = {
+            "plugin_name": plugin_key,
+            "config": invalid_config,
+        }
+    write_source_profiles(profiles)
+
+    response = api_client.post(
+        "/api/v1/targets/",
+        json={
+            "name": f"{plugin_key} exact target",
+            "profile_id": exact_profile_id,
+        },
+    )
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["plugin_name"] == plugin_key
+    assert payload["profile_id"] == exact_profile_id
+    assert payload["configured"] is True
+    assert "plugin_config_json" not in payload
+    assert str(config["api_key"]) not in response.text
+
+    for index in range(len(invalid_configs)):
         invalid_response = api_client.post(
             "/api/v1/targets/",
             json={
                 "name": f"{plugin_key} invalid target {index}",
-                "plugin_name": plugin_key,
-                "plugin_config_json": json.dumps(invalid_config),
+                "profile_id": f"{plugin_key}-invalid-{index}",
             },
         )
         assert invalid_response.status_code == 422
+
+    raw_response = api_client.post(
+        "/api/v1/targets/",
+        json={
+            "name": f"{plugin_key} raw target",
+            "plugin_name": plugin_key,
+            "plugin_config_json": json.dumps(config, sort_keys=True),
+        },
+    )
+    missing_response = api_client.post(
+        "/api/v1/targets/",
+        json={
+            "name": f"{plugin_key} missing profile target",
+            "profile_id": "missing-profile",
+        },
+    )
+    assert raw_response.status_code == 422
+    assert str(config["api_key"]) not in raw_response.text
+    assert missing_response.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -2993,11 +3026,13 @@ def test_restore_service_stages_verified_artifact_and_records_successful_audit(
         return cast(dict[str, Any], await real_restore(context))
 
     monkeypatch.setattr(plugin, "restore", observe_real_restore)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _name: plugin)
     setattr(plugin, "restore_deadline_seconds", 0.05)
     setattr(plugin, "restore_poll_interval_seconds", 0.0)
 
-    result = RestoreService(db_session).restore(
+    result = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path
+    ).restore(
         source_target_run_id=source_target_run.id,
         destination_target_id=destination.id,
         triggered_by=f"isolated_{plugin_key}_restore_test",

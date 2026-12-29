@@ -575,10 +575,30 @@ async def test_termix_test_rejects_invalid_sqlite_state(
 @pytest.mark.anyio
 async def test_termix_plugin_api_exposes_schema_and_secret_safe_connectivity(
     tmp_path: Path,
+    write_source_profiles: Any,
 ) -> None:
     data_path = tmp_path / "data"
     _write_termix_source(data_path)
     supplied_secret = "route-secret-must-be-redacted"
+    write_source_profiles(
+        {
+            "termix-source": {
+                "plugin_name": "termix",
+                "config": {"data_path": str(data_path)},
+            },
+            "termix-relative": {
+                "plugin_name": "termix",
+                "config": {
+                    "data_path": "relative/data",
+                    "DATABASE_KEY": supplied_secret,
+                },
+            },
+            "termix-invalid-schema": {
+                "plugin_name": "termix",
+                "config": {},
+            },
+        }
+    )
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -588,11 +608,23 @@ async def test_termix_plugin_api_exposes_schema_and_secret_safe_connectivity(
         schema_response = await client.get("/api/v1/plugins/termix/schema")
         test_response = await client.post(
             "/api/v1/plugins/termix/test",
-            json={"data_path": str(data_path)},
+            json={"profile_id": "termix-source"},
         )
         invalid_response = await client.post(
             "/api/v1/plugins/termix/test",
+            json={"profile_id": "termix-relative"},
+        )
+        invalid_profile_response = await client.post(
+            "/api/v1/plugins/termix/test",
+            json={"profile_id": "termix-invalid-schema"},
+        )
+        raw_response = await client.post(
+            "/api/v1/plugins/termix/test",
             json={"data_path": "relative/data", "DATABASE_KEY": supplied_secret},
+        )
+        missing_response = await client.post(
+            "/api/v1/plugins/termix/test",
+            json={"profile_id": "missing-profile"},
         )
 
     assert plugins_response.status_code == 200
@@ -603,9 +635,18 @@ async def test_termix_plugin_api_exposes_schema_and_secret_safe_connectivity(
     assert schema_response.status_code == 200
     assert schema_response.json()["required"] == ["data_path"]
     assert set(schema_response.json()["properties"]) == {"data_path"}
+    assert test_response.status_code == 200
     assert test_response.json() == {"ok": True}
-    assert invalid_response.json()["ok"] is False
+    assert invalid_response.status_code == 200
+    assert invalid_response.json() == {
+        "ok": False,
+        "error": "Check the approved source configuration",
+    }
+    assert invalid_profile_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert missing_response.status_code == 422
     assert supplied_secret not in invalid_response.text
+    assert supplied_secret not in raw_response.text
 
 
 @pytest.mark.anyio

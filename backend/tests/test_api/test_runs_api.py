@@ -11,14 +11,14 @@ def test_runs_filters_status_date_target(client: TestClient, db_session_override
     # Create two targets
     r = client.post(
         "/api/v1/targets/",
-        json={"name": "T1", "plugin_name": "dummy", "plugin_config_json": "{}"},
+        json={"name": "T1", "profile_id": "test"},
     )
     assert r.status_code == 201
     t1_id = r.json()["id"]
 
     r = client.post(
         "/api/v1/targets/",
-        json={"name": "T2", "plugin_name": "dummy", "plugin_config_json": "{}"},
+        json={"name": "T2", "profile_id": "test"},
     )
     assert r.status_code == 201
     t2_id = r.json()["id"]

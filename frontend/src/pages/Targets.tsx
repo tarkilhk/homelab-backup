@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { api, type Target, type PluginInfo, type PluginSchema, type TargetTagWithOrigin, type TargetUpdate } from '../api/client'
+import { api, type Target, type TargetCreate, type TargetTagWithOrigin } from '../api/client'
 import { useEffect, useState } from 'react'
 import { Button } from '../components/ui/button'
 import { Trash2, Pencil, Calendar, Check, X, Plus, Tag as TagIcon } from 'lucide-react'
@@ -9,7 +9,116 @@ import IconButton from '../components/IconButton'
 import { Link } from 'react-router-dom'
 import { useConfirm } from '../components/confirm-context'
 import { toast } from 'sonner'
-import { getErrorMessage, getErrorStatus } from '../lib/errors'
+import { getErrorStatus } from '../lib/errors'
+
+function TargetEditor({ target, close }: { target?: Target; close: () => void }) {
+  const qc = useQueryClient()
+  const [name, setName] = useState(target?.name ?? '')
+  const [profileId, setProfileId] = useState(target?.configured ? target.profile_id ?? '' : '')
+  const profiles = useQuery({ queryKey: ['profiles'], queryFn: api.listProfiles })
+  const selected = profiles.isError ? undefined : profiles.data?.find((p) => p.profile_id === profileId)
+  const probe = useMutation({ mutationFn: api.testPlugin })
+  const save = useMutation({
+    mutationFn: (body: TargetCreate) => target ? api.updateTarget(target.id, body) : api.createTarget(body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['targets'] })
+      close()
+    },
+  })
+
+  useEffect(() => {
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !save.isPending) close()
+    }
+    window.addEventListener('keydown', handleEscape)
+    return () => window.removeEventListener('keydown', handleEscape)
+  }, [close, save.isPending])
+
+  return (
+    <AppCard
+      title={target ? 'Edit Target' : 'Create Target'}
+      description="Choose an approved connection. Credentials stay on the server."
+    >
+      <form
+        className="grid gap-4 sm:grid-cols-2"
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (!selected || !name.trim() || save.isPending) return
+          save.mutate({ name: name.trim(), profile_id: selected.profile_id })
+        }}
+      >
+        <label className="grid gap-1">
+          <span className="text-sm">Name</span>
+          <input
+            className="border rounded px-3 py-2"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            disabled={save.isPending}
+            required
+          />
+        </label>
+        <label className="grid gap-1">
+          <span className="text-sm">Approved profile</span>
+          <select
+            className="min-w-0 border rounded px-3 py-2 bg-background"
+            value={selected?.profile_id ?? ''}
+            onChange={(event) => {
+              setProfileId(event.target.value)
+              probe.reset()
+              save.reset()
+            }}
+            disabled={profiles.isError || !profiles.data?.length || save.isPending}
+            required
+          >
+            <option value="" disabled>{profiles.isPending ? 'Loading profiles…' : 'Select a profile…'}</option>
+            {profiles.data?.map((p) => (
+              <option key={p.profile_id} value={p.profile_id}>{p.profile_id} · {p.plugin_name}</option>
+            ))}
+          </select>
+        </label>
+        {profiles.isError ? (
+          <div role="alert" className="sm:col-span-2 flex items-center gap-3 text-sm">
+            Could not load approved profiles. Check access and retry.
+            <Button type="button" size="sm" variant="outline" onClick={() => profiles.refetch()}>Retry</Button>
+          </div>
+        ) : profiles.data?.length === 0 ? (
+          <p role="status" className="sm:col-span-2 text-sm">
+            No approved profiles are available. Ask the administrator to configure a source profile.
+          </p>
+        ) : target && profiles.data && !selected ? (
+          <p role="status" className="sm:col-span-2 text-sm">Choose an approved profile to enable backups.</p>
+        ) : null}
+        <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+          <Button type="submit" disabled={!selected || !name.trim() || save.isPending}>
+            {save.isPending ? 'Saving…' : target ? 'Save' : 'Create'}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!selected || probe.isPending || save.isPending}
+            onClick={() => selected && probe.mutate(selected)}
+          >
+            {probe.isPending ? 'Testing…' : 'Test connection'}
+          </Button>
+          <Button type="button" variant="cancel" onClick={close} disabled={save.isPending}>Cancel</Button>
+          {selected && probe.isSuccess && (
+            <span role="status" className="text-sm">
+              {probe.data.ok ? 'Connection verified.' : probe.data.error || 'Connection failed. Check the profile.'}
+            </span>
+          )}
+          {probe.isError && <span role="alert" className="text-sm">Could not test this profile. Check your access and try again.</span>}
+          {save.isError && (
+            <span role="alert" className="text-sm">
+              {getErrorStatus(save.error) === 409
+                ? 'Could not save. Choose a unique target name.'
+                : 'Could not save. Check your access and chosen profile.'}
+            </span>
+          )}
+        </div>
+      </form>
+    </AppCard>
+  )
+}
 
 export default function TargetsPage() {
   const confirm = useConfirm()
@@ -18,101 +127,13 @@ export default function TargetsPage() {
     queryKey: ['targets'],
     queryFn: api.listTargets,
   })
-  const { data: plugins } = useQuery({
-    queryKey: ['plugins'],
-    queryFn: api.listPlugins,
-  })
-
-  const [form, setForm] = useState({
-    name: '',
-    plugin_name: '',
-    plugin_config_json: '{}',
-  })
-
-  // Controls visibility of the create/edit card. Defaults to hidden.
-  const [showEditor, setShowEditor] = useState<boolean>(false)
-
-  // Edit/Delete state (edit happens via the top form)
-  const [editingId, setEditingId] = useState<number | null>(null)
-
-  // Schema-driven config state
-  const [schema, setSchema] = useState<PluginSchema | null>(null)
-  const [config, setConfig] = useState<Record<string, unknown>>({})
-
-  // When plugin changes, fetch its schema if available
-  useEffect(() => {
-    let cancelled = false
-    async function run() {
-      if (!form.plugin_name) {
-        setSchema(null)
-        setConfig({})
-        return
-      }
-      try {
-        const s = await api.getPluginSchema(form.plugin_name)
-        if (!cancelled) {
-          setSchema(s)
-          // Seed config when editing; otherwise start empty
-          if (editingId) {
-            try {
-              const parsed = JSON.parse(form.plugin_config_json || '{}')
-              setConfig(parsed && typeof parsed === 'object' ? parsed : {})
-            } catch {
-              setConfig({})
-            }
-          } else {
-            setConfig({})
-          }
-        }
-      } catch (err) {
-        // If schema is not available (404), fall back to raw JSON; otherwise notify
-        if (!cancelled) {
-          setSchema(null)
-          if (editingId) {
-            try {
-              const parsed = JSON.parse(form.plugin_config_json || '{}')
-              setConfig(parsed && typeof parsed === 'object' ? parsed : {})
-            } catch {
-              setConfig({})
-            }
-          } else {
-            setConfig({})
-          }
-          const status = getErrorStatus(err)
-          if (status !== 404) {
-            toast.error(getErrorMessage(err, 'Failed to load plugin schema'))
-          }
-        }
-      }
-    }
-    run()
-    return () => {
-      cancelled = true
-    }
-  }, [editingId, form.plugin_config_json, form.plugin_name])
-
-  const createMut = useMutation({
-    mutationFn: api.createTarget,
-    onSuccess: () => {
-      setForm({ name: '', plugin_name: '', plugin_config_json: '{}' })
-      setSchema(null)
-      setConfig({})
-      qc.invalidateQueries({ queryKey: ['targets'] })
-      setShowEditor(false)
-    },
-  })
-
-  const updateMut = useMutation({
-    mutationFn: ({ id, body }: { id: number; body: TargetUpdate }) => api.updateTarget(id, body),
-    onSuccess: () => {
-      setEditingId(null)
-      qc.invalidateQueries({ queryKey: ['targets'] })
-      setShowEditor(false)
-    },
-  })
+  const [editor, setEditor] = useState<Target | 'new' | null>(null)
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => api.deleteTarget(id),
+    onError: (error) => toast.error(getErrorStatus(error) === 409
+      ? 'This target has backup history and cannot be deleted.'
+      : 'Could not delete the target. Check your access and try again.'),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['targets'] })
     },
@@ -130,9 +151,9 @@ export default function TargetsPage() {
     try {
       const data = await api.listTargetTags(targetId)
       setTagsStateByTargetId((prev) => ({ ...prev, [targetId]: { status: 'success', data } }))
-    } catch (err) {
+    } catch {
       setTagsStateByTargetId((prev) => ({ ...prev, [targetId]: { status: 'error' } }))
-      toast.error(getErrorMessage(err, 'Failed to load target tags'))
+      toast.error('Failed to load target tags')
     }
   }
 
@@ -175,58 +196,6 @@ export default function TargetsPage() {
     }
   }, [targets])
 
-  // Test status and error message for connectivity test
-  const [testError, setTestError] = useState<string>('')
-  const [testState, setTestState] = useState<'idle' | 'success' | 'error'>('idle')
-  const testPluginMut = useMutation({
-    mutationFn: async () => {
-      if (!form.plugin_name) throw new Error('Pick a plugin first')
-      const cfg = schema ? (config ?? {}) : (() => {
-        try { return JSON.parse(form.plugin_config_json || '{}') } catch { return {} }
-      })()
-      return await api.testPlugin(form.plugin_name, cfg)
-    },
-    onSuccess: (res: { ok: boolean; error?: string }) => {
-      if (res.ok) {
-        setTestError('')
-        setTestState('success')
-      } else {
-        setTestError(res.error || 'Test failed')
-        setTestState('error')
-      }
-      // Revert visual after a short delay
-      setTimeout(() => setTestState('idle'), 1300)
-    },
-    onError: () => {
-      setTestError('Test failed')
-      setTestState('error')
-      setTimeout(() => setTestState('idle'), 1300)
-    },
-  })
-
-  // Cancel editing helper
-  function cancelEditing(): void {
-    setEditingId(null)
-    setForm({ name: '', plugin_name: '', plugin_config_json: '{}' })
-    setSchema(null)
-    setConfig({})
-    setShowEditor(false)
-    setTestError('')
-    setTestState('idle')
-  }
-
-  // Escape key to cancel edit
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && (showEditor || editingId !== null)) {
-        e.preventDefault()
-        cancelEditing()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [showEditor, editingId])
-
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -237,220 +206,40 @@ export default function TargetsPage() {
         <IconButton
           variant="accent"
           aria-label="Add Target"
-          onClick={() => {
-            setEditingId(null)
-            setForm({ name: '', plugin_name: '', plugin_config_json: '{}' })
-            setSchema(null)
-            setConfig({})
-            setShowEditor(true)
-          }}
+          onClick={() => setEditor('new')}
         >
           <Plus className="h-4 w-4" aria-hidden="true" /> Add Target
         </IconButton>
       </div>
 
-      {(showEditor || editingId !== null) && (
-        <AppCard title={editingId ? 'Edit Target' : 'Create Target'} description="Configure a plugin and its options">
-          <form
-          className="grid gap-4 sm:grid-cols-2"
-          onSubmit={(e) => {
-            e.preventDefault()
-            const payload = {
-              name: form.name,
-              plugin_name: form.plugin_name,
-                plugin_config_json: schema ? JSON.stringify(config) : form.plugin_config_json,
-            }
-              if (editingId) {
-                updateMut.mutate({ id: editingId, body: payload })
-              } else {
-                createMut.mutate(payload)
-              }
-          }}
-        >
-          <label className="grid gap-1">
-            <span className="text-sm">Name</span>
-            <input
-              className="border rounded px-3 py-2"
-              value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
-              required
-            />
-          </label>
-          {/* Slug removed from UI; generated by backend from name */}
-          <label className="grid gap-1">
-            <span className="text-sm">Plugin</span>
-            <select
-              className="border rounded px-3 py-2 bg-background"
-              value={form.plugin_name}
-              onChange={(e) => setForm({ ...form, plugin_name: e.target.value })}
-              required
-            >
-              <option value="" disabled>Select a plugin…</option>
-              {(plugins ?? []).map((p: PluginInfo) => (
-                <option key={p.key} value={p.key}>
-                  {p.name ?? p.key}
-                </option>
-              ))}
-            </select>
-          </label>
-          {form.plugin_name && schema ? (
-            <fieldset className="grid gap-2 sm:col-span-2">
-              <legend className="text-sm">Plugin Config</legend>
-              {/* Render basic inputs for flat object schemas */}
-              {Object.entries(schema.properties ?? {}).map(([key, def]) => {
-                const required = schema.required?.includes(key) ?? false
-                const type = def.type ?? 'string'
-                const format = def.format
-                const id = `plugin-field-${key}`
-                const configuredValue = config[key]
-                const value =
-                  typeof configuredValue === 'string' || typeof configuredValue === 'number'
-                    ? configuredValue
-                    : ''
-                const label = def.title ?? key
-                const description = def.description ?? ''
-
-                if (type === 'boolean') {
-                  return (
-                    <div key={key} className="grid gap-1">
-                      <label className="flex items-center gap-2" htmlFor={id}>
-                        <input
-                          id={id}
-                          aria-label={label}
-                          type="checkbox"
-                          checked={Boolean(configuredValue)}
-                          onChange={(e) => setConfig({ ...config, [key]: e.target.checked })}
-                        />
-                        <span className="text-sm">{label}{required ? ' *' : ''}</span>
-                      </label>
-                      {description ? (
-                        <span className="text-xs text-muted-foreground">{description}</span>
-                      ) : null}
-                    </div>
-                  )
-                }
-
-                const inputType = type === 'number' || type === 'integer' ? 'number' : format === 'uri' ? 'url' : 'text'
-                return (
-                  <label key={key} className="grid gap-1">
-                    <span className="text-sm">{label}{required ? ' *' : ''}</span>
-                    <input
-                      id={id}
-                      aria-label={label}
-                      className="border rounded px-3 py-2"
-                      type={inputType}
-                      placeholder={def.default !== undefined ? String(def.default) : undefined}
-                      value={value}
-                      onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          [key]: inputType === 'number' ? (e.target.value === '' ? '' : Number(e.target.value)) : e.target.value,
-                        })
-                      }
-                    />
-                    {description ? (
-                      <span className="text-xs text-muted-foreground">{description}</span>
-                    ) : null}
-                  </label>
-                )
-              })}
-            </fieldset>
-          ) : (
-            <label className="grid gap-1 sm:col-span-2">
-              <span className="text-sm">Plugin Config JSON</span>
-              <textarea
-                className="border rounded px-3 py-2 h-28 font-mono text-sm"
-                value={form.plugin_config_json}
-                onChange={(e) => setForm({ ...form, plugin_config_json: e.target.value })}
-                placeholder="{}"
-              />
-            </label>
-          )}
-          <div className="sm:col-span-2 flex items-center gap-2">
-            <Button type="submit" disabled={createMut.isPending || updateMut.isPending}>
-              {editingId ? (updateMut.isPending ? 'Saving...' : 'Save') : (createMut.isPending ? 'Creating...' : 'Create')}
-            </Button>
-            {/* Test connectivity (before saving target) */}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={testPluginMut.isPending || !form.plugin_name}
-              onClick={async () => {
-                try {
-                  await testPluginMut.mutateAsync()
-                } catch {
-                  // error handled in onError
-                }
-              }}
-            >
-              {testPluginMut.isPending ? (
-                'Testing…'
-              ) : (
-                <span className="relative inline-flex items-center justify-center w-12">
-                  {/* Idle label */}
-                  <span
-                    className={
-                      `absolute transition-all duration-200 ease-out ` +
-                      `${testState === 'idle' ? 'opacity-100 scale-100' : 'opacity-0 scale-75'}`
-                    }
-                  >
-                    Test
-                  </span>
-                  {/* Success icon */}
-                  <Check
-                    className={
-                      `absolute h-4 w-4 text-green-600 transition-all duration-200 ease-out ` +
-                      `${testState === 'success' ? 'opacity-100 scale-100' : 'opacity-0 scale-75'}`
-                    }
-                  />
-                  {/* Error icon */}
-                  <X
-                    className={
-                      `absolute h-4 w-4 text-red-600 transition-all duration-200 ease-out ` +
-                      `${testState === 'error' ? 'opacity-100 scale-100' : 'opacity-0 scale-75'}`
-                    }
-                  />
-                </span>
-              )}
-            </Button>
-            {/* Cancel next to Test */}
-            <Button
-              type="button"
-              variant="cancel"
-              onClick={cancelEditing}
-            >
-              Cancel
-            </Button>
-            {/* Right-aligned message area */}
-            <span className="ml-auto text-sm min-h-5 text-right">
-              {testError ? <span className="text-red-600">{testError}</span> : null}
-            </span>
-            {(createMut.error || updateMut.error) && (
-              <span className="ml-3 text-sm text-red-600">{String(createMut.error || updateMut.error)}</span>
-            )}
-          </div>
-        </form>
-        </AppCard>
+      {editor !== null && (
+        <TargetEditor
+          key={editor === 'new' ? editor : editor.id}
+          target={editor === 'new' ? undefined : editor}
+          close={() => setEditor(null)}
+        />
       )}
 
       <AppCard title="Existing Targets" className="overflow-x-auto ring-0 hover:ring-0 focus-within:ring-0">
         {isLoading ? (
           <div className="p-4 text-sm text-gray-600">Loading...</div>
         ) : error ? (
-          <div className="p-4 text-sm text-red-600">{String(error)}</div>
+          <div role="alert" className="p-4 text-sm text-red-600">Could not load targets. Check your access and reload.</div>
+        ) : !targets?.length ? (
+          <p className="text-sm text-muted-foreground">No targets yet. Use Add Target to choose an approved profile.</p>
         ) : (
-           <table className="min-w-full text-sm">
+          <table className="min-w-full text-sm">
             <thead className="bg-muted/50 text-left">
               <tr>
                 <th className="px-4 py-2">Name</th>
-                <th className="px-4 py-2">Plugin</th>
+                <th className="px-4 py-2">Profile</th>
                 <th className="px-4 py-2">Has Schedule?</th>
                 <th className="px-4 py-2">Created</th>
                 <th className="px-4 py-2 text-right">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {(targets ?? []).map((t: Target) => (
+              {targets.map((t) => (
                 <tr
                   key={t.id}
                   className="border-t align-top hover:bg-muted/30 cursor-pointer"
@@ -475,23 +264,17 @@ export default function TargetsPage() {
                       // Selection cleanup is best-effort.
                     }
                     window.setTimeout(() => row.classList.remove('select-none'), 300)
-                    setEditingId(t.id)
-                    setForm({
-                      name: t.name,
-                      plugin_name: t.plugin_name ?? '',
-                      plugin_config_json: t.plugin_config_json ?? '{}',
-                    })
-                    try {
-                      const parsed = JSON.parse(t.plugin_config_json || '{}')
-                      setConfig(parsed && typeof parsed === 'object' ? parsed : {})
-                    } catch {
-                      setConfig({})
-                    }
-                    setShowEditor(true)
+                    setEditor(t)
                   }}
                 >
                   <td className="px-4 py-2 w-[20%]">{t.name}</td>
-                  <td className="px-4 py-2 w-[20%]">{t.plugin_name ?? '—'}</td>
+                  <td className="px-4 py-2 w-[20%]">
+                    {t.configured && t.profile_id ? (
+                      <>{t.profile_id}<div className="text-xs text-muted-foreground">{t.plugin_name}</div></>
+                    ) : (
+                      <span className="font-medium text-amber-700 dark:text-amber-300">Unbound · Edit to enable backups</span>
+                    )}
+                  </td>
                   <td className="px-4 py-2">
                     {(() => {
                       const st = schedulesByTargetId[t.id]
@@ -539,22 +322,7 @@ export default function TargetsPage() {
                       <button
                         aria-label="Edit"
                         className="p-2 rounded hover:bg-muted"
-                        onClick={() => {
-                          setEditingId(t.id)
-                          setForm({
-                            name: t.name,
-                            plugin_name: t.plugin_name ?? '',
-                            plugin_config_json: t.plugin_config_json ?? '{}',
-                          })
-                          // Seed config immediately; effect will refine after schema loads
-                          try {
-                            const parsed = JSON.parse(t.plugin_config_json || '{}')
-                            setConfig(parsed && typeof parsed === 'object' ? parsed : {})
-                          } catch {
-                            setConfig({})
-                          }
-                          setShowEditor(true)
-                        }}
+                        onClick={() => setEditor(t)}
                       >
                         <Pencil className="h-4 w-4" />
                       </button>
@@ -570,9 +338,9 @@ export default function TargetsPage() {
                         className="p-2 rounded hover:bg-muted"
                         onClick={async () => {
                           const ok = await confirm({
-                            title: `dev.tarkilnetwork:8081`,
+                            title: 'Delete target',
                             description: `Delete target "${t.name}"? This cannot be undone.`,
-                            confirmText: 'OK',
+                            confirmText: 'Delete target',
                             cancelText: 'Cancel',
                             variant: 'danger',
                           })

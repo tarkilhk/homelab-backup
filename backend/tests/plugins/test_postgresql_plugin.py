@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins import postgresql as postgresql_core
@@ -22,7 +23,6 @@ from app.core.plugins.sidecar import write_backup_sidecar
 from app.main import app
 from app.models import Run, Target, TargetRun
 from app.plugins.postgresql import PostgreSQLPlugin
-from app.services.restores import RestoreService
 from app.services.targets import TargetService
 
 PG16_BIN = "/usr/local/lib/postgresql/16/bin"
@@ -180,8 +180,9 @@ def test_postgresql_discovery_exposes_the_exact_mode_schema(
 
 def test_postgresql_public_connectivity_api_is_real_and_secret_safe(
     monkeypatch: pytest.MonkeyPatch,
+    write_source_profiles: Any,
 ) -> None:
-    """The HTTP test seam must run the real probe and return useful safe failures."""
+    """The HTTP test seam must run approved source probes and redact failures safely."""
     secret = "public-api-password-must-not-leak"
     config = {
         "mode": "source",
@@ -191,33 +192,90 @@ def test_postgresql_public_connectivity_api_is_real_and_secret_safe(
         "user": "backup_reader",
         "password": secret,
     }
+    write_source_profiles(
+        {
+            "pg-source": {"plugin_name": "postgresql", "config": config},
+            "pg-failing": {
+                "plugin_name": "postgresql",
+                "config": {**config, "host": "postgres-broken.internal"},
+            },
+            "pg-invalid": {
+                "plugin_name": "postgresql",
+                "config": {**config, "password": ""},
+            },
+            "pg-restore": {
+                "plugin_name": "postgresql",
+                "config": {**config, "mode": "restore_destination"},
+            },
+        }
+    )
+    outcomes: list[Any] = [
+        StreamOnlyProcess(stdout=(json.dumps(_safe_source_identity()) + "\n").encode()),
+        ConnectionError(f"cannot reach postgres with {secret}"),
+    ]
 
     @asynccontextmanager
     async def route_only_lifespan(_app):  # type: ignore[no-untyped-def]
         yield
 
     async def fake_exec(*_args: str, **_kwargs: object) -> DummyProcess:
-        return StreamOnlyProcess(
-            stdout=(json.dumps(_safe_source_identity()) + "\n").encode()
-        )  # type: ignore[return-value]
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome  # type: ignore[no-any-return]
 
     monkeypatch.setattr(app.router, "lifespan_context", route_only_lifespan)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     with TestClient(app, backend_options={"use_uvloop": True}) as client:
-        success = client.post("/api/v1/plugins/postgresql/test", json=config)
-        failure = client.post(
+        success = client.post(
             "/api/v1/plugins/postgresql/test",
-            json={**config, "password": ""},
+            json={"profile_id": "pg-source"},
+        )
+        probe_failure = client.post(
+            "/api/v1/plugins/postgresql/test",
+            json={"profile_id": "pg-failing"},
+        )
+        invalid_profile = client.post(
+            "/api/v1/plugins/postgresql/test",
+            json={"profile_id": "pg-invalid"},
+        )
+        restore_profile = client.post(
+            "/api/v1/plugins/postgresql/test",
+            json={"profile_id": "pg-restore"},
+        )
+        raw_config = client.post("/api/v1/plugins/postgresql/test", json=config)
+        missing_profile = client.post(
+            "/api/v1/plugins/postgresql/test",
+            json={"profile_id": "missing-profile"},
         )
 
     assert success.status_code == 200
     assert success.json() == {"ok": True}
-    assert failure.status_code == 200
-    assert failure.json() == {
+    assert probe_failure.status_code == 200
+    assert probe_failure.json() == {
         "ok": False,
-        "error": "Invalid PostgreSQL source or restore-destination configuration",
+        "error": "Cannot connect to the approved source",
     }
-    assert secret not in success.text + failure.text
+    assert invalid_profile.status_code == 422
+    assert restore_profile.status_code == 422
+    assert raw_config.status_code == 422
+    assert missing_profile.status_code == 422
+    assert outcomes == []
+    for response in (
+        success,
+        probe_failure,
+        invalid_profile,
+        restore_profile,
+        raw_config,
+        missing_profile,
+    ):
+        assert secret not in response.text
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid PostgreSQL source or restore-destination configuration",
+    ):
+        asyncio.run(PostgreSQLPlugin(name="postgresql").test({**config, "password": ""}))
 
 
 @pytest.mark.asyncio
@@ -266,6 +324,7 @@ async def test_postgresql_configuration_is_strict_and_mode_explicit() -> None:
 
 def test_postgresql_target_persistence_enforces_the_runtime_contract(
     db_session: Session,
+    approved_profile,
 ) -> None:
     """Persisted targets must pass the same strict shape as plugin execution."""
     service = TargetService(db_session)
@@ -277,14 +336,12 @@ def test_postgresql_target_persistence_enforces_the_runtime_contract(
         "user": "backup_reader",
         "password": "synthetic-password",
     }
-    serialized = json.dumps(source, sort_keys=True)
 
     target = service.create(
         name="PostgreSQL exact source",
-        plugin_name="postgresql",
-        plugin_config_json=serialized,
+        profile_id=approved_profile("postgresql", source),
     )
-    assert target.plugin_config_json == serialized
+    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
 
     invalid_configs = (
         {key: value for key, value in source.items() if key != "mode"},
@@ -294,11 +351,10 @@ def test_postgresql_target_persistence_enforces_the_runtime_contract(
         {**source, "unexpected": "compatibility-fallback"},
     )
     for index, invalid in enumerate(invalid_configs):
-        with pytest.raises(ValueError, match="Invalid plugin_config_json"):
+        with pytest.raises(ValueError, match="plugin schema"):
             service.create(
                 name=f"PostgreSQL invalid target {index}",
-                plugin_name="postgresql",
-                plugin_config_json=json.dumps(invalid),
+                profile_id=approved_profile("postgresql", invalid),
             )
 
 
@@ -2287,10 +2343,12 @@ def test_restore_service_stages_postgresql_sidecar_provenance(
         }
 
     monkeypatch.setattr(plugin, "restore", observe_restore)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _name: plugin)
     monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path / "backups"))
 
-    restored = RestoreService(db_session).restore(
+    restored = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path / "backups"
+    ).restore(
         source_target_run_id=int(source_target_run.id),
         destination_target_id=int(destination.id),
     )

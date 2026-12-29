@@ -160,9 +160,9 @@ export default function TagsPage() {
                         className="p-2 rounded hover:bg-muted"
                         onClick={async () => {
                           const ok = await confirm({
-                            title: `dev.tarkilnetwork:8081`,
+                            title: 'Delete tag',
                             description: `Delete tag "${t.display_name}"? This cannot be undone.`,
-                            confirmText: 'OK',
+                            confirmText: 'Delete tag',
                             cancelText: 'Cancel',
                             variant: 'danger',
                           })

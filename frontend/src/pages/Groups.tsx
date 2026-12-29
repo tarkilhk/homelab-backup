@@ -373,9 +373,9 @@ export default function GroupsPage() {
                       className="p-2 rounded hover:bg-muted"
                       onClick={async () => {
                         const ok = await confirm({
-                          title: `dev.tarkilnetwork:8081`,
+                          title: 'Delete group',
                           description: `Delete group "${g.name}"? This cannot be undone.`,
-                          confirmText: 'OK',
+                          confirmText: 'Delete group',
                           cancelText: 'Cancel',
                           variant: 'danger',
                         })

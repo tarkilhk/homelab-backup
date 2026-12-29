@@ -3,7 +3,7 @@
 import logging
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session
@@ -36,14 +36,7 @@ def list_targets(db: Session = Depends(get_session)) -> List[TargetModel]:
 @router.post("/", response_model=Target, status_code=status.HTTP_201_CREATED)
 def create_target(payload: TargetCreate, db: Session = Depends(get_session)) -> TargetModel:
     svc = TargetService(db)
-    try:
-        return svc.create(
-            name=payload.name,
-            plugin_name=payload.plugin_name,
-            plugin_config_json=payload.plugin_config_json,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+    return svc.create(name=payload.name, profile_id=payload.profile_id)
 
 
 @router.get("/{target_id}", response_model=Target)
@@ -84,26 +77,13 @@ def delete_target(target_id: int, db: Session = Depends(get_session)) -> None:
 
 
 @router.post("/{target_id}/test")
-async def test_target_connectivity(target_id: int, db: Session = Depends(get_session)) -> dict:
-    svc = TargetService(db)
+async def test_target_connectivity(target_id: int, request: Request, db: Session = Depends(get_session)) -> dict:
+    if request.query_params or await request.body():
+        raise HTTPException(status_code=422, detail="Overrides are forbidden")
     try:
-        return await svc.test_connectivity(target_id)
-    except KeyError as exc:
-        code = (
-            status.HTTP_404_NOT_FOUND
-            if str(exc) in {"target_not_found", "plugin_not_found"}
-            else status.HTTP_404_NOT_FOUND
-        )
-        raise HTTPException(
-            status_code=code,
-            detail=(
-                "Unknown plugin for target"
-                if str(exc) == "plugin_not_found"
-                else "Target not found"
-            ),
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        return await TargetService(db).test_connectivity(target_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Target not found") from None
 
 
 @router.get("/{target_id}/schedules", response_model=List[str])

@@ -815,9 +815,26 @@ async def test_backup_cancellation_stops_snapshot_worker_and_cleans_partial_arti
 @pytest.mark.anyio
 async def test_plugin_api_exposes_schema_and_real_read_only_connectivity(
     tmp_path: Path,
+    write_source_profiles: Any,
 ) -> None:
     database_path = tmp_path / "homelab_backup.db"
     _create_app_database(database_path)
+    write_source_profiles(
+        {
+            "homelab-source": {
+                "plugin_name": "homelab_backup",
+                "config": {"database_path": str(database_path)},
+            },
+            "homelab-relative": {
+                "plugin_name": "homelab_backup",
+                "config": {"database_path": "relative.db"},
+            },
+            "homelab-invalid-schema": {
+                "plugin_name": "homelab_backup",
+                "config": {},
+            },
+        }
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
@@ -826,11 +843,23 @@ async def test_plugin_api_exposes_schema_and_real_read_only_connectivity(
         schema_response = await client.get("/api/v1/plugins/homelab_backup/schema")
         test_response = await client.post(
             "/api/v1/plugins/homelab_backup/test",
+            json={"profile_id": "homelab-source"},
+        )
+        relative_response = await client.post(
+            "/api/v1/plugins/homelab_backup/test",
+            json={"profile_id": "homelab-relative"},
+        )
+        invalid_profile_response = await client.post(
+            "/api/v1/plugins/homelab_backup/test",
+            json={"profile_id": "homelab-invalid-schema"},
+        )
+        raw_response = await client.post(
+            "/api/v1/plugins/homelab_backup/test",
             json={"database_path": str(database_path)},
         )
-        invalid_response = await client.post(
+        missing_response = await client.post(
             "/api/v1/plugins/homelab_backup/test",
-            json={"database_path": "relative.db"},
+            json={"profile_id": "missing-profile"},
         )
 
     assert plugins_response.status_code == 200
@@ -840,6 +869,15 @@ async def test_plugin_api_exposes_schema_and_real_read_only_connectivity(
     )
     assert schema_response.status_code == 200
     assert set(schema_response.json()["properties"]) == {"database_path"}
+    assert test_response.status_code == 200
     assert test_response.json() == {"ok": True}
-    assert invalid_response.json()["ok"] is False
-    assert "Invalid configuration" in invalid_response.json()["error"]
+    assert relative_response.status_code == 200
+    assert relative_response.json() == {
+        "ok": False,
+        "error": "Check the approved source configuration",
+    }
+    assert invalid_profile_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert missing_response.status_code == 422
+    with pytest.raises(ValueError, match="Invalid configuration"):
+        await get_plugin("homelab_backup").test({"database_path": "relative.db"})

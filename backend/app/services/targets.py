@@ -1,16 +1,14 @@
 from __future__ import annotations
 
-import json
-import logging
 from typing import Optional
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.plugins import loader as plugins_loader
+from app.core.profiles import ProfileRef, resolve, bound_source, probe
 from app.models import Group, Job, Tag, Target, TargetRun, TargetTag, slugify
 
-logger = logging.getLogger(__name__)
+
 
 
 class TargetDeletionConflictError(RuntimeError):
@@ -52,52 +50,15 @@ class TargetService:
         self,
         *,
         name: str,
-        plugin_name: Optional[str],
-        plugin_config_json: Optional[str],
+        profile_id: str,
         group_id: Optional[int] = None,
     ) -> Target:
-        # Validate plugin config against plugin schema if exists
-        if plugin_name and plugin_config_json:
-            schema_path = plugins_loader.get_plugin_schema_path(plugin_name)
-            logger.debug(
-                "plugin schema path resolved | plugin=%s path=%s", plugin_name, schema_path
-            )
-            if schema_path:
-                import json as _json
-
-                with open(schema_path, "r", encoding="utf-8") as f:
-                    schema = _json.load(f)
-                try:  # pragma: no cover - optional dependency
-                    import jsonschema  # type: ignore
-
-                    logger.debug("validating plugin_config_json against schema via jsonschema")
-                    jsonschema.validate(instance=json.loads(plugin_config_json), schema=schema)  # type: ignore
-                    logger.debug("plugin_config_json validation OK")
-                except ModuleNotFoundError:
-                    logger.warning(
-                        "jsonschema not installed; performing minimal required-field validation only"
-                    )
-                    try:
-                        instance = json.loads(plugin_config_json)
-                    except Exception as exc:
-                        raise ValueError(f"Invalid plugin_config_json: {exc}")
-                    required = schema.get("required", []) if isinstance(schema, dict) else []
-                    missing = [k for k in required if k not in instance]
-                    if missing:
-                        raise ValueError(f"Invalid plugin_config_json: missing required {missing}")
-                except Exception as exc:
-                    logger.warning("plugin_config_json validation failed: %s", exc)
-                    raise ValueError(f"Invalid plugin_config_json: {exc}")
-
-        # Ensure unique name via DB constraint; create Target
-        # Slug is generated from name here (service is source of truth)
-        # slugify is imported from app.models
-
+        profile = resolve(profile_id)
         target = Target(
             name=name,
             slug=slugify(name),
-            plugin_name=plugin_name,
-            plugin_config_json=plugin_config_json,
+            plugin_name=profile.plugin_name,
+            plugin_config_json=ProfileRef(profile_id=profile_id).model_dump_json(),
             group_id=group_id,
         )
         self.db.add(target)
@@ -164,17 +125,16 @@ class TargetService:
         self.db.refresh(target)
         return target
 
-    def update(self, target_id: int, **fields: object) -> Target:
-        # If renaming, delegate to rename() for proper tag sync and collision checks
-        new_name = fields.pop("name", None)
+    def update(self, target_id: int, *, name: str | None = None, profile_id: str | None = None) -> Target:
         target = self.db.get(Target, target_id)
         if target is None:
             raise KeyError("target_not_found")
-        if new_name is not None and isinstance(new_name, str) and new_name != target.name:
-            target = self.rename(target_id, new_name)
-        # Apply remaining fields (e.g., plugin fields, slug will be enforced immutable by model hook)
-        for k, v in fields.items():
-            setattr(target, k, v)
+        if profile_id is not None:
+            profile = resolve(profile_id)
+            target.plugin_name = profile.plugin_name
+            target.plugin_config_json = ProfileRef(profile_id=profile_id).model_dump_json()
+        if name is not None and name != target.name:
+            return self.rename(target_id, name)
         self.db.add(target)
         self.db.commit()
         self.db.refresh(target)
@@ -244,23 +204,7 @@ class TargetService:
         target = self.db.get(Target, target_id)
         if target is None:
             raise KeyError("target_not_found")
-        if not target.plugin_name:
-            raise ValueError("Target has no plugin configured")
-        try:
-            plugin = plugins_loader.get_plugin(target.plugin_name)
-        except KeyError:
-            raise KeyError("plugin_not_found")
-        try:
-            cfg = json.loads(target.plugin_config_json or "{}")
-        except Exception as exc:
-            raise ValueError(f"Invalid plugin_config_json: {exc}")
-        try:
-            ok = await plugin.test(cfg)
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
-        if not ok:
-            return {"ok": False, "error": "Connection test failed"}
-        return {"ok": True}
+        return await probe(bound_source(target.plugin_name, target.plugin_config_json))
 
     def move_to_group(self, target_id: int, group_id: int) -> Target:
         target = self.db.get(Target, target_id)

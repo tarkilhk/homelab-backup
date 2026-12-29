@@ -7,6 +7,7 @@ import './index.css'
 // Routes are centralized in src/routes.tsx
 import { initThemeFromStorage } from './lib/theme'
 import { ConfirmProvider } from './components/ConfirmProvider'
+import { SessionBoundary } from './components/SessionBoundary'
 import { getRoutes } from './routes'
 import { getErrorMessage } from './lib/errors'
 
@@ -38,9 +39,11 @@ const queryClient = new QueryClient({
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <ConfirmProvider>
-        <RouterProvider router={router} />
-      </ConfirmProvider>
+      <SessionBoundary>
+        <ConfirmProvider>
+          <RouterProvider router={router} />
+        </ConfirmProvider>
+      </SessionBoundary>
     </QueryClientProvider>
   </StrictMode>,
 )

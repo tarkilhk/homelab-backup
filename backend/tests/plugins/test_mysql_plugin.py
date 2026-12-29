@@ -236,18 +236,17 @@ async def test_mysql_configuration_is_strict_mode_explicit_and_system_schema_fre
 
 def test_mysql_target_persistence_enforces_the_runtime_contract(
     db_session: Session,
+    approved_profile,
 ) -> None:
     """Persisted targets must pass the same clean-breaking public shape."""
     service = TargetService(db_session)
     source = _source_config()
-    serialized = json.dumps(source, sort_keys=True)
 
     target = service.create(
         name="MySQL exact source",
-        plugin_name="mysql",
-        plugin_config_json=serialized,
+        profile_id=approved_profile("mysql", source),
     )
-    assert target.plugin_config_json == serialized
+    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
 
     invalid_configs = (
         {key: value for key, value in source.items() if key != "mode"},
@@ -258,18 +257,27 @@ def test_mysql_target_persistence_enforces_the_runtime_contract(
         {**source, "unexpected": "compatibility-fallback"},
     )
     for index, invalid in enumerate(invalid_configs):
-        with pytest.raises(ValueError, match="Invalid plugin_config_json"):
+        with pytest.raises(ValueError, match="plugin schema"):
             service.create(
                 name=f"MySQL invalid target {index}",
-                plugin_name="mysql",
-                plugin_config_json=json.dumps(invalid),
+                profile_id=approved_profile("mysql", invalid),
             )
 
 
 def test_mysql_public_test_api_rejects_legacy_shape_without_network(
     monkeypatch: pytest.MonkeyPatch,
+    write_source_profiles,
 ) -> None:
-    """The public connectivity seam must fail invalid configuration before I/O."""
+    """The public connectivity seam must reject invalid, restore, and raw configs before I/O."""
+    source = _source_config()
+    legacy = {**source, "ssl_mode": "PREFERRED"}
+    restore = _restore_config()
+    write_source_profiles(
+        {
+            "mysql-legacy": {"plugin_name": "mysql", "config": legacy},
+            "mysql-restore": {"plugin_name": "mysql", "config": restore},
+        }
+    )
 
     @asynccontextmanager
     async def route_only_lifespan(_app):  # type: ignore[no-untyped-def]
@@ -281,17 +289,33 @@ def test_mysql_public_test_api_rejects_legacy_shape_without_network(
     monkeypatch.setattr(app.router, "lifespan_context", route_only_lifespan)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_exec)
     with TestClient(app, backend_options={"use_uvloop": True}) as client:
-        response = client.post(
+        legacy_profile = client.post(
             "/api/v1/plugins/mysql/test",
-            json={**_source_config(), "ssl_mode": "PREFERRED"},
+            json={"profile_id": "mysql-legacy"},
+        )
+        restore_profile = client.post(
+            "/api/v1/plugins/mysql/test",
+            json={"profile_id": "mysql-restore"},
+        )
+        raw_response = client.post(
+            "/api/v1/plugins/mysql/test",
+            json=legacy,
+        )
+        missing_profile = client.post(
+            "/api/v1/plugins/mysql/test",
+            json={"profile_id": "missing-profile"},
         )
 
-    assert response.status_code == 200
-    assert response.json() == {
-        "ok": False,
-        "error": "Invalid MySQL source or restore-destination configuration",
-    }
-    assert str(_source_config()["password"]) not in response.text
+    for response in (legacy_profile, restore_profile, raw_response, missing_profile):
+        assert response.status_code == 422
+        assert str(source["password"]) not in response.text
+        assert str(restore["password"]) not in response.text
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid MySQL source or restore-destination configuration",
+    ):
+        asyncio.run(MySQLPlugin(name="mysql").test(legacy))
 
 
 def test_frontend_mock_does_not_claim_automatic_mysql_restore() -> None:

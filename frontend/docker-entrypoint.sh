@@ -7,8 +7,9 @@ if [ -z "${BACKEND_ORIGIN:-}" ]; then
   exit 1
 fi
 
+: "${HB_SESSION_URL:?Private session verifier is required}"
 # Render nginx config from template with env vars
-envsubst '${BACKEND_ORIGIN}' < /etc/nginx/conf.d/default.conf.template > /etc/nginx/conf.d/default.conf
+envsubst '${BACKEND_ORIGIN} ${HB_SESSION_URL}' < /etc/nginx/conf.d/default.conf.template > /etc/nginx/conf.d/default.conf
 
 exec "$@"
 

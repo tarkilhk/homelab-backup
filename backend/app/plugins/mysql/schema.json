@@ -44,6 +44,7 @@
       "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,31}$"
     },
     "password": {
+      "writeOnly": true,
       "type": "string",
       "title": "MySQL password",
       "minLength": 1,

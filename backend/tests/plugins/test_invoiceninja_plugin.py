@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 import pytest
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins.base import BackupContext, RestoreContext
@@ -24,7 +25,6 @@ from app.core.scheduler import _perform_target_run
 from app.models import Job, Run, Tag, Target, TargetRun
 from app.plugins.invoiceninja import plugin as plugin_module
 from app.plugins.invoiceninja.plugin import InvoiceNinjaPlugin
-from app.services.restores import RestoreService
 from app.services.targets import TargetService
 
 INVOICE_NINJA_ARRAY_FIELDS = (
@@ -738,6 +738,7 @@ def test_exact_discovery_and_flat_schema_contract() -> None:
                 "pattern": r"^https?://[^/?#]+$",
             },
             "token": {
+                "writeOnly": True,
                 "type": "string",
                 "title": "API Token",
                 "minLength": 1,
@@ -873,6 +874,7 @@ async def test_restore_emits_secret_safe_lifecycle_logs(
 
 def test_target_service_persists_only_exact_flat_configuration(
     db_session: Session,
+    approved_profile,
 ) -> None:
     service = TargetService(db_session)
     exact_config = {
@@ -880,15 +882,13 @@ def test_target_service_persists_only_exact_flat_configuration(
         "token": "synthetic-token",
         "export_timeout_seconds": 3300,
     }
-    serialized = json.dumps(exact_config, sort_keys=True)
     target = service.create(
         name="Invoice Ninja exact target",
-        plugin_name="invoiceninja",
-        plugin_config_json=serialized,
+        profile_id=approved_profile("invoiceninja", exact_config),
     )
 
     assert target.plugin_name == "invoiceninja"
-    assert target.plugin_config_json == serialized
+    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
 
     invalid_target_configs = (
         {**exact_config, "legacy_url": "http://legacy.invalid"},
@@ -896,11 +896,10 @@ def test_target_service_persists_only_exact_flat_configuration(
         {**exact_config, "export_timeout_seconds": 3301},
     )
     for index, invalid_config in enumerate(invalid_target_configs):
-        with pytest.raises(ValueError, match="Invalid plugin_config_json"):
+        with pytest.raises(ValueError, match="plugin schema"):
             service.create(
                 name=f"Invoice Ninja invalid target {index}",
-                plugin_name="invoiceninja",
-                plugin_config_json=json.dumps(invalid_config),
+                profile_id=approved_profile("invoiceninja", invalid_config),
             )
 
 
@@ -2750,6 +2749,7 @@ async def test_restore_marker_poll_cancellation_propagates_without_deleting_arti
 
 def test_scheduler_records_invoice_ninja_source_origin_without_token(
     db_session: Session,
+    approved_profile,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2762,16 +2762,18 @@ def test_scheduler_records_invoice_ninja_source_origin_without_token(
         schedule_cron="* * * * *",
         enabled=True,
     )
+    approved_profile(
+        "invoiceninja",
+        {
+            "base_url": "https://INVOICE-SOURCE.local:443",
+            "token": "scheduler-token-must-not-escape",
+        },
+    )
     target = Target(
         name="Invoice Ninja source",
         slug="invoice-source",
         plugin_name="invoiceninja",
-        plugin_config_json=json.dumps(
-            {
-                "base_url": "https://INVOICE-SOURCE.local:443",
-                "token": "scheduler-token-must-not-escape",
-            }
-        ),
+        plugin_config_json='{"profile_id":"test"}',
     )
     run = Run(status="running", operation="backup")
     db_session.add_all((job, target, run))
@@ -2839,9 +2841,11 @@ def test_restore_service_preserves_source_and_records_private_partial_orchestrat
         return await original_restore(context)
 
     monkeypatch.setattr(plugin, "restore", observe_staging)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _name: plugin)
 
-    restored = RestoreService(db_session).restore(
+    restored = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path / "backups"
+    ).restore(
         source_target_run_id=int(source_target_run.id),
         destination_target_id=int(destination.id),
     )
@@ -2978,7 +2982,7 @@ def test_restore_service_failure_audit_is_secret_safe_and_cleans_private_staging
         return _empty_resource_response()
 
     _install_transport(monkeypatch, handler)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _name: plugin)
 
     expected_exception: type[BaseException] = (
         asyncio.CancelledError
@@ -2986,7 +2990,9 @@ def test_restore_service_failure_audit_is_secret_safe_and_cleans_private_staging
         else (ValueError if case.startswith("tampered") else RuntimeError)
     )
     with pytest.raises(expected_exception):
-        RestoreService(db_session).restore(
+        RestoreService(
+            db_session, lab_destination=destination, artifact_root=tmp_path / "backups"
+        ).restore(
             source_target_run_id=int(source_target_run.id),
             destination_target_id=int(destination.id),
         )

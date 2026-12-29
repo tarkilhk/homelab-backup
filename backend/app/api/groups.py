@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session
@@ -68,10 +69,8 @@ def delete_group(group_id: int, db: Session = Depends(get_session)) -> Response:
     svc = GroupService(db)
     try:
         ok = svc.delete(group_id)
-    except Exception as exc:
-        # Let IntegrityError bubble to global handler, but ensure message clarity otherwise
-        msg = str(exc) or "Cannot delete non-empty group"
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=msg)
+    except IntegrityError:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Group is in use") from None
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

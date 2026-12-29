@@ -1,261 +1,171 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.models import Run, TargetRun
-from app.services import TargetService
+from app.core.plugins import loader
+from app.models import Run, Target, TargetRun
 
 
-def test_targets_crud(client: TestClient) -> None:
-    # Create
-    create_payload = {
-        "name": "Test Database",
-        "plugin_name": "dummy",
-        "plugin_config_json": "{}",
+def _create_target(client: TestClient, name: str) -> int:
+    response = client.post("/api/v1/targets/", json={"name": name, "profile_id": "test"})
+    assert response.status_code == 201, response.text
+    return int(response.json()["id"])
+
+
+def test_targets_crud(client: TestClient, db_session_override: Session) -> None:
+    response = client.post("/api/v1/targets/", json={"name": "Test Database", "profile_id": "test"})
+    assert response.status_code == 201
+    target = response.json()
+    assert set(target) == {
+        "id",
+        "name",
+        "slug",
+        "plugin_name",
+        "profile_id",
+        "configured",
+        "group_id",
+        "created_at",
+        "updated_at",
     }
-    r = client.post("/api/v1/targets/", json=create_payload)
-    assert r.status_code == 201, r.text
-    target = r.json()
     assert target["id"] > 0
     assert target["slug"] == "test-database"
+    assert target["profile_id"] == "test"
+    assert target["plugin_name"] == "profilarr"
+    assert target["configured"] is True
+    saved = db_session_override.get(Target, target["id"])
+    assert saved is not None and saved.plugin_config_json
+    assert json.loads(saved.plugin_config_json) == {"profile_id": "test"}
 
-    target_id = target["id"]
-
-    # List
-    r = client.get("/api/v1/targets/")
-    assert r.status_code == 200
-    items = r.json()
-    assert isinstance(items, list)
-    assert any(item["id"] == target_id for item in items)
-
-    # Get by id
-    r = client.get(f"/api/v1/targets/{target_id}")
-    assert r.status_code == 200
-    assert r.json()["id"] == target_id
-
-    # Update
-    r = client.put(f"/api/v1/targets/{target_id}", json={"name": "Renamed Database"})
-    assert r.status_code == 200
-    assert r.json()["name"] == "Renamed Database"
-
-    # Delete
-    r = client.delete(f"/api/v1/targets/{target_id}")
-    assert r.status_code == 204
-
-    # 404 after delete
-    r = client.get(f"/api/v1/targets/{target_id}")
-    assert r.status_code == 404
+    url = f"/api/v1/targets/{target['id']}"
+    assert client.get("/api/v1/targets/").json() == [target]
+    assert client.get(url).json() == target
+    renamed = client.put(url, json={"name": "Renamed Database"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed Database"
+    assert renamed.json()["profile_id"] == "test"
+    assert "plugin_config_json" not in renamed.json()
+    assert client.delete(url).status_code == 204
+    assert client.get(url).status_code == 404
+    assert client.post(url + "/test").status_code == 404
 
 
-def test_bazarr_target_persistence_enforces_mode_specific_required_fields(
-    client: TestClient,
+def test_only_valid_source_profiles_can_be_bound(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for name, config in (
-        ("Incomplete Bazarr source", {"mode": "source"}),
-        ("Incomplete Bazarr restore", {"mode": "restore_destination"}),
+    source = {"mode": "source", "database_path": "/db.sqlite", "repository_path": "/db"}
+    destination = {"mode": "restore_destination", "restore_directory": "/isolated"}
+    invalid_profiles = [
+        ("bazarr", {"mode": "source"}),
+        ("bazarr", {"mode": "restore_destination"}),
+        ("profilarr", {"mode": "source", "database_path": "/db.sqlite"}),
+        ("profilarr", {**source, "database_path": ""}),
+        ("profilarr", {**source, "legacy_path": "/private"}),
+        ("profilarr", {"mode": "restore_destination"}),
+        ("profilarr", destination),
+        ("profilarr", {**destination, "database_path": "/db.sqlite"}),
+        ("missing", source),
+    ]
+    path = tmp_path / "profiles.json"
+    path.write_text(
+        json.dumps(
+            {
+                f"source-{i}": {"plugin_name": plugin, "config": config}
+                for i, (plugin, config) in enumerate(invalid_profiles)
+            }
+        )
+    )
+    monkeypatch.setenv("HB_PROFILES_FILE", str(path))
+    for i in range(len(invalid_profiles)):
+        response = client.post(
+            "/api/v1/targets/", json={"name": f"Invalid {i}", "profile_id": f"source-{i}"}
+        )
+        assert response.status_code == 422
+        assert "/private" not in response.text
+    assert client.get("/api/v1/targets/").json() == []
+
+
+def test_target_rebinds_to_approved_source_and_fails_closed_when_removed(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target_id = _create_target(client, "Test source")
+    url = f"/api/v1/targets/{target_id}"
+    path = tmp_path / "profiles.json"
+    config = {"base_url": "https://billing.invalid", "token": "synthetic-secret"}
+    path.write_text(json.dumps({"billing": {"plugin_name": "invoiceninja", "config": config}}))
+    monkeypatch.setenv("HB_PROFILES_FILE", str(path))
+    probe = AsyncMock(return_value=True)
+    load = Mock(return_value=Mock(test=probe))
+    monkeypatch.setattr(loader, "get_plugin", load)
+
+    unbound = client.get(url).json()
+    assert unbound["configured"] is False and unbound["profile_id"] is None
+    assert client.post(url + "/test").status_code == 422
+    load.assert_not_called()
+
+    rebound = client.put(url, json={"profile_id": "billing"})
+    assert rebound.status_code == 200
+    assert rebound.json()["name"] == "Test source"
+    assert rebound.json()["plugin_name"] == "invoiceninja"
+    assert rebound.json()["profile_id"] == "billing"
+    assert rebound.json()["configured"] is True
+    assert "synthetic-secret" not in rebound.text
+    assert client.post(url + "/test").json() == {"ok": True}
+    load.assert_called_once_with("invoiceninja")
+    probe.assert_awaited_once_with(config)
+
+    path.write_text("{}")
+    assert client.post(url + "/test").status_code == 422
+    load.assert_called_once()
+
+
+def test_saved_probe_refuses_caller_overrides_before_loading_plugin(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = f"/api/v1/targets/{_create_target(client, 'Source')}/test"
+    load = Mock()
+    monkeypatch.setattr(loader, "get_plugin", load)
+    for response in (
+        client.post(url, json={"profile_id": "test"}),
+        client.post(url, json={"plugin_config_json": "private"}),
+        client.post(url, content=b"{}"),
+        client.post(url, params={"database_path": "private"}),
     ):
-        response = client.post(
-            "/api/v1/targets/",
-            json={
-                "name": name,
-                "plugin_name": "bazarr",
-                "plugin_config_json": json.dumps(config),
-            },
-        )
         assert response.status_code == 422
-        assert "required property" in response.json()["detail"]
+        assert "private" not in response.text
+    load.assert_not_called()
 
 
-def test_profilarr_target_persistence_is_exact_and_mode_aware(
-    client: TestClient,
-) -> None:
-    configurations = (
-        (
-            "Profilarr source",
-            {
-                "mode": "source",
-                "database_path": "/sources/profilarr/profilarr.db",
-                "repository_path": "/sources/profilarr/db",
-            },
-        ),
-        (
-            "Profilarr restore destination",
-            {
-                "mode": "restore_destination",
-                "restore_directory": "/tmp/profilarr-drill/config",
-            },
-        ),
-    )
-    for name, config in configurations:
-        serialized = json.dumps(config, sort_keys=True)
-        response = client.post(
-            "/api/v1/targets/",
-            json={
-                "name": name,
-                "plugin_name": "profilarr",
-                "plugin_config_json": serialized,
-            },
-        )
-        assert response.status_code == 201, response.text
-        assert response.json()["plugin_name"] == "profilarr"
-        assert response.json()["plugin_config_json"] == serialized
-
-    invalid_configurations = (
-        {"mode": "source", "database_path": "/sources/profilarr/profilarr.db"},
-        {"mode": "restore_destination"},
-        {
-            "mode": "source",
-            "database_path": "",
-            "repository_path": "/sources/profilarr/db",
-        },
-        {
-            "mode": "restore_destination",
-            "restore_directory": "/tmp/profilarr-drill/config",
-            "database_path": "/sources/profilarr/profilarr.db",
-        },
-        {
-            "mode": "source",
-            "database_path": "/sources/profilarr/profilarr.db",
-            "repository_path": "/sources/profilarr/db",
-            "legacy_path": "/config",
-        },
-    )
-    for index, config in enumerate(invalid_configurations):
-        response = client.post(
-            "/api/v1/targets/",
-            json={
-                "name": f"Invalid Profilarr {index}",
-                "plugin_name": "profilarr",
-                "plugin_config_json": json.dumps(config),
-            },
-        )
-        assert response.status_code == 422
-
-
-def test_targets_test_endpoint(
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Create a target
-    r = client.post(
-        "/api/v1/targets/",
-        json={"name": "T1", "plugin_name": "dummy", "plugin_config_json": '{"a":1}'},
-    )
-    assert r.status_code == 201
-    tid = r.json()["id"]
-
-    # Monkeypatch endpoint-local get_plugin
-    from app.core.plugins import loader as plugins_loader
-
-    class _DummyPlugin:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            return cfg.get("a") == 1
-
-    monkeypatch.setattr(plugins_loader, "get_plugin", lambda key: _DummyPlugin(key))
-
-    # ok true
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 200
-    assert r.json()["ok"] is True
-
-    # Update target to make test false - API provides default error message
-    r = client.put(f"/api/v1/targets/{tid}", json={"plugin_config_json": '{"a":2}'})
-    assert r.status_code == 200
-
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Connection test failed"
-
-    # Invalid JSON -> 400
-    r = client.put(f"/api/v1/targets/{tid}", json={"plugin_config_json": "{BAD JSON"})
-    assert r.status_code == 200
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 400
-
-    # Raises ValueError -> ok false + specific error message
-    class _ValueErrorPlugin:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise ValueError("Invalid configuration: base_url and api_key are required")
-
-    r = client.put(
-        f"/api/v1/targets/{tid}", json={"plugin_name": "vaultwarden", "plugin_config_json": "{}"}
-    )
-    assert r.status_code == 200
-    monkeypatch.setattr(plugins_loader, "get_plugin", lambda key: _ValueErrorPlugin(key))
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Invalid configuration: base_url and api_key are required"
-
-    # Raises FileNotFoundError -> ok false + specific error message
-    class _FileNotFoundPlugin:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise FileNotFoundError("Container 'xyz' not found")
-
-    monkeypatch.setattr(plugins_loader, "get_plugin", lambda key: _FileNotFoundPlugin(key))
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Container 'xyz' not found"
-
-    # Raises ConnectionError -> ok false + specific error message
-    class _ConnectionErrorPlugin:
-        def __init__(self, name: str) -> None:
-            self.name = name
-
-        async def test(self, cfg):  # type: ignore[no-untyped-def]
-            raise ConnectionError("Failed to connect to server: connection refused")
-
-    monkeypatch.setattr(plugins_loader, "get_plugin", lambda key: _ConnectionErrorPlugin(key))
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["ok"] is False
-    assert body["error"] == "Failed to connect to server: connection refused"
-
-    # Unknown plugin on target -> 404
-    r = client.put(f"/api/v1/targets/{tid}", json={"plugin_name": "missing"})
-    assert r.status_code == 200
-    monkeypatch.setattr(
-        plugins_loader, "get_plugin", lambda key: (_ for _ in ()).throw(KeyError("nope"))
-    )
-    r = client.post(f"/api/v1/targets/{tid}/test")
-    assert r.status_code == 404
+def test_rejected_updates_leave_name_and_binding_intact(client: TestClient) -> None:
+    url = f"/api/v1/targets/{_create_target(client, 'Source')}"
+    original = client.get(url).json()
+    for payload in (
+        {},
+        {"name": None},
+        {"profile_id": None},
+        {"name": "Changed", "profile_id": "missing"},
+        {"plugin_name": "invoiceninja"},
+        {"plugin_config_json": "{BAD JSON"},
+    ):
+        assert client.put(url, json=payload).status_code == 422
+        assert client.get(url).json() == original
 
 
 def test_targets_has_schedule_computed(client: TestClient) -> None:
-    # Create a target T1
-    r = client.post(
-        "/api/v1/targets/",
-        json={"name": "T1", "plugin_name": "dummy", "plugin_config_json": "{}"},
-    )
-    assert r.status_code == 201
-    t1 = r.json()
+    target_id = _create_target(client, "T1")
 
     # Initially no jobs -> schedules endpoint returns empty list
-    r = client.get(f"/api/v1/targets/{t1['id']}/schedules")
+    r = client.get(f"/api/v1/targets/{target_id}/schedules")
     assert r.status_code == 200
     assert r.json() == []
 
     # Create a DIRECT tag attachment and a job for that tag
-    r = client.post("/api/v1/targets/%d/tags" % t1["id"], json={"tag_names": ["backup"]})
+    r = client.post(f"/api/v1/targets/{target_id}/tags", json={"tag_names": ["backup"]})
     assert r.status_code == 200
 
     # Fetch created tag id via API (black-box test)
@@ -277,7 +187,7 @@ def test_targets_has_schedule_computed(client: TestClient) -> None:
     assert r.status_code == 201, r.text
 
     # List schedules via dedicated endpoint -> includes job name
-    r = client.get(f"/api/v1/targets/{t1['id']}/schedules")
+    r = client.get(f"/api/v1/targets/{target_id}/schedules")
     assert r.status_code == 200
     assert r.json() == ["Nightly"]
 
@@ -286,12 +196,7 @@ def test_delete_target_with_history_returns_409_and_preserves_schedule_ownership
     client: TestClient,
     db_session_override: Session,
 ) -> None:
-    target = TargetService(db_session_override).create(
-        name="Protected DB",
-        plugin_name="dummy",
-        plugin_config_json="{}",
-    )
-    target_id = target.id
+    target_id = _create_target(client, "Protected DB")
 
     # Attach direct tag and create an enabled scheduled job on it
     r = client.post(f"/api/v1/targets/{target_id}/tags", json={"tag_names": ["backup"]})
@@ -352,7 +257,9 @@ def test_delete_target_with_history_returns_409_and_preserves_schedule_ownership
 
     r = client.get(f"/api/v1/runs/{run.id}")
     assert r.status_code == 200
-    assert any(tr["id"] == target_run.id and tr["target_id"] == target_id for tr in r.json()["target_runs"])
+    assert any(
+        tr["id"] == target_run.id and tr["target_id"] == target_id for tr in r.json()["target_runs"]
+    )
 
     persisted_tr = db_session_override.get(TargetRun, target_run.id)
     assert persisted_tr is not None
@@ -363,12 +270,7 @@ def test_delete_target_with_restore_only_history_returns_409(
     client: TestClient,
     db_session_override: Session,
 ) -> None:
-    target = TargetService(db_session_override).create(
-        name="Restore Dest",
-        plugin_name="dummy",
-        plugin_config_json="{}",
-    )
-    target_id = target.id
+    target_id = _create_target(client, "Restore Dest")
 
     # File-based restore history has job_id=None and links only via TargetRun.target_id
     run = Run(job_id=None, status="success", operation="restore")
@@ -395,16 +297,8 @@ def test_delete_target_with_restore_only_history_returns_409(
     assert db_session_override.get(TargetRun, target_run.id) is not None
 
 
-def test_delete_target_without_history_succeeds_and_keeps_job_intact(
-    client: TestClient,
-    db_session_override: Session,
-) -> None:
-    target = TargetService(db_session_override).create(
-        name="Ephemeral Target",
-        plugin_name="dummy",
-        plugin_config_json="{}",
-    )
-    target_id = target.id
+def test_delete_target_without_history_succeeds_and_keeps_job_intact(client: TestClient) -> None:
+    target_id = _create_target(client, "Ephemeral Target")
 
     r = client.post(f"/api/v1/targets/{target_id}/tags", json={"tag_names": ["shared"]})
     assert r.status_code == 200

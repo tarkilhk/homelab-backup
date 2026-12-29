@@ -15,7 +15,7 @@ def test_target_create_creates_auto_tag_and_optional_group_propagation(db):
     tsvc = TargetService(db)
     g = gsvc.create("G")
     gsvc.add_tags(g.id, ["A", "B"])  # create tags and link group
-    tgt = tsvc.create(name="svc", plugin_name="p", plugin_config_json="{}", group_id=g.id)
+    tgt = tsvc.create(name="svc", profile_id="test", group_id=g.id)
     # Has AUTO
     auto = db.query(TargetTag).filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO").one_or_none()
     assert auto is not None
@@ -35,8 +35,8 @@ def test_target_create_creates_auto_tag_and_optional_group_propagation(db):
 def test_target_rename_updates_auto_tag_and_detects_collision(db):
     tsvc = TargetService(db)
     # Create two targets (auto-tags: x, y)
-    t1 = tsvc.create(name="x", plugin_name="p", plugin_config_json="{}")
-    t2 = tsvc.create(name="y", plugin_name="p", plugin_config_json="{}")
+    t1 = tsvc.create(name="x", profile_id="test")
+    t2 = tsvc.create(name="y", profile_id="test")
 
     # Rename t1 to collide with t2's auto tag
     with pytest.raises(IntegrityError):
@@ -59,7 +59,7 @@ def test_target_move_and_remove_group_adjusts_only_group_origin(db):
     gsvc.add_tags(g1.id, ["A"])  # tag A
     gsvc.add_tags(g2.id, ["B"])  # tag B
 
-    tgt = tsvc.create(name="svc", plugin_name="p", plugin_config_json="{}")
+    tgt = tsvc.create(name="svc", profile_id="test")
     # Attach a DIRECT tag
     direct_tag = db.query(Tag).filter(Tag.slug == "manual").one_or_none()
     if direct_tag is None:
@@ -90,7 +90,7 @@ def test_target_delete_without_history_succeeds_and_preserves_jobs(db: Session) 
     tsvc = TargetService(db)
 
     group = gsvc.create("Apps")
-    tgt = tsvc.create(name="clean-svc", plugin_name="dummy", plugin_config_json="{}", group_id=group.id)
+    tgt = tsvc.create(name="clean-svc", profile_id="test", group_id=group.id)
     auto_tt = (
         db.query(TargetTag)
         .filter(TargetTag.target_id == tgt.id, TargetTag.origin == "AUTO")
@@ -122,7 +122,7 @@ def test_target_delete_with_history_refuses_and_preserves_schedule_ownership(
 
     group = gsvc.create("Core")
     gsvc.add_tags(group.id, ["prod"])
-    tgt = tsvc.create(name="db-main", plugin_name="dummy", plugin_config_json="{}", group_id=group.id)
+    tgt = tsvc.create(name="db-main", profile_id="test", group_id=group.id)
 
     direct_tag = Tag(display_name="nightly")
     db.add(direct_tag)
@@ -192,7 +192,7 @@ def test_target_delete_with_failed_or_restore_history_refuses(db: Session) -> No
     tsvc = TargetService(db)
 
     # Target with failed backup history (no artifact path)
-    failed_target = tsvc.create(name="failed-svc", plugin_name="dummy", plugin_config_json="{}")
+    failed_target = tsvc.create(name="failed-svc", profile_id="test")
     auto_tt = (
         db.query(TargetTag)
         .filter(TargetTag.target_id == failed_target.id, TargetTag.origin == "AUTO")
@@ -224,7 +224,7 @@ def test_target_delete_with_failed_or_restore_history_refuses(db: Session) -> No
     assert db.get(TargetRun, failed_tr.id) is not None
 
     # Target with restore-only history (file-based restore where Run.job_id is None)
-    restore_target = tsvc.create(name="restore-svc", plugin_name="dummy", plugin_config_json="{}")
+    restore_target = tsvc.create(name="restore-svc", profile_id="test")
     restore_run = Run(job_id=None, status="success", operation="restore")
     db.add(restore_run)
     db.commit()

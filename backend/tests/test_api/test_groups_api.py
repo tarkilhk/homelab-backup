@@ -7,7 +7,7 @@ def test_delete_non_empty_group_detaches_targets(client: TestClient) -> None:
     # Create a target
     r = client.post(
         "/api/v1/targets/",
-        json={"name": "X", "plugin_name": "dummy", "plugin_config_json": "{}"},
+        json={"name": "X", "profile_id": "test"},
     )
     assert r.status_code == 201
     tid = r.json()["id"]

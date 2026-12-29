@@ -93,7 +93,8 @@ def get_engine() -> Engine:
     _engine = create_engine(
         sqlite_url,
         connect_args={"check_same_thread": False},  # Required for SQLite
-        echo=_resolve_sql_echo(),
+        echo=False,
+        hide_parameters=True,
     )
 
     # Bind a session factory

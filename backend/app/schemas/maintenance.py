@@ -48,7 +48,6 @@ class MaintenanceJob(BaseModel):
     name: str = Field(..., description="Human-readable name for the job")
     schedule_cron: str = Field(..., description="Cron expression for job scheduling")
     enabled: bool = Field(..., description="Whether the job is enabled")
-    config_json: Optional[str] = Field(None, description="Job-specific configuration JSON")
     visible_in_ui: bool = Field(..., description="Whether the job should appear in UI lists")
     created_at: datetime = Field(..., description="Creation timestamp")
     updated_at: datetime = Field(..., description="Last update timestamp")
@@ -65,7 +64,7 @@ class MaintenanceRunResult(BaseModel):
     )
     deleted_count: Optional[int] = Field(None, description="Number of backups deleted")
     kept_count: Optional[int] = Field(None, description="Number of backups kept")
-    deleted_paths: Optional[list[str]] = Field(None, description="List of deleted artifact paths")
+    failed_count: int | None = None
     error: Optional[str] = Field(None, description="Error message if execution failed")
 
 
@@ -94,14 +93,29 @@ class MaintenanceRun(BaseModel):
             "started_at": obj.started_at,
             "finished_at": obj.finished_at,
             "status": obj.status,
-            "message": obj.message,
+            "message": None,
         }
 
         # Parse result_json if present
         if obj.result_json:
             try:
                 result_dict = json.loads(obj.result_json)
-                data["result"] = MaintenanceRunResult(**result_dict)
+                if not isinstance(result_dict, dict):
+                    raise TypeError
+                data["result"] = MaintenanceRunResult(
+                    **{
+                        k: v
+                        for k, v in result_dict.items()
+                        if k in {"targets_processed", "deleted_count", "kept_count", "failed_count"}
+                        and type(v) is int
+                    },
+                    suspension_reason=(
+                        "Automatic and manual cleanup are suspended for safety. Storage use will grow."
+                        if result_dict.get("suspension_reason")
+                        else None
+                    ),
+                    error="Maintenance failed" if obj.status == "failed" else None,
+                )
             except (json.JSONDecodeError, TypeError):
                 data["result"] = None
         else:

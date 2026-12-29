@@ -125,8 +125,8 @@ describe('GroupsPage', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0].toString().endsWith('/groups/1') && c[1]?.method === 'PUT')).toBe(true))
     // Delete
     fireEvent.click(await screen.findByLabelText('Delete'))
-    const ok = await screen.findByRole('button', { name: 'OK' })
-    fireEvent.click(ok)
+    await screen.findByRole('dialog', { name: 'Delete group' })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete group' }))
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0].toString().endsWith('/groups/1') && c[1]?.method === 'DELETE')).toBe(true))
   })
 

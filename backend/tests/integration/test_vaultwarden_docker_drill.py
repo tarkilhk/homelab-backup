@@ -22,13 +22,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins.base import BackupContext
 from app.core.plugins.sidecar import read_backup_sidecar
 from app.models import Run, Target, TargetRun
 from app.plugins.vaultwarden import VaultWardenPlugin
-from app.services.restores import RestoreService
 
 IMAGE = "vaultwarden/server:1.37.5"
 VERSION = "1.37.5"
@@ -542,7 +542,7 @@ def test_exact_vaultwarden_two_backup_two_restore_round(
     plugin = VaultWardenPlugin("vaultwarden")
     monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
     monkeypatch.setattr("app.plugins.vaultwarden.plugin.BACKUP_BASE_PATH", str(tmp_path))
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
     password_file = root / "password"
     password_file.write_text(f"Vw-{secrets.token_urlsafe(30)}!\n", encoding="utf-8")
     os.chmod(password_file, 0o600)
@@ -625,7 +625,9 @@ def test_exact_vaultwarden_two_backup_two_restore_round(
             )
             db_session.add(destination_target)
             db_session.commit()
-            result = RestoreService(db_session).restore(
+            result = RestoreService(
+                db_session, lab_destination=destination_target, artifact_root=tmp_path
+            ).restore(
                 source_target_run_id=artifact_run.id,
                 destination_target_id=destination_target.id,
                 triggered_by="vaultwarden-exact-local-drill",

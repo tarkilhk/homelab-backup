@@ -10,6 +10,7 @@ from typing import Mapping
 
 import pytest
 from fastapi.testclient import TestClient
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins import postgresql as postgresql_core
@@ -26,7 +27,6 @@ from app.main import app
 from app.models import Job, Run, Tag, Target, TargetRun
 from app.plugins.calcom import CalcomPlugin
 from app.plugins.calcom import plugin as calcom_module
-from app.services.restores import RestoreService
 from app.services.targets import TargetService
 
 
@@ -255,7 +255,9 @@ def test_calcom_discovery_exposes_the_strict_partial_postgresql_contract(
 
 def test_calcom_public_test_api_and_target_persistence_use_the_exact_contract(
     db_session: Session,
+    approved_profile,
     monkeypatch: pytest.MonkeyPatch,
+    write_source_profiles,
 ) -> None:
     """HTTP connectivity and persisted targets must share the strict public schema."""
     secret = "public-calcom-secret-must-not-leak"
@@ -267,6 +269,13 @@ def test_calcom_public_test_api_and_target_persistence_use_the_exact_contract(
         "user": "calcom_backup",
         "password": secret,
     }
+    legacy_config = {**config, "database_url": "postgresql://legacy.invalid/calendso"}
+    write_source_profiles(
+        {
+            "calcom-source": {"plugin_name": "calcom", "config": config},
+            "calcom-legacy": {"plugin_name": "calcom", "config": legacy_config},
+        }
+    )
     responses = [
         _safe_calcom_identity(),
         _EXACT_MIGRATION_PROFILE,
@@ -287,39 +296,51 @@ def test_calcom_public_test_api_and_target_persistence_use_the_exact_contract(
         lambda _identity: _EXACT_CATALOG_SHA256,
     )
     with TestClient(app, backend_options={"use_uvloop": True}) as client:
-        success = client.post("/api/v1/plugins/calcom/test", json=config)
-        failure = client.post(
+        success = client.post(
             "/api/v1/plugins/calcom/test",
-            json={**config, "database_url": "postgresql://legacy.invalid/calendso"},
+            json={"profile_id": "calcom-source"},
+        )
+        legacy_profile = client.post(
+            "/api/v1/plugins/calcom/test",
+            json={"profile_id": "calcom-legacy"},
+        )
+        raw_config = client.post("/api/v1/plugins/calcom/test", json=config)
+        missing_profile = client.post(
+            "/api/v1/plugins/calcom/test",
+            json={"profile_id": "missing-profile"},
         )
 
+    assert success.status_code == 200
     assert success.json() == {"ok": True}
-    assert failure.json() == {
-        "ok": False,
-        "error": "Invalid Cal.com source or restore-destination configuration",
-    }
-    assert secret not in success.text + failure.text
+    assert legacy_profile.status_code == 422
+    assert raw_config.status_code == 422
+    assert missing_profile.status_code == 422
+    assert secret not in success.text + legacy_profile.text + raw_config.text + missing_profile.text
     assert responses == []
+    with pytest.raises(
+        ValueError,
+        match="Invalid Cal.com source or restore-destination configuration",
+    ):
+        asyncio.run(CalcomPlugin(name="calcom").test(legacy_config))
 
     service = TargetService(db_session)
     target = service.create(
         name="Cal.com source",
-        plugin_name="calcom",
-        plugin_config_json=json.dumps(config),
+        profile_id=approved_profile("calcom", config),
     )
-    assert json.loads(target.plugin_config_json or "{}") == config
-    with pytest.raises(ValueError, match="Invalid plugin_config_json"):
+    assert json.loads(target.plugin_config_json) == {"profile_id":"test"}
+    with pytest.raises(ValueError, match="plugin schema"):
         service.create(
             name="Cal.com legacy source",
-            plugin_name="calcom",
-            plugin_config_json=json.dumps({"database_url": "postgresql://legacy.invalid/calendso"}),
+            profile_id=approved_profile("calcom", {"database_url": "postgresql://legacy.invalid/calendso"}),
         )
 
 
 def test_calcom_public_test_accepts_only_a_fresh_restore_destination(
     monkeypatch: pytest.MonkeyPatch,
+    write_source_profiles,
 ) -> None:
-    """The HTTP test seam must validate the empty Cal.com restore sentinel state."""
+    """HTTP rejects restore_destination profiles while direct plugin probe validates sentinel state."""
     config = {
         "mode": "restore_destination",
         "host": "calcom-restore.internal",
@@ -328,6 +349,11 @@ def test_calcom_public_test_accepts_only_a_fresh_restore_destination(
         "user": "restore_owner",
         "password": "public-restore-secret-must-not-leak",
     }
+    write_source_profiles(
+        {
+            "calcom-restore": {"plugin_name": "calcom", "config": config},
+        }
+    )
     observed: list[tuple[PostgreSQLTarget, dict[str, object]]] = []
 
     @asynccontextmanager
@@ -360,10 +386,21 @@ def test_calcom_public_test_accepts_only_a_fresh_restore_destination(
     monkeypatch.setattr("app.plugins.calcom.plugin._read_calcom_profiles", forbidden_profiles)
 
     with TestClient(app, backend_options={"use_uvloop": True}) as client:
-        response = client.post("/api/v1/plugins/calcom/test", json=config)
+        profiles_response = client.get("/api/v1/plugins/profiles")
+        profile_response = client.post(
+            "/api/v1/plugins/calcom/test",
+            json={"profile_id": "calcom-restore"},
+        )
+        raw_response = client.post("/api/v1/plugins/calcom/test", json=config)
 
-    assert response.json() == {"ok": True}
-    assert str(config["password"]) not in response.text
+    assert profiles_response.status_code == 200
+    assert all(item["profile_id"] != "calcom-restore" for item in profiles_response.json())
+    assert profile_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert str(config["password"]) not in profile_response.text + raw_response.text
+    assert observed == []
+
+    assert asyncio.run(CalcomPlugin(name="calcom").test(config)) is True
     assert len(observed) == 1
     target, kwargs = observed[0]
     assert target.mode == "restore_destination"
@@ -866,6 +903,7 @@ async def test_calcom_backup_bounds_repeated_drift_timeout_and_cancellation(
 
 def test_calcom_scheduled_backup_records_private_artifact_and_source_provenance(
     db_session: Session,
+    approved_profile,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -956,11 +994,12 @@ def test_calcom_scheduled_backup_records_private_artifact_and_source_provenance(
         schedule_cron="* * * * *",
         enabled=True,
     )
+    approved_profile("calcom", config)
     target = Target(
         name="Cal.com source",
         slug="calcom-source",
         plugin_name="calcom",
-        plugin_config_json=json.dumps(config),
+        plugin_config_json='{"profile_id":"test"}',
     )
     run = Run(status="running", operation="backup")
     db_session.add_all((job, target, run))
@@ -1328,10 +1367,12 @@ def test_calcom_restore_service_stages_and_audits_partial_recovery(
         }
 
     monkeypatch.setattr(plugin, "restore", observe_restore)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _name: plugin)
     monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path / "backups"))
 
-    restored_run = RestoreService(db_session).restore(
+    restored_run = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path / "backups"
+    ).restore(
         source_target_run_id=int(source_target_run.id),
         destination_target_id=int(destination.id),
     )

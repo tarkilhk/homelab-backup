@@ -20,7 +20,7 @@ def test_tag_service_delete_blocks_jobs_allows_auto(db):
     svc = TagService(db)
     # Create target and auto-tag via TargetService
     tsvc = TargetService(db)
-    target = tsvc.create(name="alpha", plugin_name="p", plugin_config_json="{}")
+    target = tsvc.create(name="alpha", profile_id="test")
     # Find the auto-tag
     auto_tt = (
         db.query(TargetTag)

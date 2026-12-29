@@ -49,23 +49,10 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
         e.preventDefault()
         close(false)
       }
-      if (e.key === 'Enter') {
-        // Enter confirms by default
-        e.preventDefault()
-        close(true)
-      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [state.open, close])
-
-  // Focus the confirm button when opening
-  const confirmBtnRef = useRef<HTMLButtonElement | null>(null)
-  useEffect(() => {
-    if (state.open) {
-      setTimeout(() => confirmBtnRef.current?.focus(), 0)
-    }
-  }, [state.open])
 
   const value = useMemo(() => ({ confirm }), [confirm])
 
@@ -95,11 +82,11 @@ export const ConfirmProvider: React.FC<{ children: React.ReactNode }> = ({ child
                     </p>
                   ) : null}
                   <div className="flex justify-end gap-2 pt-2">
-                    <Button variant="outline" onClick={() => close(false)}>
+                    <Button type="button" autoFocus variant="outline" onClick={() => close(false)}>
                       {state.cancelText}
                     </Button>
                     <Button
-                      ref={confirmBtnRef}
+                      type="button"
                       variant={state.variant === 'danger' ? 'cancel' : 'default'}
                       onClick={() => close(true)}
                     >

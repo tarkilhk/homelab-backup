@@ -14,6 +14,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins.base import BackupContext, RestoreContext
@@ -23,7 +24,6 @@ from app.main import app
 from app.models import Run, Target, TargetRun
 from app.plugins.vaultwarden import VaultWardenPlugin
 from app.plugins.vaultwarden.plugin import _ContainerIdentity
-from app.services.restores import RestoreService
 
 VAULTWARDEN_VERSION = "1.37.5"
 VAULTWARDEN_DIGEST = "sha256:f8863ab2519364bfc657144006682a830784e0bb501606d5e34516ee76b60b5c"
@@ -525,11 +525,29 @@ async def test_test_rejects_unverified_repo_digests(
 @pytest.mark.asyncio
 async def test_public_api_exposes_schema_and_secret_safe_connectivity(
     monkeypatch: pytest.MonkeyPatch,
+    write_source_profiles: Callable[[dict[str, dict[str, Any]]], Path],
 ) -> None:
     exec_counter = 0
+    docker_requests: list[tuple[str, str]] = []
+    valid_config = {"container_name": "vaultwarden", "allow_service_stop": True}
+    secret = "must-not-appear-in-response"
+    invalid_config = {
+        "container_name": "vaultwarden",
+        "allow_service_stop": False,
+        "token": secret,
+    }
+    write_source_profiles(
+        {
+            "vaultwarden-source": {
+                "plugin_name": "vaultwarden",
+                "config": valid_config,
+            },
+        }
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal exec_counter
+        docker_requests.append((request.method, request.url.path))
         if request.method == "GET" and request.url.path == "/containers/vaultwarden/json":
             return httpx.Response(200, json=exact_container_details())
         if request.method == "GET" and request.url.path == f"/images/{VAULTWARDEN_IMAGE_ID}/json":
@@ -549,23 +567,23 @@ async def test_public_api_exposes_schema_and_secret_safe_connectivity(
     monkeypatch.setattr(
         VaultWardenPlugin, "_docker_client", lambda self: make_client(transport)  # type: ignore[misc]
     )
-    secret = "must-not-appear-in-response"
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         discovery = await client.get("/api/v1/plugins/")
         schema = await client.get("/api/v1/plugins/vaultwarden/schema")
-        success = await client.post(
+        profiles_response = await client.get("/api/v1/plugins/profiles")
+        profile_response = await client.post(
             "/api/v1/plugins/vaultwarden/test",
-            json={"container_name": "vaultwarden", "allow_service_stop": True},
+            json={"profile_id": "vaultwarden-source"},
         )
-        failure = await client.post(
+        raw_success = await client.post(
             "/api/v1/plugins/vaultwarden/test",
-            json={
-                "container_name": "vaultwarden",
-                "allow_service_stop": False,
-                "token": secret,
-            },
+            json=valid_config,
+        )
+        raw_failure = await client.post(
+            "/api/v1/plugins/vaultwarden/test",
+            json=invalid_config,
         )
     assert discovery.status_code == 200
     assert any(
@@ -573,9 +591,20 @@ async def test_public_api_exposes_schema_and_secret_safe_connectivity(
         for item in discovery.json()
     )
     assert schema.json()["required"] == ["container_name", "allow_service_stop"]
-    assert success.json() == {"ok": True}
-    assert failure.json()["ok"] is False
-    assert secret not in failure.text
+    assert profiles_response.status_code == 200
+    assert all(item["profile_id"] != "vaultwarden-source" for item in profiles_response.json())
+    assert profile_response.status_code == 422
+    assert raw_success.status_code == 422
+    assert raw_failure.status_code == 422
+    assert secret not in raw_failure.text
+    assert docker_requests == []
+
+    plugin = VaultWardenPlugin(name="vaultwarden")
+    assert await plugin.test(valid_config) is True
+    assert docker_requests
+    with pytest.raises(ValueError) as exc_info:
+        await plugin.test(invalid_config)
+    assert secret not in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -1372,9 +1401,11 @@ def test_restore_service_stages_private_artifact_and_records_automatic_success(
         }
 
     monkeypatch.setattr(plugin, "restore", observe)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _: plugin)
     monkeypatch.setenv("BACKUP_BASE_PATH", str(tmp_path))
-    result = RestoreService(db_session).restore(
+    result = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path
+    ).restore(
         source_target_run_id=source_target_run.id,
         destination_target_id=destination.id,
         triggered_by="vaultwarden-local-drill",

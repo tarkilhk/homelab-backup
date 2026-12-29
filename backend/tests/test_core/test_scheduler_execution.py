@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ from app.core.plugins.sidecar import write_backup_sidecar
 from app.core.scheduler import (
     _perform_target_run,
     nightly_retention_cleanup,
+    run_job_immediately,
     scheduled_dispatch,
     scheduled_tick_with_session,
 )
@@ -27,7 +29,7 @@ from app.services.jobs import _get_job_lock
 
 class _ArtifactPlugin(BackupPlugin):
     def __init__(self, artifact_root: Path) -> None:
-        super().__init__(name="artifact-test")
+        super().__init__(name="postgresql")
         self.artifact_root = artifact_root
 
     async def validate_config(self, config: dict[str, Any]) -> bool:
@@ -54,9 +56,13 @@ def test_scheduler_respects_retention_suspension(
     entry, db_session, tmp_path, monkeypatch, caplog
 ) -> None:
     """Use the real retention service against an otherwise expired backup."""
+    _database_profiles(tmp_path, monkeypatch)
     plugin = _ArtifactPlugin(tmp_path)
     target = Target(
-        name="Billing", slug="billing", plugin_name=plugin.name, plugin_config_json="{}"
+        name="Billing",
+        slug="billing",
+        plugin_name=plugin.name,
+        plugin_config_json='{"profile_id":"source-0"}',
     )
     job = Job(
         tag=Tag(display_name="invoices"),
@@ -158,16 +164,8 @@ def test_scheduled_multi_target_run_persists_every_result(
             target = Target(
                 name=f"Target {index}",
                 slug=f"target-{index}",
-                plugin_name="artifact-test",
-                plugin_config_json=json.dumps(
-                    {
-                        "host": "database.internal",
-                        "port": 5432,
-                        "database": f"service_{index}",
-                        "user": "backup_reader",
-                        "password": "must-not-be-snapshotted",
-                    }
-                ),
+                plugin_name="postgresql",
+                plugin_config_json=json.dumps({"profile_id": f"source-{index}"}),
             )
             setup.add(target)
             setup.flush()
@@ -175,6 +173,7 @@ def test_scheduled_multi_target_run_persists_every_result(
         setup.commit()
         job_id = int(job.id)
 
+    _database_profiles(tmp_path, monkeypatch, count=5)
     plugin = _ArtifactPlugin(tmp_path / "artifacts")
     plugin.artifact_root.mkdir()
     monkeypatch.setattr("app.core.scheduler.get_plugin", lambda _name: plugin)
@@ -258,8 +257,8 @@ def test_target_overlap_is_recorded_as_skipped(
     target = Target(
         name="Busy target",
         slug="busy-target",
-        plugin_name="artifact-test",
-        plugin_config_json="{}",
+        plugin_name="postgresql",
+        plugin_config_json='{"profile_id":"source-0"}',
     )
     run = Run(status="running", operation="backup")
     db_session.add_all([job, target, run])
@@ -341,8 +340,8 @@ def test_scheduled_retry_persists_each_target_attempt(
         target = Target(
             name="Retry target",
             slug="retry-target",
-            plugin_name="artifact-test",
-            plugin_config_json="{}",
+            plugin_name="postgresql",
+            plugin_config_json='{"profile_id":"source-0"}',
         )
         setup.add_all([job, target])
         setup.flush()
@@ -350,6 +349,8 @@ def test_scheduled_retry_persists_each_target_attempt(
         setup.commit()
         job_id = int(job.id)
 
+    _database_profiles(tmp_path, monkeypatch)
+    monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *_: None)
     plugin = _ArtifactPlugin(tmp_path / "retry-artifacts")
     plugin.artifact_root.mkdir()
     attempts = 0
@@ -377,3 +378,152 @@ def test_scheduled_retry_persists_each_target_attempt(
             TargetRunStatus.FAILED.value,
             TargetRunStatus.SUCCESS.value,
         ]
+
+
+def _database_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int = 1) -> None:
+    profiles = {
+        f"source-{index}": {
+            "plugin_name": "postgresql",
+            "config": {
+                "mode": "source",
+                "host": "database.invalid",
+                "port": 5432,
+                "database": f"service_{index}",
+                "user": "backup_reader",
+                "password": "profile-private-marker",
+            },
+        }
+        for index in range(count)
+    }
+    profiles["privileged"] = {"plugin_name": "vaultwarden", "config": {}}
+    path = tmp_path / "profiles.json"
+    path.write_text(json.dumps(profiles))
+    monkeypatch.setenv("HB_PROFILES_FILE", str(path))
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize(
+    ("plugin_name", "binding"),
+    [
+        ("postgresql", '{"password":"raw-private-marker"}'),
+        ("postgresql", '{"profile_id":"source-0","host":"override.invalid"}'),
+        ("vaultwarden", '{"profile_id":"privileged"}'),
+        ("calcom", '{"profile_id":"source-0"}'),
+        ("postgresql", '{"profile_id":"removed"}'),
+    ],
+)
+def test_scheduler_rejects_unapproved_target_before_io(
+    db_session, tmp_path, monkeypatch, scheduled, plugin_name, binding, caplog
+) -> None:
+    _database_profiles(tmp_path, monkeypatch)
+    job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
+    target = Target(
+        name="Source", slug="source", plugin_name=plugin_name, plugin_config_json=binding
+    )
+    db_session.add_all([target, job])
+    db_session.flush()
+    db_session.add(TargetTag(target_id=target.id, tag_id=job.tag_id, origin="DIRECT"))
+    db_session.commit()
+    calls = []
+    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda name: calls.append(name))
+    monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *args: calls.append(args))
+    with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
+        if scheduled:
+            scheduled_tick_with_session(db_session, job.id)
+        else:
+            run_job_immediately(db_session, job.id)
+    assert calls == []
+    assert db_session.query(Run).one().status == "failed"
+    attempts = db_session.query(TargetRun).all()
+    assert attempts
+    for result in attempts:
+        assert result.status == "failed"
+        assert "approved source" in result.message
+        assert "raw-private-marker" not in result.logs_text
+    assert "raw-private-marker" not in caplog.text
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("error", [RuntimeError, KeyError, asyncio.CancelledError])
+def test_capture_errors_are_private_across_logs_audit_results_and_email(
+    db_session, tmp_path, monkeypatch, scheduled, error, caplog
+) -> None:
+    _database_profiles(tmp_path, monkeypatch)
+    job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
+    target = Target(
+        name="Source",
+        slug="source",
+        plugin_name="postgresql",
+        plugin_config_json='{"profile_id":"source-0"}',
+    )
+    db_session.add_all([target, job])
+    db_session.flush()
+    db_session.add(TargetTag(target_id=target.id, tag_id=job.tag_id, origin="DIRECT"))
+    db_session.commit()
+    seen = []
+    emails = []
+    plugin = _ArtifactPlugin(tmp_path)
+
+    async def fail(context: BackupContext) -> None:
+        seen.append(context.config)
+        raise error(f"exception-private-marker {context.config}")
+
+    monkeypatch.setattr(plugin, "backup", fail)
+    monkeypatch.setattr("app.core.scheduler.get_plugin", lambda name: plugin)
+    monkeypatch.setattr("app.core.scheduler.send_failure_email", lambda *args: emails.append(args))
+    with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
+        if scheduled:
+            result = scheduled_tick_with_session(db_session, job.id)
+        else:
+            result = run_job_immediately(db_session, job.id)
+    assert seen and all(c.get("password") == "profile-private-marker" for c in seen)
+    assert emails
+    run = db_session.query(Run).one()
+    assert run.status == "failed"
+    attempts = db_session.query(TargetRun).all()
+    assert attempts and all(t.status == "failed" for t in attempts)
+    audit = [(t.message, t.logs_text, t.source_identity_json) for t in attempts]
+    evidence = repr(
+        (
+            caplog.text,
+            [vars(r) for r in caplog.records],
+            emails,
+            result,
+            run.message,
+            run.logs_text,
+            audit,
+        )
+    )
+    for marker in (
+        "profile-private-marker",
+        "exception-private-marker",
+        "Traceback",
+        "config_keys",
+    ):
+        assert marker not in evidence
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_scheduled_worker_errors_do_not_escape_results_or_logs(
+    db_session, monkeypatch, caplog
+) -> None:
+    job = Job(tag=Tag(display_name="scope"), name="test", schedule_cron="0 2 * * *")
+    target = Target(
+        name="Source",
+        slug="source",
+        plugin_name="profilarr",
+        plugin_config_json='{"profile_id":"test"}',
+    )
+    db_session.add_all([target, job])
+    db_session.flush()
+    db_session.add(TargetTag(target_id=target.id, tag_id=job.tag_id, origin="DIRECT"))
+    db_session.commit()
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("worker-private-marker")
+
+    monkeypatch.setattr("app.core.scheduler._perform_target_run", fail)
+    with caplog.at_level(logging.INFO, logger="app.core.scheduler"):
+        result = scheduled_tick_with_session(db_session, job.id)
+    assert result["results"][0]["status"] == "failed"
+    assert "worker-private-marker" not in repr((result, caplog.text))

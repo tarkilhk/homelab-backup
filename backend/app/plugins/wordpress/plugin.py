@@ -71,14 +71,14 @@ class WordPressPlugin(BackupPlugin):
                 )
             return True
         except FileNotFoundError as exc:
-            self._logger.warning("wordpress_test_error | error=%s", exc)
+            self._logger.warning("wordpress_test_error")
             raise FileNotFoundError(
                 f"WP-CLI not found at '{wp_path}'. Please ensure WP-CLI is installed and in PATH."
             ) from exc
         except RuntimeError:
             raise
         except OSError as exc:
-            self._logger.warning("wordpress_test_error | error=%s", exc)
+            self._logger.warning("wordpress_test_error")
             raise ConnectionError(f"Failed to execute WP-CLI command: {exc}") from exc
 
     async def backup(self, context: BackupContext) -> Dict[str, Any]:
@@ -97,11 +97,9 @@ class WordPressPlugin(BackupPlugin):
             raise ValueError("WordPress config must include site_path")
 
         self._logger.info(
-            "wordpress_backup_start | job_id=%s target_id=%s site_path=%s artifact=%s",
+            "wordpress_backup_start | job_id=%s target_id=%s",
             context.job_id,
             context.target_id,
-            site_path,
-            "<pending>",
         )
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -124,7 +122,7 @@ class WordPressPlugin(BackupPlugin):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await run_process_with_timeout(
+            await run_process_with_timeout(
                 proc,
                 proc.communicate(),
                 operation="WordPress database export",
@@ -132,10 +130,8 @@ class WordPressPlugin(BackupPlugin):
             )
             if proc.returncode != 0:
                 self._logger.error(
-                    "wordpress_db_export_failed | code=%s stdout=%s stderr=%s",
+                    "wordpress_db_export_failed | code=%s",
                     proc.returncode,
-                    stdout.decode(errors="ignore"),
-                    stderr.decode(errors="ignore"),
                 )
                 raise RuntimeError("wp db export failed")
 
@@ -183,12 +179,10 @@ class WordPressPlugin(BackupPlugin):
             raise FileNotFoundError(f"Artifact not found: {artifact_path}")
 
         self._logger.info(
-            "wordpress_restore_start | job_id=%s source=%s dest=%s site_path=%s artifact=%s",
+            "wordpress_restore_start | job_id=%s source=%s dest=%s",
             context.job_id,
             context.source_target_id,
             context.destination_target_id,
-            site_path,
-            artifact_path,
         )
 
         with tempfile.TemporaryDirectory(prefix="wordpress-restore-") as tmpdir:

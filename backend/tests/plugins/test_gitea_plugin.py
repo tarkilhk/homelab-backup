@@ -126,8 +126,22 @@ async def test_gitea_discovery_schema_and_configuration_contract() -> None:
 async def test_gitea_api_lists_schema_and_tests_real_plugin(
     monkeypatch: Any,
     anyio_backend: tuple[str, dict[str, bool]],
+    write_source_profiles: Any,
 ) -> None:
+    config = {
+        "container_name": "gitea-local",
+        "allow_service_stop": False,
+        "timeout_seconds": 600,
+    }
+    write_source_profiles(
+        {
+            "gitea-local": {"plugin_name": "gitea", "config": config},
+        }
+    )
+    docker_requests: list[tuple[str, str]] = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
+        docker_requests.append((request.method, request.url.path))
         health_response = _health_exec_response(request)
         if health_response is not None:
             return health_response
@@ -162,20 +176,28 @@ async def test_gitea_api_lists_schema_and_tests_real_plugin(
     ) as client:
         plugins_response = await client.get("/api/v1/plugins/")
         schema_response = await client.get("/api/v1/plugins/gitea/schema")
-        test_response = await client.post(
+        profiles_response = await client.get("/api/v1/plugins/profiles")
+        profile_response = await client.post(
             "/api/v1/plugins/gitea/test",
-            json={
-                "container_name": "gitea-local",
-                "allow_service_stop": False,
-                "timeout_seconds": 600,
-            },
+            json={"profile_id": "gitea-local"},
+        )
+        raw_response = await client.post(
+            "/api/v1/plugins/gitea/test",
+            json=config,
         )
 
     assert plugins_response.status_code == 200
     assert any(item["key"] == "gitea" for item in plugins_response.json())
     assert schema_response.status_code == 200
     assert schema_response.json()["required"] == ["container_name", "allow_service_stop"]
-    assert test_response.json() == {"ok": True}
+    assert profiles_response.status_code == 200
+    assert all(item["profile_id"] != "gitea-local" for item in profiles_response.json())
+    assert profile_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert docker_requests == []
+
+    assert await GiteaPlugin(name="gitea").test(config) is True
+    assert docker_requests
 
 
 @pytest.fixture

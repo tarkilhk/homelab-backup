@@ -2,9 +2,10 @@ export type Target = {
   id: number
   name: string
   slug: string
-  // New plugin-based fields
-  plugin_name?: string | null
-  plugin_config_json?: string | null
+  plugin_name: string | null
+  profile_id: string | null
+  configured: boolean
+  group_id: number | null
   created_at: string
   updated_at: string
 }
@@ -71,17 +72,9 @@ export type PluginInfo = {
   restore_capability: 'automatic' | 'partial' | 'manual'
 }
 
-export type PluginSchemaProperty = {
-  type?: 'string' | 'number' | 'integer' | 'boolean'
-  format?: string
-  title?: string
-  description?: string
-  default?: unknown
-}
-
-export type PluginSchema = {
-  properties?: Record<string, PluginSchemaProperty>
-  required?: string[]
+export type PluginProfile = {
+  profile_id: string
+  plugin_name: string
 }
 
 export type Job = {
@@ -236,79 +229,65 @@ export type GroupWithTargets = Group & { targets: Target[] }
 export type GroupWithTags = Group & { tags: Tag[] }
 
 const API_BASE = '/api/v1'
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
+// A full navigation through the authentication proxy starts a new session.
+const session = new AbortController()
+export const sessionSignal = session.signal
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers({ 'Content-Type': 'application/json' })
+  if (init?.method && init.method !== 'GET' && init.method !== 'HEAD') {
+    const token = document.cookie.match(/(?:^|;\s*)__Host-hb-csrf=([^;]+)/)?.[1]
+    if (token) headers.set('X-HB-CSRF', token)
+  }
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json' },
     ...init,
+    headers,
+    mode: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+    signal: sessionSignal,
   })
+  if (res.status === 401) {
+    session.abort()
+    throw Object.assign(new Error('Session expired. Sign in again.'), { status: 401 })
+  }
   if (!res.ok) {
-    let errorMessage = `Request failed ${res.status}`
-    const contentType = res.headers.get('content-type') ?? ''
-    try {
-      if (contentType.includes('application/json')) {
-        const data: unknown = await res.json()
-        const detail = isRecord(data) ? data.detail ?? data.message ?? data.error : undefined
-        if (typeof detail === 'string') {
-          errorMessage = detail
-        } else if (Array.isArray(detail)) {
-          errorMessage = detail
-            .map((item: unknown) => {
-              if (typeof item === 'string') return item
-              return isRecord(item) && typeof item.msg === 'string'
-                ? item.msg
-                : JSON.stringify(item)
-            })
-            .join(', ')
-        } else {
-          errorMessage = JSON.stringify(data)
-        }
-      } else {
-        const text = await res.text()
-        errorMessage = text || errorMessage
-      }
-    } catch {
-      // Swallow parsing errors and fall back to generic message
-    }
-    const err = Object.assign(new Error(errorMessage), { status: res.status })
-    throw err
+    // Proxy and validation error bodies may contain private request data.
+    const message = res.status === 403
+      ? 'Action denied. Check your permissions or sign in again.'
+      : `Request failed (${res.status}).`
+    throw Object.assign(new Error(message), { status: res.status })
   }
   if (res.status === 204) return undefined as unknown as T
-  return (await res.json()) as T
+  try {
+    return (await res.json()) as T
+  } catch {
+    throw new Error('The server returned an invalid response.')
+  }
 }
 
-export type TargetCreatePlugin = {
+export type TargetCreate = {
   name: string
-  plugin_name: string
-  plugin_config_json: string
+  profile_id: string
 }
 
-export type TargetUpdate = Partial<{
-  name: string
-  slug?: string
-  plugin_name: string
-  plugin_config_json: string
-}>
+export type TargetUpdate = Partial<TargetCreate>
 
 export const api = {
   listTargets: () => request<Target[]>('/targets/'),
   getTarget: (id: number) => request<Target>(`/targets/${id}`),
   listTargetTags: (id: number) => request<TargetTagWithOrigin[]>(`/targets/${id}/tags`),
   listTargetSchedules: (id: number) => request<string[]>(`/targets/${id}/schedules`),
-  createTarget: (payload: TargetCreatePlugin) =>
+  createTarget: (payload: TargetCreate) =>
     request<Target>('/targets/', { method: 'POST', body: JSON.stringify(payload) }),
   updateTarget: (id: number, payload: TargetUpdate) =>
     request<Target>(`/targets/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
   deleteTarget: (id: number) => request<void>(`/targets/${id}`, { method: 'DELETE' }),
   // Connectivity tests
-  testPlugin: (key: string, config: Record<string, unknown>) =>
-    request<{ ok: boolean; error?: string }>(`/plugins/${encodeURIComponent(key)}/test`, {
+  testPlugin: ({ plugin_name, profile_id }: PluginProfile) =>
+    request<{ ok: boolean; error?: string }>(`/plugins/${encodeURIComponent(plugin_name)}/test`, {
       method: 'POST',
-      body: JSON.stringify(config ?? {}),
+      body: JSON.stringify({ profile_id }),
     }),
   testTarget: (id: number) =>
     request<{ ok: boolean; error?: string }>(`/targets/${id}/test`, { method: 'POST' }),
@@ -323,7 +302,7 @@ export const api = {
   },
   getRun: (id: number) => request<RunWithJob>(`/runs/${id}`),
   listPlugins: () => request<PluginInfo[]>('/plugins/'),
-  getPluginSchema: (key: string) => request<PluginSchema>(`/plugins/${encodeURIComponent(key)}/schema`),
+  listProfiles: () => request<PluginProfile[]>('/plugins/profiles'),
   // Tags
   listTags: () => request<Tag[]>('/tags/'),
   getTag: (id: number) => request<Tag>(`/tags/${id}`),
@@ -355,9 +334,6 @@ export const api = {
   // Dashboard helpers
   upcomingJobs: () => request<Array<{ job_id: number; name: string; next_run_at: string }>>('/jobs/upcoming'),
   listProtection: () => request<TargetProtectionSummary[]>('/protection/targets'),
-  // Restores
-  restoreTargetRun: (payload: { artifact_path: string; destination_target_id: number; source_target_run_id?: number; triggered_by?: string }) =>
-    request<RunWithJob>('/restores/', { method: 'POST', body: JSON.stringify(payload) }),
   // Available backups
   listBackupsFromDisk: () => request<Array<{
     artifact_path: string

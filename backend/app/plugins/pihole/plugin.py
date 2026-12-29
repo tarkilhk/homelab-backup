@@ -115,10 +115,6 @@ class PiHolePlugin(BackupPlugin):
                         self._logger.warning("pihole_session_logout_failed")
 
     async def backup(self, context: BackupContext) -> Dict[str, Any]:
-        # Determine directories following convention: /backups/<targetSlug>/<YYYY-MM-DD>/
-        # We derive slug from context.metadata["target_slug"] if available, else use target_id.
-        meta = context.metadata or {}
-        target_slug = meta.get("target_slug") or str(context.target_id)
         # Read config
         cfg = getattr(context, "config", {}) or {}
         base_url = str(cfg.get("base_url", "")).rstrip("/")
@@ -126,12 +122,9 @@ class PiHolePlugin(BackupPlugin):
         if not base_url or not password:
             raise ValueError("Pi-hole config must include base_url and password")
         self._logger.info(
-            "pihole_backup_start | job_id=%s target_id=%s target_slug=%s base_url=%s artifact=%s",
+            "pihole_backup_start | job_id=%s target_id=%s",
             context.job_id,
             context.target_id,
-            target_slug,
-            base_url,
-            "<pending>",
         )
 
         content = await self._download_teleporter(cfg, timeout=30.0)

@@ -24,7 +24,7 @@ from app.services.targets import TargetService
 
 
 @pytest.fixture
-def session() -> Generator[Session, None, None]:
+def session(approved_profile) -> Generator[Session, None, None]:
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -49,7 +49,7 @@ def session() -> Generator[Session, None, None]:
 
 
 def make_target(db: Session, name: str) -> Target:
-    t = Target(name=name, slug=name.lower(), plugin_name="dummy", plugin_config_json="{}")
+    t = Target(name=name, slug=name.lower(), plugin_name="profilarr", plugin_config_json='{"profile_id":"test"}' )
     db.add(t)
     db.commit()
     db.refresh(t)
@@ -606,6 +606,7 @@ def test_scheduled_job_handles_plugin_errors(monkeypatch, session):
     import app.core.scheduler as sched
 
     monkeypatch.setattr(sched, "get_plugin", lambda name: FailingPlugin())
+    monkeypatch.setattr(sched, "send_failure_email", lambda *_: None)
 
     # Execute scheduled job
     _scheduled_job(job.id)

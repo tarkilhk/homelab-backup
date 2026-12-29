@@ -1213,6 +1213,7 @@ async def test_restore_cleans_staging_when_atomic_publish_fails(
 @pytest.mark.anyio
 async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test(
     tmp_path: Path,
+    write_source_profiles: Any,
 ) -> None:
     database_path = tmp_path / "sftpgo.db"
     _create_sftpgo_database(database_path)
@@ -1223,6 +1224,26 @@ async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test
         secret=secret,
         foreign_key_violation=True,
     )
+    write_source_profiles(
+        {
+            "sftpgo-source": {
+                "plugin_name": "sftpgo",
+                "config": {"database_path": str(database_path)},
+            },
+            "sftpgo-relative": {
+                "plugin_name": "sftpgo",
+                "config": {"database_path": "relative.db", "password": secret},
+            },
+            "sftpgo-corrupt": {
+                "plugin_name": "sftpgo",
+                "config": {"database_path": str(broken_path)},
+            },
+            "sftpgo-invalid-schema": {
+                "plugin_name": "sftpgo",
+                "config": {},
+            },
+        }
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://test",
@@ -1231,15 +1252,27 @@ async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test
         schema_response = await client.get("/api/v1/plugins/sftpgo/schema")
         test_response = await client.post(
             "/api/v1/plugins/sftpgo/test",
-            json={"database_path": str(database_path)},
+            json={"profile_id": "sftpgo-source"},
         )
         invalid_response = await client.post(
             "/api/v1/plugins/sftpgo/test",
-            json={"database_path": "relative.db", "password": secret},
+            json={"profile_id": "sftpgo-relative"},
         )
         corrupt_response = await client.post(
             "/api/v1/plugins/sftpgo/test",
-            json={"database_path": str(broken_path)},
+            json={"profile_id": "sftpgo-corrupt"},
+        )
+        invalid_profile_response = await client.post(
+            "/api/v1/plugins/sftpgo/test",
+            json={"profile_id": "sftpgo-invalid-schema"},
+        )
+        raw_response = await client.post(
+            "/api/v1/plugins/sftpgo/test",
+            json={"database_path": "relative.db", "password": secret},
+        )
+        missing_response = await client.post(
+            "/api/v1/plugins/sftpgo/test",
+            json={"profile_id": "missing-profile"},
         )
 
     assert plugins_response.status_code == 200
@@ -1249,8 +1282,21 @@ async def test_plugin_api_exposes_schema_partial_capability_and_secret_safe_test
     )
     assert schema_response.status_code == 200
     assert set(schema_response.json()["properties"]) == {"database_path"}
+    assert test_response.status_code == 200
     assert test_response.json() == {"ok": True}
-    assert invalid_response.json()["ok"] is False
-    assert corrupt_response.json()["ok"] is False
+    assert invalid_response.status_code == 200
+    assert invalid_response.json() == {
+        "ok": False,
+        "error": "Check the approved source configuration",
+    }
+    assert corrupt_response.status_code == 200
+    assert corrupt_response.json() == {
+        "ok": False,
+        "error": "Connection test failed",
+    }
+    assert invalid_profile_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert missing_response.status_code == 422
     assert secret not in invalid_response.text
     assert secret not in corrupt_response.text
+    assert secret not in raw_response.text

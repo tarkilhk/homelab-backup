@@ -4,7 +4,7 @@
   "required": ["base_url", "password"],
   "properties": {
     "base_url": {"type": "string", "format": "uri", "default": "http://pihole.local"},
-    "password": {"type": "string", "default": "your password"}
+    "password": {"type": "string", "writeOnly": true}
   },
   "additionalProperties": false
 }

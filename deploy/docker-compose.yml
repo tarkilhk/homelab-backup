@@ -8,15 +8,25 @@ services:
     image: tarkilhk/homelab-backup:backend-latest
     env_file:
       - .env
+    environment:
+      HB_PROFILES_FILE: /run/secrets/profiles
+      HB_PROXY_TOKEN_FILE: /run/secrets/proxy_token
+      HB_METRICS_TOKEN_FILE: /run/secrets/metrics_token
+      HB_PUBLIC_ORIGIN: ${HB_PUBLIC_ORIGIN:?required}
+      HB_REPOSITORY_ID: ${HB_REPOSITORY_ID:?required}
+    secrets: [profiles, proxy_token, metrics_token]
     volumes:
-      - /tmp/backups:/backups
-      - /home/dev/projects/homelab-backup/db:/app/db
-      - /etc/localtime:/etc/localtime:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    ports:
-      - "8086:8080"
+      - type: bind
+        source: ${HB_STORAGE_DIR:?required}
+        target: /backups
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HB_DATABASE_DIR:?required}
+        target: /app/db
+        bind:
+          create_host_path: false
     restart: unless-stopped
-    user: "0:0"
     healthcheck:
       # Python-based readiness probe (curl not present in backend image)
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ready')\" || exit 1"]
@@ -35,12 +45,13 @@ services:
         condition: service_healthy
     environment:
       - BACKEND_ORIGIN=http://backend:8080
+      - HB_SESSION_URL=${HB_SESSION_URL:?required}
     ports:
-      - "8081:80"
+      - "127.0.0.1:8081:80"
     restart: unless-stopped
     healthcheck:
       # BusyBox wget is present in the nginx:alpine image
-      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/ || exit 1"]
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/health || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -48,3 +59,11 @@ services:
     networks:
       - homelab-backup-net
 
+
+secrets:
+  profiles:
+    file: ${HB_PROFILES_PATH:?required}
+  proxy_token:
+    file: ${HB_PROXY_TOKEN_PATH:?required}
+  metrics_token:
+    file: ${HB_METRICS_TOKEN_PATH:?required}

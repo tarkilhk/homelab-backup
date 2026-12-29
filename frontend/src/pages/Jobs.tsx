@@ -922,9 +922,9 @@ export default function JobsPage() {
                           className="p-2 rounded hover:bg-muted cursor-pointer"
                           onClick={async () => {
                             const ok = await confirm({
-                              title: `dev.tarkilnetwork:8081`,
+                              title: 'Delete job',
                               description: `Delete job "${j.name}"? This cannot be undone.`,
-                              confirmText: 'OK',
+                              confirmText: 'Delete job',
                               cancelText: 'Cancel',
                               variant: 'danger',
                             })

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.domain.enums import RunOperation, RunStatus, TargetRunOperation
 
@@ -44,7 +44,16 @@ class RunUpdate(BaseModel):
     logs_text: Optional[str] = Field(None, description="Log output from the backup process")
 
 
-class Run(RunBase):
+class PublicDiagnostics(BaseModel):
+    """Stored plugin diagnostics predate redaction and may contain secrets."""
+
+    @field_validator("logs_text", "message", mode="before", check_fields=False)
+    @classmethod
+    def hide_private_diagnostics(cls, value: object) -> None:
+        return None
+
+
+class Run(RunBase, PublicDiagnostics):
     """Schema for Run responses."""
 
     id: int = Field(..., description="Unique identifier")
@@ -56,7 +65,7 @@ class Run(RunBase):
     model_config = ConfigDict(from_attributes=True)
 
 
-class TargetRun(BaseModel):
+class TargetRun(PublicDiagnostics):
     """Per-target execution details for a Run."""
 
     id: int

@@ -39,9 +39,9 @@ const defaultBackups = [
 ]
 
 const defaultTargets = [
-  { id: 1, name: 'Primary Pihole', slug: 'pihole', plugin_name: 'pihole', plugin_config_json: '{}', created_at: nowIso, updated_at: nowIso },
-  { id: 2, name: 'Secondary Pihole', slug: 'pihole-secondary', plugin_name: 'pihole', plugin_config_json: '{}', created_at: nowIso, updated_at: nowIso },
-  { id: 3, name: 'PostgreSQL DB', slug: 'postgresql', plugin_name: 'postgresql', plugin_config_json: '{}', created_at: nowIso, updated_at: nowIso },
+  { id: 1, name: 'Primary Pihole', slug: 'pihole', plugin_name: 'pihole', profile_id: 'primary-dns', configured: true, group_id: null, created_at: nowIso, updated_at: nowIso },
+  { id: 2, name: 'Secondary Pihole', slug: 'pihole-secondary', plugin_name: 'pihole', profile_id: 'secondary-dns', configured: true, group_id: null, created_at: nowIso, updated_at: nowIso },
+  { id: 3, name: 'PostgreSQL DB', slug: 'postgresql', plugin_name: 'postgresql', profile_id: 'database', configured: true, group_id: null, created_at: nowIso, updated_at: nowIso },
 ]
 
 const defaultPlugins = [
@@ -61,39 +61,12 @@ export const handlers = [
     return HttpResponse.json(defaultTargets)
   }),
 
+  http.get('/api/v1/plugins/profiles', () =>
+    HttpResponse.json(defaultTargets.map(({ plugin_name, profile_id }) => ({ plugin_name, profile_id }))),
+  ),
+
   // List plugins
   http.get('/api/v1/plugins', () => {
     return HttpResponse.json(defaultPlugins)
-  }),
-
-  // Restore endpoint
-  http.post('/api/v1/restores/', async ({ request }) => {
-    const body = await request.json() as { artifact_path?: string; destination_target_id?: number }
-    if (body.artifact_path && body.destination_target_id) {
-      return HttpResponse.json({
-        id: 99,
-        job_id: null,
-        status: 'success',
-        operation: 'restore',
-        started_at: nowIso,
-        finished_at: nowIso,
-        job: null,
-        display_job_name: 'Restore',
-        display_tag_name: null,
-        target_runs: [
-          {
-            id: 201,
-            run_id: 99,
-            target_id: body.destination_target_id,
-            status: 'success',
-            operation: 'restore',
-            started_at: nowIso,
-            finished_at: nowIso,
-            artifact_path: body.artifact_path,
-          },
-        ],
-      }, { status: 201 })
-    }
-    return HttpResponse.json({ error: 'Invalid request' }, { status: 400 })
   }),
 ]

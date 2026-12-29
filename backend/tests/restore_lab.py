@@ -84,10 +84,40 @@ def _copy_validated_restore_artifact(
 
 
 class RestoreService:
-    """Business logic for manual restore operations."""
+    """Test-only dispatcher for a disposable catalog and a trusted drill fixture.
 
-    def __init__(self, db: Session) -> None:
+    The fixture provisions the isolated destination and its credentials. Neither
+    the source artifact nor a restore call gets to choose or change them.
+    """
+
+    def __init__(self, db: Session, *, lab_destination: TargetModel, artifact_root: Path) -> None:
+        url = db.get_bind().engine.url
+        if (
+            url.get_backend_name() != "sqlite"
+            or url.database not in (None, "", ":memory:")
+            or url.query
+        ):
+            raise PermissionError("Restore drills require an in-memory SQLite catalog")
+        if lab_destination not in db or lab_destination.id is None:
+            raise PermissionError("Expected a destination from the drill catalog")
+        if not artifact_root.is_absolute():
+            raise ValueError("Expected an absolute drill artifact root")
+        profile = lab_destination.plugin_config_json
+        if not profile:
+            raise ValueError("Expected a lab destination configuration")
+        config = json.loads(profile)
+        if not isinstance(config, dict):
+            raise ValueError("Expected a lab destination configuration object")
         self.db = db
+        self._artifact_root = artifact_root
+        self._destination_id = lab_destination.id
+        self._destination_profile = (lab_destination.plugin_name, profile)
+
+    def _require_destination(self, destination_target_id: int) -> None:
+        if destination_target_id != self._destination_id:
+            raise PermissionError(
+                "Restore requires distinct source and destination targets and the bound lab destination"
+            )
 
     def get_source_target_run(self, target_run_id: int) -> Optional[TargetRunModel]:
         """Return target run with eager-loaded run and target."""
@@ -117,12 +147,7 @@ class RestoreService:
         Returns:
             RunModel representing the restore operation
         """
-        # Validate artifact path exists
-        if not artifact_path:
-            raise ValueError("artifact_path_missing")
-        if not os.path.exists(artifact_path):
-            raise ValueError("artifact_path_not_found")
-
+        self._require_destination(destination_target_id)
         # Get destination target
         dest_target = (
             self.db.query(TargetModel)
@@ -132,6 +157,14 @@ class RestoreService:
         )
         if dest_target is None:
             raise KeyError("destination_target_not_found")
+
+        if (dest_target.plugin_name, dest_target.plugin_config_json) != self._destination_profile:
+            raise PermissionError("Lab destination profile changed")
+
+        if not artifact_path:
+            raise ValueError("artifact_path_missing")
+        if not os.path.exists(artifact_path):
+            raise ValueError("artifact_path_not_found")
 
         # Get source target info if source_target_run_id is provided
         source_target = None
@@ -150,7 +183,8 @@ class RestoreService:
             if source_target is None:
                 raise ValueError("source_target_not_found")
 
-            # Use source run's job_id for backward compatibility
+            if source_target.id == destination_target_id:
+                raise PermissionError("Restore requires distinct source and destination targets")
             job_id_for_restore = source_run.job_id
 
             # Validate plugin match if we have source target
@@ -185,7 +219,7 @@ class RestoreService:
         validated_artifact = validate_restore_artifact(
             artifact_path,
             expected_plugin_name=dest_plugin,
-            backup_root=os.environ.get("BACKUP_BASE_PATH", "/backups"),
+            backup_root=str(self._artifact_root),
             expected_target_slug=source_target.slug if source_target is not None else None,
             expected_size_bytes=source_tr.artifact_bytes if source_tr is not None else None,
             expected_sha256=source_tr.sha256 if source_tr is not None else None,
@@ -232,13 +266,6 @@ class RestoreService:
         self.db.commit()
         self.db.refresh(target_run)
 
-        dest_config: dict[str, Any] = {}
-        if dest_target.plugin_config_json:
-            try:
-                dest_config = json.loads(dest_target.plugin_config_json)
-            except Exception:
-                dest_config = {}
-
         metadata: dict[str, Any] = {
             "destination_target_slug": dest_target.slug,
         }
@@ -274,7 +301,7 @@ class RestoreService:
             job_id=context_job_id,
             source_target_id=str(source_target.id) if source_target else str(destination_target_id),
             destination_target_id=str(dest_target.id),
-            config=dest_config,
+            config=json.loads(self._destination_profile[1]),
             artifact_path=artifact_path,
             metadata=metadata,
         )
@@ -473,6 +500,7 @@ class RestoreService:
         This method is a convenience wrapper that gets the artifact_path from the source
         target run and calls restore_from_path().
         """
+        self._require_destination(destination_target_id)
         source_tr = self.get_source_target_run(source_target_run_id)
         if source_tr is None:
             raise KeyError("source_target_run_not_found")

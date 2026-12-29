@@ -341,7 +341,7 @@ class CalcomPlugin(BackupPlugin):
                 if artifact_path is None:
                     raise RuntimeError("Cal.com backup returned no artifact")
         except TimeoutError as exc:
-            _LOG.exception(
+            _LOG.error(
                 "calcom_backup_failed | job_id=%s target_id=%s duration_ms=%d",
                 context.job_id,
                 context.target_id,
@@ -351,7 +351,7 @@ class CalcomPlugin(BackupPlugin):
                 f"Cal.com backup timed out after {BACKUP_TIMEOUT_SECONDS:g} seconds"
             ) from exc
         except BaseException:
-            _LOG.exception(
+            _LOG.error(
                 "calcom_backup_failed | job_id=%s target_id=%s duration_ms=%d",
                 context.job_id,
                 context.target_id,
@@ -443,7 +443,7 @@ class CalcomPlugin(BackupPlugin):
             async with asyncio.timeout(RESTORE_TIMEOUT_SECONDS):
                 result = await self._restore_operation(context)
         except TimeoutError as exc:
-            _LOG.exception(
+            _LOG.error(
                 "calcom_restore_failed | job_id=%s duration_ms=%d",
                 context.job_id,
                 int((time.monotonic() - started) * 1000),
@@ -452,7 +452,7 @@ class CalcomPlugin(BackupPlugin):
                 f"Cal.com restore timed out after {RESTORE_TIMEOUT_SECONDS:g} seconds"
             ) from exc
         except BaseException:
-            _LOG.exception(
+            _LOG.error(
                 "calcom_restore_failed | job_id=%s duration_ms=%d",
                 context.job_id,
                 int((time.monotonic() - started) * 1000),

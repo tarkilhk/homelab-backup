@@ -129,7 +129,7 @@ class ProtectionSummaryService:
                     else None
                 ),
                 status=cast(str, latest_attempt.status),
-                message=cast(str | None, latest_attempt.message),
+                message=None,
             )
 
         latest_success_summary = None

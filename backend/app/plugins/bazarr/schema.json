@@ -35,6 +35,7 @@
       "title": "Bazarr URL"
     },
     "api_key": {
+      "writeOnly": true,
       "type": "string",
       "title": "Bazarr API key"
     },

@@ -8,14 +8,16 @@ from pathlib import Path
 from typing import AsyncGenerator
 
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 
 import app.core.db as db_mod
+from app.core.access import AccessMiddleware
 from app.core.db import bootstrap_db, get_engine, get_session, init_db
 from app.core.logging import setup_logging
+from app.core.profiles import ProfileError
 from app.core.scheduler import get_scheduler, schedule_jobs_on_startup
 
 
@@ -69,19 +71,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(AccessMiddleware)
+
 # Mount backend static dir for assets like favicon
 _static_dir = Path(__file__).resolve().parent / "static"
 if _static_dir.exists():
     app.mount("/static", StaticFiles(directory=_static_dir), name="static")
-
-# CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # Include routers
 from app.api import (
@@ -93,7 +88,6 @@ from app.api import (
     metrics,
     plugins,
     protection,
-    restores,
     runs,
     settings,
     tags,
@@ -110,7 +104,6 @@ app.include_router(runs.router, prefix="/api/v1")
 app.include_router(plugins.router, prefix="/api/v1")
 app.include_router(tags.router, prefix="/api/v1")
 app.include_router(groups.router, prefix="/api/v1")
-app.include_router(restores.router, prefix="/api/v1")
 app.include_router(backups.router, prefix="/api/v1")
 app.include_router(settings.router, prefix="/api/v1")
 app.include_router(maintenance.router, prefix="/api/v1")
@@ -174,8 +167,18 @@ async def serve_favicon() -> Response:
 # Global exception handlers
 @app.exception_handler(IntegrityError)
 async def handle_integrity_error(_request: Request, exc: IntegrityError) -> JSONResponse:
-    # Standardize DB integrity errors as 409 with readable message
-    return JSONResponse(status_code=409, content={"detail": str(exc)})
+    return JSONResponse(status_code=409, content={"detail": "Conflicting record"})
+
+
+@app.exception_handler(ProfileError)
+async def invalid_profile(_request: Request, exc: ProfileError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's default error detail includes the rejected input.
+    return JSONResponse(status_code=422, content={"detail": "Invalid request fields"})
 
 
 if __name__ == "__main__":

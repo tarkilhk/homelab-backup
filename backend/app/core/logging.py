@@ -63,9 +63,5 @@ def setup_logging(level: str | None = None) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 
-    # SQLAlchemy: keep quiet by default; detailed SQL is controlled via engine echo
-    # Only show SQL engine logs when DEBUG is enabled at the root
-    sqlalchemy_engine_level = (
-        logging.DEBUG if root_logger.level == logging.DEBUG else logging.WARNING
-    )
-    logging.getLogger("sqlalchemy.engine").setLevel(sqlalchemy_engine_level)
+    # SQL parameters can include private configuration.
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)

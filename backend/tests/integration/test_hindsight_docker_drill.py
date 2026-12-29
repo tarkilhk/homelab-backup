@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.plugins.artifacts import validate_backup_artifact
@@ -24,7 +25,6 @@ from app.core.plugins.sidecar import read_backup_sidecar
 from app.models import Run, Target, TargetRun
 from app.plugins.hindsight import plugin as hindsight_module
 from app.plugins.hindsight.plugin import HindsightPlugin
-from app.services.restores import RestoreService
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_HINDSIGHT_DOCKER_DRILL") != "1",
@@ -1199,7 +1199,9 @@ async def test_exact_hindsight_two_backup_two_fresh_restore_drill(
         corrupt_before = _destination_inventory(postgres_container, corrupt_database)
         with pytest.raises(ValueError, match="verified source target metadata"):
             await asyncio.to_thread(
-                RestoreService(db_session).restore,
+                RestoreService(
+                    db_session, lab_destination=corrupt_target, artifact_root=backup_root
+                ).restore,
                 source_target_run_id=corrupt_source_run.id,
                 destination_target_id=corrupt_target.id,
                 triggered_by="isolated_hindsight_corrupt_provenance_drill",
@@ -1227,7 +1229,9 @@ async def test_exact_hindsight_two_backup_two_fresh_restore_drill(
         )
         with pytest.raises(RuntimeError, match="destination must"):
             await asyncio.to_thread(
-                RestoreService(db_session).restore,
+                RestoreService(
+                    db_session, lab_destination=nonempty_target, artifact_root=backup_root
+                ).restore,
                 source_target_run_id=source_runs[0].id,
                 destination_target_id=nonempty_target.id,
                 triggered_by="isolated_hindsight_nonempty_destination_drill",
@@ -1273,7 +1277,9 @@ async def test_exact_hindsight_two_backup_two_fresh_restore_drill(
             )
             with pytest.raises(RuntimeError, match="transactional restore failed"):
                 await asyncio.to_thread(
-                    RestoreService(db_session).restore,
+                    RestoreService(
+                        db_session, lab_destination=rollback_target, artifact_root=backup_root
+                    ).restore,
                     source_target_run_id=source_runs[0].id,
                     destination_target_id=rollback_target.id,
                     triggered_by="isolated_hindsight_transaction_rollback_drill",
@@ -1304,7 +1310,9 @@ async def test_exact_hindsight_two_backup_two_fresh_restore_drill(
             db_session.commit()
             db_session.refresh(destination_target)
             result = await asyncio.to_thread(
-                RestoreService(db_session).restore,
+                RestoreService(
+                    db_session, lab_destination=destination_target, artifact_root=backup_root
+                ).restore,
                 source_target_run_id=source_target_run.id,
                 destination_target_id=destination_target.id,
                 triggered_by="isolated_hindsight_drill",

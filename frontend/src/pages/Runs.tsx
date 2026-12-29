@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, Fragment } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronRight, ChevronDown, CheckCircle2, AlertTriangle, XCircle, X } from 'lucide-react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { api, type RunWithJob, type TargetRun, type Target } from '../api/client'
 import { formatLocalDateTime, formatLocalDateTimeShort } from '../lib/dates'
 import { useLocation } from 'react-router-dom'
@@ -336,16 +336,10 @@ export default function RunsPage() {
 }
 
 function ExpandedTargetRunRows({ runId, targetsById, isClickFromInteractive }: { runId: number; targetsById: Map<number, Target>; isClickFromInteractive: (target: EventTarget | null) => boolean }) {
-  const queryClient = useQueryClient()
   const { data, isLoading, error } = useQuery({ queryKey: ['run', runId], queryFn: () => api.getRun(runId) })
   const items = data?.target_runs ?? []
   const [detailsTr, setDetailsTr] = useState<TargetRun | null>(null)
   const [copiedToast, setCopiedToast] = useState<string | null>(null)
-  const [restoreSource, setRestoreSource] = useState<TargetRun | null>(null)
-  const [selectedDestination, setSelectedDestination] = useState<number | ''>('')
-  const [restoreError, setRestoreError] = useState<string | null>(null)
-  const [isRestoring, setIsRestoring] = useState(false)
-
   async function copyTextToClipboard(text: string): Promise<boolean> {
     try {
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -369,48 +363,6 @@ function ExpandedTargetRunRows({ runId, targetsById, isClickFromInteractive }: {
       return ok
     } catch {
       return false
-    }
-  }
-
-  const restoreSourceTarget = restoreSource ? targetsById.get(restoreSource.target_id) : undefined
-  const eligibleRestoreTargets = useMemo(() => {
-    if (!restoreSourceTarget?.plugin_name) return []
-    return Array.from(targetsById.values())
-      .filter((t) => t.plugin_name === restoreSourceTarget.plugin_name)
-      .sort((a, b) => a.name.localeCompare(b.name))
-  }, [restoreSourceTarget?.plugin_name, targetsById])
-
-  const resetRestoreState = () => {
-    setRestoreSource(null)
-    setSelectedDestination('')
-    setRestoreError(null)
-    setIsRestoring(false)
-  }
-
-  const handleConfirmRestore = async () => {
-    if (!restoreSource || typeof selectedDestination !== 'number') return
-    if (!restoreSource.artifact_path) {
-      setRestoreError('Artifact path is missing')
-      return
-    }
-    setIsRestoring(true)
-    setRestoreError(null)
-    try {
-      await api.restoreTargetRun({
-        artifact_path: restoreSource.artifact_path,
-        destination_target_id: selectedDestination,
-        source_target_run_id: restoreSource.id, // Pass for metadata/backward compatibility
-      })
-      await queryClient.invalidateQueries({ queryKey: ['run', runId] })
-      queryClient.invalidateQueries({ queryKey: ['runs'], exact: false })
-      setCopiedToast('Restore triggered successfully')
-      window.setTimeout(() => setCopiedToast(null), 1600)
-      resetRestoreState()
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      setRestoreError(message)
-    } finally {
-      setIsRestoring(false)
     }
   }
 
@@ -480,11 +432,11 @@ function ExpandedTargetRunRows({ runId, targetsById, isClickFromInteractive }: {
       ))}
 
       {detailsTr && createPortal(
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center" onClick={() => { setDetailsTr(null); resetRestoreState() }}>
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center" onClick={() => setDetailsTr(null)}>
           <div className="bg-background border rounded-md shadow-xl max-w-2xl w-full mx-4" onClick={(e) => e.stopPropagation()}>
             <div className="p-3 border-b flex items-center">
               <div className="font-semibold">TargetRun #{detailsTr.id} — {targetsById.get(detailsTr.target_id)?.name ?? detailsTr.target_id}</div>
-              <button aria-label="Close" className="ml-auto text-sm cursor-pointer" onClick={() => { setDetailsTr(null); resetRestoreState() }}>
+              <button aria-label="Close" className="ml-auto text-sm cursor-pointer" onClick={() => setDetailsTr(null)}>
                 <X className="h-5 w-5 text-red-500" />
               </button>
             </div>
@@ -555,90 +507,11 @@ function ExpandedTargetRunRows({ runId, targetsById, isClickFromInteractive }: {
               )}
             </div>
             <div className="p-4 border-t flex justify-end gap-3">
-              {detailsTr.status === 'success' && (detailsTr.operation ?? 'backup') === 'backup' && detailsTr.artifact_path ? (
-                <button
-                  className="text-sm font-medium underline text-[hsl(var(--accent))]"
-                  onClick={() => {
-                    setRestoreSource(detailsTr)
-                    setSelectedDestination('')
-                    setRestoreError(null)
-                  }}
-                >
-                  Restore to Target
-                </button>
-              ) : null}
               <button
                 className="text-sm font-medium underline text-[hsl(var(--accent))]"
-                onClick={() => { setDetailsTr(null); resetRestoreState() }}
+                onClick={() => setDetailsTr(null)}
               >
                 Close
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-      {restoreSource && createPortal(
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50" onClick={resetRestoreState}>
-          <div className="bg-background border rounded-md shadow-xl max-w-xl w-full mx-4" onClick={(e) => e.stopPropagation()}>
-            <div className="p-3 border-b flex items-center">
-              <div className="font-semibold">Restore TargetRun #{restoreSource.id}</div>
-              <button aria-label="Close restore dialog" className="ml-auto text-sm cursor-pointer" onClick={resetRestoreState}>
-                <X className="h-5 w-5 text-red-500" />
-              </button>
-            </div>
-            <div className="p-4 space-y-4">
-              <div className="text-sm">
-                Restore artifact from <strong>{targetsById.get(restoreSource.target_id)?.name ?? restoreSource.target_id}</strong> (taken at {formatLocalDateTime(restoreSource.finished_at ?? restoreSource.started_at)})
-              </div>
-              {eligibleRestoreTargets.length === 0 ? (
-                <div className="text-sm text-red-600">
-                  No targets share the same plugin configuration. Add another target using the <strong>{restoreSourceTarget?.plugin_name ?? 'same'}</strong> plugin first.
-                </div>
-              ) : (
-                <>
-                  <label className="grid gap-1 text-sm">
-                    <span className="text-xs uppercase tracking-wide italic text-[hsl(var(--muted-foreground))]">Destination Target</span>
-                    <select
-                      className="border rounded px-3 py-2 bg-background"
-                      value={selectedDestination}
-                      onChange={(e) => {
-                        const value = e.target.value
-                        setSelectedDestination(value ? Number(value) : '')
-                        setRestoreError(null)
-                      }}
-                    >
-                      <option value="">Select a target…</option>
-                      {eligibleRestoreTargets.map((t) => (
-                        <option key={t.id} value={t.id}>{t.name}</option>
-                      ))}
-                    </select>
-                  </label>
-                  {typeof selectedDestination === 'number' && (
-                    <div className="rounded border bg-muted/30 p-3 text-sm space-y-1">
-                      <div><span className="font-semibold">Source target:</span> {targetsById.get(restoreSource.target_id)?.name ?? restoreSource.target_id}</div>
-                      <div><span className="font-semibold">Destination target:</span> {targetsById.get(selectedDestination)?.name ?? selectedDestination}</div>
-                      <div><span className="font-semibold">Backup artifact:</span> {restoreSource.artifact_path ?? '—'}</div>
-                      <div><span className="font-semibold">Taken at:</span> {formatLocalDateTime(restoreSource.finished_at ?? restoreSource.started_at)}</div>
-                    </div>
-                  )}
-                </>
-              )}
-              {restoreError && <div className="text-sm text-red-600">{restoreError}</div>}
-            </div>
-            <div className="px-4 py-3 border-t flex justify-end gap-2">
-              <button
-                className="text-sm font-medium underline text-[hsl(var(--accent))]"
-                onClick={resetRestoreState}
-              >
-                Cancel
-              </button>
-              <button
-                className="px-4 py-2 rounded bg-[hsl(var(--accent))] text-white text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
-                onClick={handleConfirmRestore}
-                disabled={typeof selectedDestination !== 'number' || isRestoring || eligibleRestoreTargets.length === 0}
-              >
-                {isRestoring ? 'Restoring…' : 'Confirm Restore'}
               </button>
             </div>
           </div>

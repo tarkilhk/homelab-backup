@@ -174,7 +174,7 @@ class VaultWardenPlugin(BackupPlugin):
             )
             raise
         except Exception:
-            _LOGGER.exception(
+            _LOGGER.error(
                 "vaultwarden_backup_failed | job_id=%s duration_seconds=%.3f",
                 context.job_id,
                 time.monotonic() - started_at,
@@ -319,7 +319,7 @@ class VaultWardenPlugin(BackupPlugin):
             )
             raise
         except Exception:
-            _LOGGER.exception(
+            _LOGGER.error(
                 "vaultwarden_restore_failed | job_id=%s duration_seconds=%.3f",
                 context.job_id,
                 time.monotonic() - started_at,

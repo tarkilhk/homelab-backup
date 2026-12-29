@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from app.core.plugins.loader import get_plugin, get_plugin_schema_path, list_plugins
+from app.core import profiles
+from app.core.plugins.loader import get_plugin_schema_path, list_plugins
 
 router = APIRouter(prefix="/plugins", tags=["plugins"])
 
@@ -30,20 +31,18 @@ def get_plugin_schema(key: str) -> JSONResponse:
     return JSONResponse(content=data)
 
 
+@router.get("/profiles")
+def available_profiles() -> list[dict[str, str]]:
+    return [
+        {"profile_id": p.profile_id, "plugin_name": p.plugin_name}
+        for p in profiles.read_profiles().values()
+    ]
+
+
 @router.post("/{key}/test")
-async def test_plugin_connectivity(key: str, config: Dict[str, Any] = Body(...)) -> JSONResponse:
-    """Invoke the plugin's test method with provided configuration and return {"ok": bool}."""
-    try:
-        plugin = get_plugin(key)
-    except KeyError:
-        raise HTTPException(status_code=404, detail="Unknown plugin")
-
-    try:
-        ok = await plugin.test(config)
-    except Exception as exc:  # pragma: no cover - defensive
-        # Do not leak secrets; return generic failure with message
-        return JSONResponse(content={"ok": False, "error": str(exc)})
-
-    if not ok:
-        return JSONResponse(content={"ok": False, "error": "Connection test failed"})
-    return JSONResponse(content={"ok": True})
+async def test_plugin_connectivity(
+    key: str, ref: profiles.ProfileRef, request: Request
+) -> dict[str, Any]:
+    if request.query_params:
+        raise HTTPException(status_code=422, detail="Overrides are forbidden")
+    return await profiles.probe(profiles.resolve(ref.profile_id, key))

@@ -188,7 +188,7 @@ def test_get_maintenance_run(client: TestClient, db_session_override: Session):
     data = response.json()
     assert data["id"] == run.id
     assert data["status"] == "success"
-    assert data["message"] == "Test message"
+    assert data["message"] is None
     assert data["result"] is not None
     assert data["result"]["targets_processed"] == 10
     assert data["result"]["deleted_count"] == 3

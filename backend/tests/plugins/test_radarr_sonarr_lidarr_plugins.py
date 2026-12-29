@@ -21,6 +21,7 @@ from typing import Any, Generator, cast
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from restore_lab import RestoreService
 from sqlalchemy.orm import Session
 
 from app.core.db import get_session
@@ -30,7 +31,6 @@ from app.core.plugins.loader import get_plugin
 from app.core.plugins.sidecar import write_backup_sidecar
 from app.main import app
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
 
 SERVICE_CONTRACTS = (
     pytest.param(
@@ -362,6 +362,7 @@ def test_public_schema_exposes_only_exact_servarr_trio_contract(
                 "pattern": r"^https?://[^/?#]+$",
             },
             "api_key": {
+                "writeOnly": True,
                 "type": "string",
                 "title": "API Key",
                 "minLength": 1,
@@ -384,6 +385,7 @@ def test_public_schema_exposes_only_exact_servarr_trio_contract(
 )
 def test_public_discovery_and_target_api_persist_exact_automatic_contract(
     api_client: TestClient,
+    write_source_profiles: Callable[[dict[str, dict[str, Any]]], Path],
     plugin_key: str,
     base_url: str,
     backup_directory: str,
@@ -398,28 +400,66 @@ def test_public_discovery_and_target_api_persist_exact_automatic_contract(
         "api_key": "synthetic-api-key",
         "backup_directory": backup_directory,
     }
+    exact_profile_id = f"{plugin_key}-exact"
+    mountless_profile_id = f"{plugin_key}-mountless"
+    write_source_profiles(
+        {
+            exact_profile_id: {"plugin_name": plugin_key, "config": config},
+            mountless_profile_id: {
+                "plugin_name": plugin_key,
+                "config": {"base_url": base_url, "api_key": "synthetic-api-key"},
+            },
+        }
+    )
+
     response = api_client.post(
         "/api/v1/targets/",
         json={
             "name": f"{plugin_key} exact target",
+            "profile_id": exact_profile_id,
+        },
+    )
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["plugin_name"] == plugin_key
+    assert payload["profile_id"] == exact_profile_id
+    assert payload["configured"] is True
+    assert "plugin_config_json" not in payload
+    assert "synthetic-api-key" not in response.text
+
+    invalid_profile = api_client.post(
+        "/api/v1/targets/",
+        json={
+            "name": f"{plugin_key} mount-less target",
+            "profile_id": mountless_profile_id,
+        },
+    )
+    missing_profile = api_client.post(
+        "/api/v1/targets/",
+        json={
+            "name": f"{plugin_key} missing profile target",
+            "profile_id": "missing-profile",
+        },
+    )
+    raw_config = api_client.post(
+        "/api/v1/targets/",
+        json={
+            "name": f"{plugin_key} raw target",
             "plugin_name": plugin_key,
             "plugin_config_json": json.dumps(config, sort_keys=True),
         },
     )
-    assert response.status_code == 201, response.text
-    assert json.loads(response.json()["plugin_config_json"]) == config
-
-    invalid = api_client.post(
+    extra_config = api_client.post(
         "/api/v1/targets/",
         json={
-            "name": f"{plugin_key} mount-less target",
-            "plugin_name": plugin_key,
-            "plugin_config_json": json.dumps(
-                {"base_url": base_url, "api_key": "synthetic-api-key"}
-            ),
+            "name": f"{plugin_key} extra config target",
+            "profile_id": exact_profile_id,
+            "plugin_config_json": json.dumps(config, sort_keys=True),
         },
     )
-    assert invalid.status_code == 422
+    for rejected in (invalid_profile, missing_profile, raw_config, extra_config):
+        assert rejected.status_code == 422
+        assert "synthetic-api-key" not in rejected.text
 
 
 @pytest.mark.asyncio
@@ -1911,9 +1951,11 @@ def test_restore_service_stages_verified_artifact_and_records_successful_audit(
         return cast(dict[str, Any], await real_restore(context))
 
     monkeypatch.setattr(plugin, "restore", observe_real_restore)
-    monkeypatch.setattr("app.services.restores.get_plugin", lambda _name: plugin)
+    monkeypatch.setattr("restore_lab.get_plugin", lambda _name: plugin)
 
-    result = RestoreService(db_session).restore(
+    result = RestoreService(
+        db_session, lab_destination=destination, artifact_root=tmp_path
+    ).restore(
         source_target_run_id=source_target_run.id,
         destination_target_id=destination.id,
         triggered_by=f"isolated_{plugin_key}_restore_test",

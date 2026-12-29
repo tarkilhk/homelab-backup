@@ -719,7 +719,7 @@ from sqlalchemy.pool import StaticPool
 import app.models
 from app.core.db import Base
 from app.models import Run, Target, TargetRun
-from app.services.restores import RestoreService
+from restore_lab import RestoreService
 {_RUNNER_GUARDS}
 
 def sha256(path):
@@ -782,7 +782,7 @@ def main():
         )
         session.add(source_target_run)
         session.commit()
-        result = RestoreService(session).restore(
+        result = RestoreService(session, lab_destination=destination, artifact_root=Path('/backups')).restore(
             source_target_run_id=source_target_run.id,
             destination_target_id=destination.id,
             triggered_by='isolated_bazarr_exact_drill',
@@ -821,6 +821,8 @@ main()
         "ALL",
         "-v",
         f"{artifact_root}:/backups:rw",
+        "-v",
+        f"{_BACKEND_ROOT / 'tests/restore_lab.py'}:/app/restore_lab.py:ro",
         "-v",
         f"{restore_parent}:/restore:rw",
         runner_image,

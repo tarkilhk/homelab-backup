@@ -8,8 +8,7 @@ def test_protection_endpoint_reports_every_target(client: TestClient) -> None:
         "/api/v1/targets/",
         json={
             "name": "Protection API target",
-            "plugin_name": "dummy",
-            "plugin_config_json": "{}",
+            "profile_id": "test",
         },
     )
     assert response.status_code == 201
@@ -23,7 +22,7 @@ def test_protection_endpoint_reports_every_target(client: TestClient) -> None:
             "target_id": target_id,
             "target_name": "Protection API target",
             "target_slug": "protection-api-target",
-            "plugin_name": "dummy",
+            "plugin_name": "profilarr",
             "covering_jobs": [],
             "latest_attempt": None,
             "latest_success": None,

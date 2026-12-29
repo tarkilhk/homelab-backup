@@ -68,8 +68,7 @@ def test_jobs_crud_and_run_now(client: TestClient, monkeypatch: pytest.MonkeyPat
     # Need a target first (auto-tag should be created for target name)
     target_payload = {
         "name": "Test Service",
-        "plugin_name": "dummy",
-        "plugin_config_json": "{}",
+        "profile_id": "test",
     }
     r = client.post("/api/v1/targets/", json=target_payload)
     assert r.status_code == 201
@@ -173,7 +172,7 @@ def test_failure_triggers_email_notifier(client: TestClient, monkeypatch: object
     # Create target and job
     r = client.post(
         "/api/v1/targets/",
-        json={"name": "Svc2", "plugin_name": "dummy", "plugin_config_json": "{}"},
+        json={"name": "Svc2", "profile_id": "test"},
     )
     assert r.status_code == 201
     target = r.json()
@@ -243,8 +242,7 @@ def test_delete_job_safeguards_with_and_without_history(
     # independently of TargetCreate schema changes
     target = TargetService(db_session_override).create(
         name="History Target",
-        plugin_name="dummy",
-        plugin_config_json="{}",
+        profile_id="test",
     )
     target_id = target.id
 

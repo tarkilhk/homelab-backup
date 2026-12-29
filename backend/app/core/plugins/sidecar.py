@@ -144,7 +144,7 @@ def write_backup_sidecar(
                 sidecar_path,
             )
         return sidecar_identity
-    except Exception as exc:
+    except Exception:
         try:
             temporary_status = os.stat(sidecar_tmp, follow_symlinks=False)
         except FileNotFoundError:
@@ -162,11 +162,7 @@ def write_backup_sidecar(
                 if (named.st_dev, named.st_ino) == sidecar_identity:
                     os.unlink(sidecar_path)
         if logger:
-            logger.error(
-                "backup_sidecar_write_failed | artifact=%s error=%s",
-                artifact_path,
-                exc,
-            )
+            logger.error("backup_sidecar_write_failed")
         raise
 
 

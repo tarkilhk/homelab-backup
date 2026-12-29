@@ -475,25 +475,65 @@ async def test_public_contract_and_schema() -> None:
 
 
 @pytest.mark.anyio
-async def test_public_api_exposes_schema_and_test_result(tmp_path: Path) -> None:
+async def test_public_api_exposes_schema_and_test_result(
+    tmp_path: Path,
+    write_source_profiles,
+) -> None:
     config, metadata = _source(tmp_path)
+    source_config = _config(config, metadata)
+    write_source_profiles(
+        {
+            "audiobookshelf-source": {
+                "plugin_name": "audiobookshelf",
+                "config": source_config,
+            },
+            "audiobookshelf-invalid-schema": {
+                "plugin_name": "audiobookshelf",
+                "config": {"config_path": "missing"},
+            },
+            "audiobookshelf-relative": {
+                "plugin_name": "audiobookshelf",
+                "config": {"config_path": "missing", "metadata_path": "missing"},
+            },
+        }
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         plugins_response = await client.get("/api/v1/plugins/")
         schema_response = await client.get("/api/v1/plugins/audiobookshelf/schema")
         test_response = await client.post(
-            "/api/v1/plugins/audiobookshelf/test", json=_config(config, metadata)
+            "/api/v1/plugins/audiobookshelf/test",
+            json={"profile_id": "audiobookshelf-source"},
         )
-        invalid_response = await client.post(
-            "/api/v1/plugins/audiobookshelf/test", json={"config_path": "missing"}
+        relative_response = await client.post(
+            "/api/v1/plugins/audiobookshelf/test",
+            json={"profile_id": "audiobookshelf-relative"},
+        )
+        invalid_profile_response = await client.post(
+            "/api/v1/plugins/audiobookshelf/test",
+            json={"profile_id": "audiobookshelf-invalid-schema"},
+        )
+        raw_response = await client.post("/api/v1/plugins/audiobookshelf/test", json=source_config)
+        missing_response = await client.post(
+            "/api/v1/plugins/audiobookshelf/test",
+            json={"profile_id": "missing-profile"},
         )
     assert plugins_response.status_code == 200
     assert any(item["key"] == "audiobookshelf" for item in plugins_response.json())
     assert schema_response.status_code == 200
     assert schema_response.json()["additionalProperties"] is False
+    assert test_response.status_code == 200
     assert test_response.json() == {"ok": True}
-    assert invalid_response.json()["ok"] is False
-    assert "Invalid configuration" in invalid_response.json()["error"]
+    assert relative_response.status_code == 200
+    assert relative_response.json() == {
+        "ok": False,
+        "error": "Check the approved source configuration",
+    }
+    assert invalid_profile_response.status_code == 422
+    assert raw_response.status_code == 422
+    assert missing_response.status_code == 422
+    with pytest.raises(ValueError, match="Invalid configuration"):
+        await get_plugin("audiobookshelf").test({"config_path": "missing"})
 
 
 @pytest.mark.anyio

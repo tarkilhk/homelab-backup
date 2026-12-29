@@ -69,9 +69,9 @@ def _discover_plugins() -> Dict[str, Type[BackupPlugin]]:
         try:
             pkg = importlib.import_module(module_base)
             candidates.extend(list(_iter_subclasses_in_module(pkg)))
-        except Exception as exc:
+        except Exception:
             # Elevate to error so operational issues surface clearly in logs
-            logger.error("Plugin import failed for %s: %s", module_base, exc, exc_info=True)
+            logger.error("Plugin import failed for %s", module_base)
             continue
 
         # If not found on package level, try conventional `.plugin` module
@@ -79,10 +79,8 @@ def _discover_plugins() -> Dict[str, Type[BackupPlugin]]:
             try:
                 mod = importlib.import_module(f"{module_base}.plugin")
                 candidates.extend(list(_iter_subclasses_in_module(mod)))
-            except Exception as exc:
-                logger.error(
-                    "Plugin import failed for %s.plugin: %s", module_base, exc, exc_info=True
-                )
+            except Exception:
+                logger.error("Plugin import failed for %s.plugin", module_base)
                 continue
 
         if not candidates:

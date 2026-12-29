@@ -414,7 +414,7 @@ WHERE namespace.nspname = 'public'
 
 
 _BACKUP_SCRIPT = r"""
-import asyncio, json, sys
+import asyncio, json, os, sys, tempfile
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -426,8 +426,23 @@ from app.plugins.postgresql.plugin import PostgreSQLPlugin
 from app.models import Job, Tag, Target, TargetRun, TargetTag
 
 request = json.load(sys.stdin)
+with tempfile.NamedTemporaryFile(mode="w", dir="/tmp", delete=False) as profile:
+    json.dump({"drill": {"plugin_name": "postgresql", "config": request["config"]}}, profile)
+    os.environ["HB_PROFILES_FILE"] = profile.name
 if request.get("pg_dump_path"):
     postgresql_core.PG_DUMP16 = request["pg_dump_path"]
+    backup = PostgreSQLPlugin.backup
+    dump_failed = False
+
+    async def verify_dump_failure(self, context):
+        global dump_failed
+        try:
+            return await backup(self, context)
+        except RuntimeError as exc:
+            dump_failed = "pg_dump failed" in str(exc)
+            raise
+
+    PostgreSQLPlugin.backup = verify_dump_failure
 
 async def main():
     plugin = PostgreSQLPlugin(name="postgresql")
@@ -452,7 +467,7 @@ async def main():
             name="PostgreSQL exact source",
             slug="postgresql-source",
             plugin_name="postgresql",
-            plugin_config_json=json.dumps(config),
+            plugin_config_json='{"profile_id":"drill"}',
         )
         session.add_all([tag, target])
         session.flush()
@@ -468,6 +483,9 @@ async def main():
         run = run_job_immediately(session, job.id, triggered_by="exact_postgresql_drill")
         target_run = session.query(TargetRun).filter(TargetRun.run_id == run.id).one()
         if run.status != "success" or target_run.status != "success":
+            if request.get("pg_dump_path") and dump_failed:
+                assert target_run.message == "Backup capture failed"
+                raise RuntimeError("pg_dump failed as injected")
             raise RuntimeError(target_run.message or run.message or "backup run failed")
         if not target_run.artifact_path:
             raise RuntimeError("backup run did not record an artifact")
@@ -496,7 +514,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.db import Base
 from app.models import Run, Target, TargetRun
 from app.plugins.postgresql import plugin as postgresql_plugin
-from app.services.restores import RestoreService
+from restore_lab import RestoreService
 
 request = json.load(sys.stdin)
 engine = create_engine(
@@ -561,7 +579,7 @@ with Session() as session:
 
         postgresql_plugin.restore_postgresql_archive = substitute_staged_artifact
 
-    restored = RestoreService(session).restore(
+    restored = RestoreService(session, lab_destination=destination, artifact_root=Path('/backups')).restore(
         source_target_run_id=source_target_run.id,
         destination_target_id=(source.id if request.get("same_target") else destination.id),
         triggered_by="exact_postgresql_drill",
@@ -802,6 +820,8 @@ def _run_restore(
         "BACKUP_BASE_PATH=/backups",
         "-v",
         f"{backup_root}:/backups:rw",
+        "-v",
+        f"{_BACKEND_ROOT / 'tests/restore_lab.py'}:/app/restore_lab.py:ro",
         runner_image,
         "python",
         "-c",
