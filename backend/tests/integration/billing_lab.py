@@ -22,7 +22,7 @@ LIMIT = 64 * 1024 * 1024
 
 def docker(*args, data=b"", strict=False, optional=False):
     host = os.environ["DOCKER_HOST"]
-    if not host.startswith("unix:///"):
+    if not host.startswith("unix:///") or Path(host[7:]).resolve() == Path("/run/docker.sock"):
         raise ValueError("Local socket required")
     env = {"PATH": os.environ["PATH"]}
     argv = list(args)

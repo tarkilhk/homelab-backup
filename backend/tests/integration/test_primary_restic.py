@@ -37,8 +37,8 @@ def test_reconcile_full_size_encrypted_cut(tmp_path, monkeypatch):
     pilot = setup(tmp_path, store, source, key)
     commit = store.commit
 
-    def lost(root):
-        commit(root)
+    def lost(root, *, lease_fd):
+        commit(root, lease_fd=lease_fd)
         raise TimeoutError
 
     monkeypatch.setattr(store, "commit", lost)

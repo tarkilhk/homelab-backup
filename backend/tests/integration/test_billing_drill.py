@@ -16,13 +16,16 @@ from uuid import UUID
 
 import pytest
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_EXECUTED
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.models import TargetRun
+from app.core.db import Base
+from app.models import Target, TargetRun
 from app.primary.billing import Proof, files, prove_pair
 from app.primary.restic import Store
 from tests.integration.billing_lab import APP, DB, PINS, Lab, docker, isolated
 from tests.integration.billing_records import attachment, seed, verify
+from tests.restore_lab import RestoreService
 from tests.test_primary import setup
 
 
@@ -223,14 +226,26 @@ def exercise(tmp_path):
         assert files.extract_one(*bits, candidates[0]) == attachment(revision)
         first = monotonic() - start
         expected = attachment(revision)
-        dest = tmp_path / f"assets-{revision}"
-        files.unpack(*bits, dest)
+        dest = members.parent / "assets"
+        assert (dest / candidates[0]).read_bytes() == expected
         if previous is not None:
             with pytest.raises(ValueError):
                 files.validate(previous, bits[1], bits[2])
         previous = bits[0]
         with Lab(tmp_path, keyfile.read_bytes(), source=origin) as target:
-            target.boot((members / "database.sql").read_bytes(), dest)
+            engine = create_engine("sqlite://")
+            Base.metadata.create_all(engine)
+            with Session(engine) as db:
+                binding = Target(
+                    name="Disposable billing",
+                    plugin_name="invoiceninja_composite",
+                    plugin_config_json=json.dumps({"lab": target.identity.hex}),
+                )
+                db.add(binding)
+                db.commit()
+                service = RestoreService(db, lab_destination=binding, artifact_root=members.parent)
+                service.restore_billing(binding.id, target)
+            engine.dispose()
             verify_assets(target, revision)
             useful = monotonic() - start
             target.restart()

@@ -23,8 +23,8 @@ IMAGE = re.compile(r"sha256:[0-9a-f]{64}")
 def _docker(
     operation: str, *args: str, source: BinaryIO | None = None, output: BinaryIO | None = None
 ) -> bytes:
-    host = os.environ.get("DOCKER_HOST", "unix:///var/run/docker.sock")
-    if not host.startswith("unix:///"):
+    host = os.environ.get("DOCKER_HOST", "")
+    if not host.startswith("unix:///") or Path(host[7:]).resolve() == Path("/run/docker.sock"):
         raise ValueError("A local Docker socket is required")
     try:
         result = subprocess.run(

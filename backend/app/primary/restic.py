@@ -97,6 +97,7 @@ def _run_subprocess(
     max_stdout_bytes: int,
     max_stderr_bytes: int = _MAX_STDERR_BYTES,
     cwd: Path | None = None,
+    lease_fd: int | None = None,
 ) -> tuple[int, bytes, bytes]:
     deadline = time.monotonic() + timeout_seconds
     try:
@@ -108,6 +109,8 @@ def _run_subprocess(
             cwd=str(cwd) if cwd is not None else None,
             env=_scrubbed_env(),
             start_new_session=True,
+            # A surviving publisher keeps the job locked even if its owner is killed.
+            pass_fds=() if lease_fd is None else (lease_fd,),
         )
     except OSError as exc:
         raise StoreError("Failed to start restic") from exc
@@ -223,6 +226,7 @@ class Store:
         no_lock: bool = False,
         cwd: Path | None = None,
         max_stdout_bytes: int | None = None,
+        lease_fd: int | None = None,
     ) -> bytes:
         cmd: list[str] = [str(self._binary), "--no-cache"]
         if quiet:
@@ -240,6 +244,7 @@ class Store:
                 DEFAULT_MAX_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
             ),
             cwd=cwd,
+            lease_fd=lease_fd,
         )
         if rc != 0:
             if stderr.strip() == b"Fatal: wrong password or no key found":
@@ -293,13 +298,13 @@ class Store:
         repo_id = json.loads(stdout)["id"]
         return cls(repo, password_file, repo_id, binary)
 
-    def commit(self, root: Path) -> str:
+    def commit(self, root: Path, *, lease_fd: int) -> str:
         if not isinstance(root, Path):
             raise StoreError("commit root must be a Path")
         resolved_root = root.resolve()
         if not resolved_root.is_dir():
             raise StoreError("commit root directory does not exist")
-        raw = self._run(["backup", "--json", "--", "."], cwd=resolved_root)
+        raw = self._run(["backup", "--json", "--", "."], cwd=resolved_root, lease_fd=lease_fd)
         snapshot_id: str | None = None
         for line in raw.decode("utf-8", errors="replace").splitlines():
             line = line.strip()

@@ -1,5 +1,8 @@
 # Billing execution sheet · isolated Linux amd64 pilot
 
+Historical two-location exercise at `723accc`. Plan 025 reuses the image pins
+and business assertions with [one disposable primary](../../docs/OFFLINE-KIT.md).
+
 The three literal tags in the assessed Compose revision resolve to these
 Linux manifests. The lab Docker image store reports those same digests as local image IDs. Check the actual application, database and client versions
 in the disposable lab. Do not re-resolve a moving tag during recovery.

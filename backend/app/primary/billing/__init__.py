@@ -12,10 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from ..artifacts import staging, write_backup_bytes
+from ..artifacts import staging, validate_backup_artifact, write_backup_bytes
 from ..manifest import MAX_BYTES, PATHS, Manifest, Plan
 from . import files
 
+restore_capability = "manual"  # Only detached extraction is shipped.
 IMAGES = (
     "da464a12c1f486afe70ed2fdb68e6aebc0a13073c11c882a0ec64d1cb5f3e70e",
     "5f6879400661ce93f2d9080c9855cb8b3e2a65b1a509986abb21e78f44268b00",
@@ -94,6 +95,7 @@ def capture(
         ended = datetime.now(timezone.utc)
         for result in results:
             result.require_interval(started, ended)
+            validate_backup_artifact(stage.root, result.sidecar)
         manifest = Manifest(
             **plan.model_dump(),
             capture_id=capture_id,

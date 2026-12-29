@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.responses import PlainTextResponse
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+from app.core.access import AccessMiddleware
 from app.core.db import get_session
 from app.models import MaintenanceJob, MaintenanceRun, Target, TargetRun
 from app.schemas.protection import TargetProtectionSummary
@@ -48,6 +50,21 @@ def _extract_failed_count(result_json: str | None) -> int | None:
     if type(raw) is int and raw >= 0:
         return raw
     return None
+
+
+def pilot_report() -> FastAPI:
+    """Scrape the disposable worker catalog without initializing the web scheduler."""
+    app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+    app.add_middleware(AccessMiddleware)
+    catalog = observation_state_path().with_name("catalog.db")
+    engine = create_engine(f"sqlite:///file:{catalog}?mode=ro&uri=true")
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    def report() -> str:
+        with Session(engine) as db:
+            return "\n".join(_pilot_metrics(db)) + "\n"
+
+    return app
 
 
 def _pilot_metrics(db: Session) -> list[str]:

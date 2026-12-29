@@ -8,6 +8,7 @@ import os
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.scheduler import scheduled_tick_with_session
 from app.models import Job, Run, Target, TargetRun
 
+from .artifacts import cleanup_abandoned
 from .billing import IMAGES, capture, lab_plan
 from .manifest import Manifest
 from .reader import inspect_snapshot, verify_members
@@ -77,9 +79,23 @@ class BillingPilot:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if lock.read(64) != str(self.marker).encode():
                 raise ValueError("Unexpected pilot scratch")
-            return scheduled_tick_with_session(db, self.job_id, billing_runner=self._run)
+            # The inherited lease excludes any prior restic process before we
+            # reconcile SQLite attempts or inspect its private staging directory.
+            for run in db.query(Run).filter_by(job_id=self.job_id, status="running"):
+                for row in run.target_runs:
+                    if row.status == "running":
+                        row.status = "failed"
+                        row.finished_at = datetime.now(timezone.utc)
+                        row.message = "Interrupted by worker restart"
+                run.status = "failed"
+                run.finished_at = datetime.now(timezone.utc)
+                run.message = "Interrupted by worker restart"
+            db.commit()
+            return scheduled_tick_with_session(
+                db, self.job_id, billing_runner=partial(self._run, lease_fd=lock.fileno())
+            )
 
-    def _run(self, db: Session, run: Run, target_id: int) -> dict:
+    def _run(self, db: Session, run: Run, target_id: int, *, lease_fd: int) -> dict:
         target = db.get(Target, target_id)
         if (
             target_id != self.target_id
@@ -106,9 +122,6 @@ class BillingPilot:
             recovered = None
             if pending is not None and pending.status != "success":
                 recovered = self._reconcile(pending)
-                if pending.status == "running":
-                    pending.status = "failed"
-                    pending.finished_at = datetime.now(timezone.utc)
                 pending.message = "Reconciled publication" if recovered else "Publication absent"
             if recovered:
                 sid, manifest = recovered
@@ -131,11 +144,12 @@ class BillingPilot:
                     row.source_identity_json = json.dumps({"repository": self.store.repository_id})
                     db.commit()  # intent survives loss of the commit acknowledgement
                     self.store.check_identity()
-                    sid = self.store.commit(root)
+                    sid = self.store.commit(root, lease_fd=lease_fd)
                     read = lambda path, limit: self.store.read(sid, path, limit)
                     if inspect_snapshot(lab_plan(self.key), read) != manifest:
                         raise ValueError("Wrong snapshot")
                     verify_members(manifest, read)
+            self.store.check_identity()
             row.generation_id = str(manifest.capture_id)
             row.sha256 = manifest.digest
             row.artifact_bytes = sum(m.size_bytes for m in manifest.members)
@@ -173,6 +187,10 @@ class BillingPilot:
             != self.store.repository_id
         ):
             raise ValueError("Repository changed")
+        if pending.generation_id and (self.scratch / str(UUID(pending.generation_id))).exists():
+            cleanup_abandoned(
+                self.scratch, scratch_id=self.marker, capture_id=UUID(pending.generation_id)
+            )
         match = None
         for sid in self.store.snapshots():
             raw = self.store.read(sid, "manifest.json", 1024 * 1024)

@@ -62,8 +62,10 @@ docker run --rm --pull never --network none --cap-drop ALL --read-only \
   --manifest-digest "$manifest_digest" --output /output/restored
 ```
 
-The four recovered members include the database dump, two asset streams
-and their inventory. A clean extraction establishes readable bytes. Only
+The reader unpacks original documents under `restored/assets/private`
+and logos under `restored/assets/public`. The SQL dump, two verified streams
+and their inventory are under `restored/data`. Allow space for both the
+streams and unpacked files. A clean extraction establishes readable bytes. Only
 a separate isolated boot can establish an operational application. If a
 key, digest or member is missing, stop and investigate. No automatic
 selection of another generation, expiry or remote access is involved.

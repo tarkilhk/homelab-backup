@@ -62,6 +62,13 @@ def extract(plan: Plan, read: Read, output: Path, expected_digest: str) -> Manif
     output.mkdir(mode=0o700)
     try:
         verify_members(manifest, read, output)
+        data = output / "data"
+        files.unpack(
+            (data / "private.bin").read_bytes(),
+            (data / "public.bin").read_bytes(),
+            (data / "inventory.json").read_bytes(),
+            output / "assets",
+        )
     except BaseException:
         shutil.rmtree(output)
         raise

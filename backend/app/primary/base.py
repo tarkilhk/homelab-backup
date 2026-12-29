@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from .sidecar import Sidecar
 
-ConsistencyMethod = Literal["snapshot", "writer_barrier"]
+ConsistencyMethod = Literal["writer_barrier"]
 
 
 def _utc(value: datetime) -> datetime:

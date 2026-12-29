@@ -119,6 +119,21 @@ class RestoreService:
                 "Restore requires distinct source and destination targets and the bound lab destination"
             )
 
+    def restore_billing(self, destination_target_id: int, lab: Any) -> None:
+        """Only the fresh, pre-bound lab consumes the detached reader output."""
+        self._require_destination(destination_target_id)
+        plugin, profile = self._destination_profile
+        if (
+            plugin != "invoiceninja_composite"
+            or lab.is_source
+            or lab.ids
+            or json.loads(profile or "{}") != {"lab": lab.identity.hex}
+        ):
+            raise PermissionError("Expected the bound empty billing destination")
+        lab.boot(
+            (self._artifact_root / "data/database.sql").read_bytes(), self._artifact_root / "assets"
+        )
+
     def get_source_target_run(self, target_run_id: int) -> Optional[TargetRunModel]:
         """Return target run with eager-loaded run and target."""
         return (

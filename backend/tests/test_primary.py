@@ -35,7 +35,7 @@ class Memory:
         self.listings += 1
         return list(self.points)
 
-    def commit(self, root):
+    def commit(self, root, *, lease_fd):
         if self.failure == "before":
             raise TimeoutError("secret")
         payload = {
@@ -135,6 +135,7 @@ def test_scheduler_verifies_only_new_cut_and_offline_restore(pilot, tmp_path):
     for n, (sid, digest) in enumerate(refs):
         dest = tmp_path / str(n)
         restore(pilot.store, sid, digest, pilot.key, dest)
+        assert (dest / "assets/private/doc").read_bytes() == bytes([n])
         bits = [
             (dest / "data" / p).read_bytes()
             for p in ("private.bin", "public.bin", "inventory.json")
@@ -189,3 +190,82 @@ def test_ambiguous_publication_preserves_failed_attempt(pilot):
     with Session(pilot.engine) as db:
         first, _, reconciled = db.query(TargetRun).order_by(TargetRun.id).all()
         assert first.generation_id == reconciled.generation_id and first.status == "failed"
+
+
+def test_post_readback_repository_swap_cannot_succeed(pilot, monkeypatch):
+    read = pilot.store.read
+
+    def swapped(*args):
+        pilot.store.mounted = "2" * 64
+        return read(*args)
+
+    monkeypatch.setattr(pilot.store, "read", swapped)
+    assert pilot.tick()["results"][0]["status"] == "failed"
+
+
+def test_reports_without_scheduler_and_restart_reconciles_only_abandoned_job(
+    pilot, tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    from app.api.metrics import pilot_report
+    from app.primary.worker import heartbeat
+
+    token = tmp_path / "token"
+    token.write_text("test-bearer")
+    monkeypatch.setenv("HB_METRICS_TOKEN_FILE", str(token))
+    with Session(pilot.engine) as db:
+        interrupted = Run(job_id=pilot.job_id, status="running")
+        db.add(TargetRun(run=interrupted, target_id=pilot.target_id, status="running"))
+        db.commit()
+    reporter = pilot_report()
+    assert {r.path for r in reporter.routes} == {"/metrics"}
+    with TestClient(reporter) as client:
+        assert client.get("/metrics").status_code == 401
+        heartbeat(tmp_path)
+        response = client.get("/metrics", headers={"Authorization": "Bearer test-bearer"})
+        assert response.status_code == 200
+        assert "homelab_backup_scheduler_heartbeat_timestamp_seconds" in response.text
+    with Session(pilot.engine) as db:
+        assert db.query(Run).one().status == "running"
+    assert pilot.tick()["results"][0]["status"] == "success"
+    with Session(pilot.engine) as db:
+        assert db.query(Run).filter_by(status="failed").one().finished_at
+        assert db.query(TargetRun).filter_by(status="failed").one().finished_at
+
+
+def test_publisher_retains_worker_lock_until_process_exit(pilot, monkeypatch):
+    import subprocess
+    import sys
+
+    from app.primary import restic
+
+    # A new session outlives its parent worker. It must still exclude a replacement.
+    children = []
+    start_process = subprocess.Popen
+
+    def launch(argv, **kwargs):
+        child = start_process(
+            [sys.executable, "-c", "import time;time.sleep(60)"],
+            pass_fds=kwargs["pass_fds"],
+            start_new_session=True,
+        )
+        children.append(child)
+        raise OSError("simulate worker exit")
+
+    def publish(root, *, lease_fd):
+        restic._run_subprocess(["unused"], timeout_seconds=1, max_stdout_bytes=1, lease_fd=lease_fd)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", launch)
+            patch.setattr(pilot.store, "commit", publish)
+            assert pilot.tick()["results"][0]["status"] == "failed"
+        assert len(children) == 1
+        with pytest.raises(BlockingIOError):
+            pilot.tick()
+    finally:
+        for child in children:
+            child.kill()
+            child.wait()
+    assert pilot.tick()["results"][0]["status"] == "success"
