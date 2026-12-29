@@ -1,9 +1,11 @@
 # 025 · One console, local backup execution
 
-**Milestones 1 and 2 complete · 30 December 2026.** [Audit and measurements](025-audit.md)
+**Milestones 1–3 complete in isolation · 30 December 2026.** [Audit and measurements](025-audit.md)
 select `078d970` for development and restic for the isolated billing pilot.
 [The isolated billing pilot](#milestone-2--isolated-billing-evidence) passed.
-Paused before the UI milestone. No job is ready to move.
+The [operator console](#milestone-3--operator-console) passed desktop and
+phone exercises. One existing backend timing test passed only in isolation.
+Paused before NAS and DMZ capture. No job is ready to move.
 Keep both installations, their schedules and Proxmox protection running.
 This plan authorizes no live access, deployment, downtime or deletion.
 
@@ -331,3 +333,187 @@ The real worker binding, offline operator access, infrastructure permissions,
 loss-of-host notification delivery, scale and live pause authorization
 remain unproven. No production rollout, backup inspection, restore, deletion,
 replication, manual CI or Ansible operation took place.
+
+## Milestone 3 · Operator console
+
+Local commits `8bbb9c3` and `2748326` on `feat/025-backup`. The first screen
+answers three questions for each configured service. When was it exported,
+which backup was verified and which copy passed a restore test? Work comes
+first, then problems within each priority. Use the `Work` tag directly or
+through a group for shared plugins. Dedicated work plugins are
+`invoiceninja`, `invoiceninja_composite`, `gitea`, `calcom`, `hindsight` and
+`sftpgo`. The console has no discovery feed for missing services. The
+[audit](025-audit.md) remains the inventory for coverage work.
+
+A failed attempt can coexist with a verified older copy. The dashboard
+only displays allowlisted failure reasons. Other failures offer a link
+to the run without exposing arbitrary diagnostics. A completed scan can
+reject a file, which differs from waiting for a scan. Only a fresh, complete
+file observation counts. Billing uses the verified source cut for age and
+records worker readback at publication. The console cannot assert current
+snapshot availability from that receipt. Restore tests are linked by
+target-run ID. A test of a different copy never satisfies **Untested**.
+Offline lab results are separate evidence. They do not populate a real
+operator catalog.
+
+### One schedule owner
+
+The isolated console and worker share the existing disposable SQLite
+catalog. Trusted fixture code binds a single job and target by ID on both
+engines. The web API edits the job and queues one run in the existing
+`Run` table. Concurrent clicks return the same active run. The worker
+checks every two seconds, refreshes cron and uses its existing APScheduler
+executor and exclusive scratch lease. No new daemon, broker or remote
+protocol. The worker owns UTC cron. Normal web jobs use Asia/Singapore.
+A mixed pilot tag blocks dispatch. Web restart leaves worker-owned runs
+alone. Disabling cron retains manual execution. The Jobs page identifies
+the scheduler, links each requested run to live history and shows that
+pilot expiry is disabled.
+
+This binding exists only inside isolated tests. The browser fixture
+disables application startup, uses synthetic proxy identity and source
+data and supplies no live credentials or mounts. It exercises a memory
+store. The separate disconnected drill exercises real encrypted storage.
+The installed web scheduler and the production data paths remain unchanged.
+Do not repoint the normal web process at a pilot database.
+
+### Focused checks and repair
+
+From backend the four new control cases initially failed, as did the
+new evidence tests. After implementation the following suites passed
+85 and 14 cases respectively.
+
+```sh
+.venv/bin/pytest -q --tb=short tests/test_primary.py tests/test_core/test_scheduler_execution.py tests/test_core/test_scheduler_maintenance.py tests/test_api/test_jobs_api.py tests/test_api/test_scheduler_integration.py tests/test_services/test_jobs_service.py
+.venv/bin/pytest -q --tb=short tests/test_services/test_protection_service.py tests/test_api/test_protection_api.py
+```
+
+From frontend the initial work-order test reproduced the wrong first row.
+The dashboard then passed 24 tests and the management pages passed 51.
+
+```sh
+npm test -- --run src/pages/tests/Dashboard.test.tsx
+npm test -- --run src/pages/tests/{Jobs,Groups,Tags,Targets,Runs,Options,MaintenanceJobs}.test.tsx
+```
+
+Review compared `git diff cd8bfab...8bbb9c3` against the project rules and
+milestone 3. Both reviewers identified synchronous manual execution
+blocking the heartbeat. A deliberately blocked dump reproduced this.
+The repair scheduled the manual cut separately on the same executor.
+A schedule change and heartbeat now complete while the dump waits.
+
+- Standards also caught proxy headers in the browser fixture. Only the
+  loopback backend fixture supplies those now. The real client reads a
+  synthetic CSRF cookie. Shared active states prevent queue and worker
+  disagreement. A boolean drives the attention filter independently of
+  label text.
+- Spec identified a rejected copy displayed as pending and an older test
+  masking proof of the newest verified point. Both have regression tests.
+  Jobs labels the initial acknowledgement. The linked history refreshes
+  while a run remains queued or running.
+
+After repair 33 backend checks and 45 frontend checks passed. From backend
+and frontend respectively, with the latter using Node 22 and Chromium
+already installed, the commands were
+
+```sh
+.venv/bin/mypy --follow-imports=silent app/{core/scheduler.py,services/{jobs,protection}.py,primary/worker.py,api/jobs.py
+timeout 70 .venv/bin/pytest -q --tb=short tests/test_primary.py tests/test_api/test_jobs_api.py tests/test_services/test_protection_service.py tests/test_api/test_protection_api.py
+npm test -- --run src/pages/tests/{Dashboard,Jobs,Runs}.test.tsx
+npm run test:browser
+```
+
+Both [browser exercises](../frontend/e2e/console.pw.ts) passed in 26.2 s
+on the final code. Desktop used 1440 × 960 in light mode. The phone
+emulation used 390 × 844 in dark mode. Each changed cron, requested a
+manual backup and followed its exact run to success, reopened history,
+created a group, assigned a member by keyboard, verified persistence
+after reload, created a tag and previewed retention. The absent file
+repository suspended cleanup. No deletion request was sent. Each route
+checked page width and saved a local screenshot. These were loopback
+browser checks, with no physical phone or deployed ingress involved.
+
+### Disconnected recovery on the changed scheduler
+
+Repeated the [M2 kit and exact drill commands](#disconnected-drill)
+once against the updated worker, using a new `d=$(mktemp -d /tmp/hb-ui.XXXXXXXX)`.
+The disconnected daemon started with zero containers and images and
+reported rootless mode. The kit digest was
+`26a927216f67a1f21ae4b2ca75269c2037de4221046a070e3f469aac9fecd539`.
+The reader was
+`sha256:93b3e79aca6be7fa452fd13ea4917e6be3e2521ad2108a95efec9d41011fc274`.
+
+**6 passed in 199.81 s.** Both scheduled cuts had 489,885 bytes of
+application data. After removing the source, catalog and staging area,
+each restored application read its own invoice, total, encrypted field,
+document and logo after restart. The wrong repository and application
+keys failed closed. Both missing documents and a cross-generation swap
+were rejected. The two snapshots were
+`7846ab1e964fcae80a0ddb0afd73f5ff7800a8a2328cbd1f085ea6e7cdaeffd5` and
+`d76c49ebd5857810fcab39234420069251ce689dc655ee464b8391e2bae92ba8`.
+
+| Source cut UTC | Writer pause | Scheduled run | Document available | Billing usable | Restart checked |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-29 20:43:34 | 3.45 s | 13.94 s | 8.47 s | 37.05 s | 44.27 s |
+| 2026-12-29 20:43:50 | 3.53 s | 14.39 s | 10.06 s | 41.85 s | 50.02 s |
+
+As in M2 these measurements start with the kit imported, using disposable
+payloads and advanced fire times. The M2 cleanup queries found no containers,
+volumes or custom networks. Stopped the dedicated daemon and removed its data
+and kit. Reused M2 size-limit, ENOSPC and external rule evidence because
+those contracts and fixtures were unchanged.
+
+### Repository checks for milestone 3
+
+- `backend/.venv/bin/python backend/scripts/check_version.py` returned 0.4.4.
+  From backend, `.venv/bin/mypy app && .venv/bin/black --check app tests && .venv/bin/isort --check-only app tests`
+  passed, covering 118 type-checked and 225 formatted files.
+- From frontend, `npm run lint && npm test -- --run && npm run build`
+  passed with 87 tests across 12 files. Vite still warns about the main
+  JavaScript chunk, 615.16 kB minified and 187.17 kB gzip.
+- The backend suite used three disjoint file lists to fit the execution
+  window. The collected list and concatenated groups matched byte for byte.
+
+```sh
+# From backend, reusing the private directory after the drill
+export PATH=/tmp/hb-promtool-MMa60Qpe:$PATH
+.venv/bin/pytest --collect-only -q > "$d/collected"
+tail -1 "$d/collected"
+awk -F'::' '/^tests\/.*\.py::/{print $1}' "$d/collected" | uniq > "$d/files"
+awk -v d="$d" 'BEGIN {part=1} /test_postgresql_plugin.py$/ {part=2} /test_sftpgo_plugin.py$/ {part=3} {print > (d "/group" part)}' "$d/files"
+cat "$d"/group[123] | cmp - "$d/files"
+pids=()
+for part in 1 2 3; do
+  mapfile -t files <"$d/group$part"
+  .venv/bin/pytest -q --tb=short --basetemp="$d/tmp$part" -o cache_dir="$d/cache$part" "${files[@]}" > "$d/tests$part.log" 2>&1 &
+  pids+=("$!")
+done
+result=0
+for pid in "${pids[@]}"; do wait "$pid" || result=1; done
+grep -E '^FAILED |[0-9]+ passed|^ERROR ' "$d"/tests[123].log |tail -14
+exit $result
+```
+
+Of 1,848 collected tests, the first pass had **1,828 passed, 19 skipped
+and one failure**. Group 1 had 550 passes, 19 skips and one failure in
+213.42 s. Groups 2 and 3 passed all 407 and 871 cases in 152.05 s and
+287.64 s. The skips were opt-in integration cases. The exact billing
+exercise passed separately above.
+
+The existing Invoice Ninja cancellation test failed at
+`blocked_request_cancelled.is_set()`. It starts a 10 ms wall-clock deadline
+before artifact validation and setup. An earlier timeout under load could
+leave the event unset. The available evidence cannot establish the exact
+cause. The production timeout is 120 seconds. Neither the plugin nor its
+test changed in this milestone. The single reproducer passed in 0.36 s.
+
+```sh
+PATH=/tmp/hb-promtool-MMa60Qpe:$PATH .venv/bin/pytest -q --tb=short tests/plugins/test_invoiceninja_plugin.py::test_restore_marker_request_is_cancelled_by_the_fixed_marker_deadline
+```
+
+**Boundary.** The console and the disposable worker were exercised together.
+Keep Proxmox and both existing installations running. No live backups were
+inspected, scheduled, migrated, restored or deleted. No deployment, manual
+CI or Ansible operation took place. Next is milestone 4, isolated NAS and
+DMZ capture, with interruption and writer-resumption checks. No remote
+execution or work-service handover has been approved by this evidence.

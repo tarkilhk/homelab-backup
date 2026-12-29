@@ -1,8 +1,8 @@
 # Implementation Plans
 
 Start with [Plan 025](025-homelab-backup.md) and its [coverage audit](025-audit.md).
-The isolated billing exercise passed. Plan 025 is paused before the UI
-milestone. The V2 rewrite is paused.
+The isolated billing and [console exercises](025-homelab-backup.md#milestone-3--operator-console)
+passed. Plan 025 is paused before the NAS and DMZ fixtures. The V2 rewrite is paused.
 
 | Plan | Title | Priority | Effort | Depends on | Status |
 | --- | --- | --- | --- | --- | --- |
