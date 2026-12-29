@@ -18,7 +18,7 @@ from app.models import Job, Run, TargetRun
 from app.services.jobs import resolve_tag_to_targets
 
 from .artifacts import cleanup_abandoned, staging, validate_backup_artifact, write_backup_bytes
-from .exporter import HEADER_LIMIT, MEMBER, Export, Source
+from .exporter import HEADER_LIMIT, MEMBER, Export, ExportReceipt, Source
 from .manifest import MAX_BYTES, find_capture
 from .reader import read_export
 from .restic import Store, _run_subprocess
@@ -95,7 +95,9 @@ class Pull:
             if not job or job.archived_at or not job.enabled:
                 return None
             targets = resolve_tag_to_targets(db, job.tag_id)
-            if [(t.id, t.plugin_name) for t in targets] != [(self.target_id, self.source.service)]:
+            if [(t.id, Source.binding(t.plugin_name, t.plugin_config_json)) for t in targets] != [
+                (self.target_id, self.source)
+            ]:
                 return None
             return self._attempt(db, lease.fileno())
 
@@ -130,14 +132,12 @@ class Pull:
             row.generation_id = str(manifest.capture_id)
             row.sha256 = manifest.digest
             row.artifact_bytes = manifest.size_bytes
-            row.source_identity_json = json.dumps(
-                {
-                    "source": self.source.model_dump(mode="json"),
-                    "repository": self.store.repository_id,
-                    "cut": manifest.cut_time.isoformat(),
-                    "snapshot_id": sid,
-                }
-            )
+            row.source_identity_json = ExportReceipt(
+                source=self.source,
+                repository=self.store.repository_id,
+                cut=manifest.cut_time.isoformat(),
+                snapshot_id=sid,
+            ).model_dump_json()
             row.run.status = row.status = "success"
             result = sid, manifest
         except Exception:

@@ -23,12 +23,29 @@ MEMBER = "data/export"
 
 class Source(Contract):
     source_id: UUID
-    service: Literal["calcom", "speakr", "vaultwarden", "gitea"]
+    service: Literal[
+        "calcom", "speakr", "vaultwarden", "gitea", "monica", "standard_notes", "paperless"
+    ]
     version: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,80}$")
+
+    @classmethod
+    def binding(cls, service: str | None, config: str | None) -> Source | None:
+        try:
+            source = cls.model_validate_json(config or "")
+        except ValueError:
+            return None
+        return source if source.service == service else None
 
     @property
     def method(self) -> ConsistencyMethod:
         return "online_dump" if self.service == "calcom" else "writer_barrier"
+
+
+class ExportReceipt(Contract):
+    source: Source
+    snapshot_id: Digest
+    repository: Digest
+    cut: str
 
 
 class Export(Contract):
@@ -39,6 +56,18 @@ class Export(Contract):
     consistency: ConsistencyMethod
     size_bytes: int = Field(gt=0, le=MAX_BYTES)
     sha256: Digest
+
+    @classmethod
+    def header(cls, source: Source, capture: UUID, cut: datetime, data: bytes) -> bytes:
+        header = cls(
+            source=source,
+            capture_id=capture,
+            cut_time=cut,
+            consistency=source.method,
+            size_bytes=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+        )
+        return header.encode()
 
     def sidecar(self) -> Sidecar:
         return Sidecar(
@@ -86,14 +115,6 @@ def send_export(
         # A conservative lower bound for the transaction of an online dump.
         cut = datetime.now(timezone.utc)
         data = snapshot()
-    header = Export(
-        source=source,
-        capture_id=capture,
-        cut_time=cut,
-        consistency=source.method,
-        size_bytes=len(data),
-        sha256=hashlib.sha256(data).hexdigest(),
-    )
-    output.write(header.encode() + b"\n")
+    output.write(Export.header(source, capture, cut, data) + b"\n")
     output.write(data)
     output.flush()

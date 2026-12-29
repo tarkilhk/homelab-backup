@@ -541,14 +541,25 @@ def test_work_priority_uses_explicit_tags_and_audited_service_plugins(db_session
                 source_group_id=group.id if origin == "GROUP" else None,
             )
         )
-    plugins = {"invoiceninja", "invoiceninja_composite", "calcom", "gitea", "hindsight", "sftpgo"}
+    plugins = {
+        "invoiceninja",
+        "invoiceninja_composite",
+        "calcom",
+        "gitea",
+        "hindsight",
+        "sftpgo",
+        "speakr",
+        "paperless",
+        "monica",
+        "standard_notes",
+    }
     for plugin in plugins | {"mysql", "postgresql"}:
         _target(db_session, plugin).plugin_name = plugin
     db_session.commit()
 
     summaries = ProtectionSummaryService(db_session).list_targets(observation=None)
     assert {s.target_name for s in summaries if s.work} == plugins | {"DIRECT", "GROUP"}
-    assert [s.work for s in summaries] == [True] * 8 + [False] * 3
+    assert [s.work for s in summaries] == [True] * (len(plugins) + 2) + [False] * 3
 
 
 def test_export_verification_restore_and_failure_are_independent(db_session: Session) -> None:

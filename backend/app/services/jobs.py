@@ -20,6 +20,7 @@ from app.models import TargetTag as TargetTagModel
 from app.models import (
     validate_cron_expression,
 )
+from app.primary.exporter import Source
 from app.schemas import UpcomingJob
 from app.schemas.settings import normalize_retention_policy_json
 
@@ -36,11 +37,14 @@ def pilot_binding(db: Session) -> tuple[int, int] | None:
 
 
 def job_dispatch(db: Session, job: JobModel) -> Literal["web", "worker", "blocked"]:
+    targets = resolve_tag_to_targets(db, job.tag_id)
+    # A source-bound export belongs to the trusted pull worker, including mixed tags.
+    if any(Source.binding(t.plugin_name, t.plugin_config_json) for t in targets):
+        return "blocked"
     binding = pilot_binding(db)
     if binding is None:
         return "web"
     job_id, target_id = binding
-    targets = resolve_tag_to_targets(db, job.tag_id)
     if job.id == job_id:
         if (
             len(targets) == 1

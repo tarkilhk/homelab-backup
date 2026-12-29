@@ -24,6 +24,7 @@ from app.domain.enums import (
     TargetRunStatus,
 )
 from app.models import Job, Run, Tag, Target, TargetRun, TargetTag
+from app.primary.exporter import ExportReceipt, Source
 from app.primary.manifest import MAX_BYTES, Digest
 from app.schemas.protection import (
     BackupAttemptSummary,
@@ -42,12 +43,24 @@ DEFAULT_MAX_ACTIVE_RUN_SECONDS = 6 * 3600
 _MAX_EXPECTED_TARGETS_BYTES = 1024 * 1024
 _UNSET = object()
 _BILLING = "invoiceninja_composite"
-_WORK_PLUGINS = {"invoiceninja", _BILLING, "calcom", "gitea", "hindsight", "sftpgo"}
+_WORK_PLUGINS = {
+    "invoiceninja",
+    _BILLING,
+    "calcom",
+    "gitea",
+    "hindsight",
+    "sftpgo",
+    "speakr",
+    "monica",
+    "standard_notes",
+    "paperless",
+}
 _SAFE_FAILURES = {
     *Failure,
     "Billing publication requires reconciliation",
     "Billing capture failed",
     "Interrupted by worker restart",
+    "Remote backup unconfirmed",
 }
 
 
@@ -102,7 +115,9 @@ def _next_fire(job: Job, *, after: datetime, tz: ZoneInfo) -> datetime | None:
     )
 
 
-def _export_time(attempt: TargetRun, now: datetime, *, billing: bool) -> datetime | None:
+def _export_time(
+    attempt: TargetRun, now: datetime, *, billing: bool, source: Source | None
+) -> datetime | None:
     if (
         attempt.status != TargetRunStatus.SUCCESS.value
         or attempt.finished_at is None
@@ -115,7 +130,7 @@ def _export_time(attempt: TargetRun, now: datetime, *, billing: bool) -> datetim
     ):
         return None
     finished = _aware_utc(attempt.finished_at)
-    if not billing:
+    if not billing and source is None:
         return finished if attempt.artifact_path else None
 
     # Reconciliation can verify a snapshot cut before this attempt started.
@@ -123,8 +138,14 @@ def _export_time(attempt: TargetRun, now: datetime, *, billing: bool) -> datetim
         return None
     try:
         UUID(attempt.generation_id or "")
-        receipt = _BillingReceipt.model_validate_json(attempt.source_identity_json or "")
-        cut = datetime.fromisoformat(receipt.cut)
+        raw = attempt.source_identity_json or ""
+        if source is not None:
+            receipt = ExportReceipt.model_validate_json(raw)
+            if receipt.source != source:
+                return None
+            cut = datetime.fromisoformat(receipt.cut)
+        else:
+            cut = datetime.fromisoformat(_BillingReceipt.model_validate_json(raw).cut)
     except ValueError:
         return None
     if cut.utcoffset() != timedelta(0) or cut > finished:
@@ -376,6 +397,8 @@ class ProtectionSummaryService:
                 tz = ZoneInfo("UTC")
             jobs.append(job)
         billing = target.plugin_name == _BILLING
+        source = Source.binding(target.plugin_name, target.plugin_config_json)
+        encrypted = billing or source is not None
         attempts = self._attempts(int(target.id))
         # A busy retry must not hide the failure which prompted it. The
         # latest successful retry is authoritative for a recovered run.
@@ -389,17 +412,17 @@ class ProtectionSummaryService:
         exports = [
             (point, row.id, row)
             for row in attempts
-            if (point := _export_time(row, now, billing=billing)) is not None
+            if (point := _export_time(row, now, billing=billing, source=source)) is not None
         ]
         latest_export_at, export_id = max(
             ((point, row_id) for point, row_id, _ in exports), default=(None, None)
         )
-        rejected = not billing and export_id in rejected_ids
+        rejected = not encrypted and export_id in rejected_ids
         latest_verified_at, verified_id, verified = max(
             (
                 (point, row_id, row)
                 for point, row_id, row in exports
-                if billing
+                if encrypted
                 or (row_id in verified_ids and observed_at is not None and point <= observed_at)
             ),
             default=(None, None, None),
@@ -418,7 +441,7 @@ class ProtectionSummaryService:
         # The file observer cannot attest to current encrypted snapshot availability.
         verification_time = observed_at if verified is not None else None
         successful_attempt = verified
-        if billing:
+        if encrypted:
             evidence_usable = False
             evidence_status = "receipt_only" if verified is not None else "never_observed"
             observed_at = None
@@ -502,6 +525,8 @@ class ProtectionSummaryService:
                 if not jobs
                 else "Check the billing worker and verify the snapshot in the encrypted repository."
             )
+        if source is not None:
+            next_action = "Check the source binding and verify the selected encrypted snapshot."
         return TargetProtectionSummary(
             target_id=int(target.id),
             target_name=cast(str, target.name),

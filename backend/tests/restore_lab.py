@@ -139,6 +139,25 @@ class RestoreService:
         else:
             raise PermissionError("Unexpected fixture")
 
+    def restore_work(
+        self, destination_target_id: int, lab: Any, scope: str, key: str, payload: bytes
+    ) -> None:
+        from tests.integration.work_lab import work_recipe
+
+        self._require_destination(destination_target_id)
+        plugin, profile = self._destination_profile
+        if (
+            plugin != scope.split("-")[0]
+            or lab.ids
+            or lab.volumes
+            or json.loads(profile or "{}") != {"lab": lab.identity.hex, "scope": scope}
+        ):
+            raise PermissionError("Expected the bound empty work destination")
+        recipe = work_recipe(scope)
+        if recipe.PINS != lab.pins:
+            raise PermissionError("Different recovery software")
+        recipe.verify(lab, scope, key, payload)
+
     def restore_billing(self, destination_target_id: int, lab: Any) -> None:
         """Only the fresh, pre-bound lab consumes the detached reader output."""
         self._require_destination(destination_target_id)

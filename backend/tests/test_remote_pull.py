@@ -26,7 +26,11 @@ def make_pull(root, store, source, endpoint):
     with Session(engine) as db:
         tag = Tag(display_name="remote")
         job = Job(tag=tag, name="Central pull", schedule_cron="0 1 * * *")
-        target = Target(name=source.service, plugin_name=source.service)
+        target = Target(
+            name=source.service,
+            plugin_name=source.service,
+            plugin_config_json=source.model_dump_json(),
+        )
         db.add_all([job, TargetTag(target=target, tag=tag, origin="DIRECT")])
         db.commit()
         marker = uuid4()
@@ -181,3 +185,55 @@ def test_restart_preserves_finished_children(pull):
         interrupted = db.get(Run, run_id)
         assert interrupted.status == "failed"
         assert interrupted.target_runs[0].status == "success"
+
+
+@pytest.mark.parametrize("service", ["monica", "paperless", "standard_notes", "speakr", "gitea"])
+def test_offline_service_export_requires_matching_scope_and_software(service):
+    from app.primary.exporter import Export
+
+    source = Source(service=service, version="a" * 64, source_id=uuid4())
+    capture = uuid4()
+    stamp = datetime.now(timezone.utc)
+    header = Export.header(source, capture, stamp, PAYLOAD)
+    export = Export.decode(header, source)
+    assert export.consistency == "writer_barrier"
+    export.verify(PAYLOAD)
+    for change in ({"version": "b" * 64}, {"source_id": uuid4()}):
+        with pytest.raises(ValueError):
+            Export.decode(header, source.model_copy(update=change))
+
+
+def test_worker_and_console_bind_receipts_to_the_same_instance(pull):
+    from app.services.protection import ProtectionSummaryService
+
+    worker, replies = pull
+    sid, manifest = worker.tick()
+    with Session(worker.engine) as db:
+        summaries = ProtectionSummaryService(db)
+        (summary,) = summaries.list_targets(observation=None)
+        assert summary.work
+        assert summary.evidence_status == "receipt_only"
+        assert summary.latest_verified_at == manifest.cut_time
+        assert summary.last_restore_test_at is None and summary.latest_success is None
+        assert sid not in summary.model_dump_json()
+        target = db.get(Target, worker.target_id)
+        other = worker.source.model_copy(update={"source_id": uuid4()})
+        target.plugin_config_json = other.model_dump_json()
+        db.commit()
+        assert worker.tick() is None
+        assert len(replies) == 1
+        (changed,) = summaries.list_targets(observation=None)
+        assert changed.latest_verified_at is None
+
+
+def test_web_scheduler_cannot_claim_a_pull_job(pull):
+    from app.core.scheduler import scheduled_tick_with_session
+    from app.services.jobs import job_dispatch
+
+    worker, replies = pull
+    with Session(worker.engine) as db:
+        job = db.get(Job, worker.job_id)
+        assert job_dispatch(db, job) == "blocked"
+        assert not scheduled_tick_with_session(db, worker.job_id)["started"]
+        assert not db.query(Run).count()
+        assert not replies
