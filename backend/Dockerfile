@@ -62,7 +62,8 @@ COPY app/ ./app/
 COPY migrations/ ./migrations/
 
 # Create non-root user
-RUN useradd --create-home --shell /bin/bash app && chown -R app:app /app
+RUN useradd --create-home --shell /bin/bash app && chown -R app:app /app \
+    && chmod -R a+rX /app/app
 USER app
 
 # Expose port

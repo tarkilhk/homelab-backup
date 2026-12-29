@@ -655,6 +655,15 @@ asyncio.run(main())
 """
 
 
+def _fixture_user() -> str:
+    # Rootless Docker maps the unprivileged caller to namespace uid 0.
+    # Match the bind owner without changing the private modes or granting capabilities.
+    options = json.loads(_docker("info", "--format", "{{json .SecurityOptions}}").stdout)
+    if "name=rootless" in options:
+        return "0:0"
+    return f"{os.getuid()}:{os.getgid()}"
+
+
 def _check_runner_mounts(name: str, *, restore: bool) -> None:
     mounts = json.loads(_docker("inspect", "--format", "{{json .Mounts}}", name).stdout)
     expected = [("/backups", True)]
@@ -700,7 +709,7 @@ def _run_backup(
         "--network",
         network,
         "--user",
-        f"{os.getuid()}:{os.getgid()}",
+        _fixture_user(),
         "--read-only",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=128m",
@@ -793,7 +802,7 @@ def _run_restore(
         "--network",
         network,
         "--user",
-        f"{os.getuid()}:{os.getgid()}",
+        _fixture_user(),
         "--read-only",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=128m",
@@ -887,7 +896,7 @@ def _run_cancelled_restore(
         "--network",
         network,
         "--user",
-        f"{os.getuid()}:{os.getgid()}",
+        _fixture_user(),
         "--read-only",
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=128m",
@@ -965,7 +974,7 @@ def test_exact_postgresql_two_backups_and_two_fresh_restores(
             "wrong-major",
             "restore-transaction",
             "restore-cancellation",
-            "temporary",
+            "database-create",
             "signal-role",
             "security-definer",
             "unsupported-object",
@@ -1095,8 +1104,8 @@ def test_exact_postgresql_two_backups_and_two_fresh_restores(
             f"REVOKE USAGE ON ALL SEQUENCES IN SCHEMA public FROM {_BACKUP_USER};",
         )
 
-        _psql(source, _DATABASE, f"GRANT pg_read_all_data TO {_BACKUP_USER};")
-        with pytest.raises(RuntimeError, match="authority outside the target database"):
+        _psql(source, _DATABASE, f"GRANT pg_monitor TO {_BACKUP_USER};")
+        with pytest.raises(RuntimeError, match="unsafe role or cross-database privileges"):
             _run_backup(
                 name=negative_runners[4],
                 network=network,
@@ -1105,10 +1114,10 @@ def test_exact_postgresql_two_backups_and_two_fresh_restores(
                 password=backup_password,
                 runner_image=runner_image,
             )
-        _psql(source, _DATABASE, f"REVOKE pg_read_all_data FROM {_BACKUP_USER};")
+        _psql(source, _DATABASE, f"REVOKE pg_monitor FROM {_BACKUP_USER};")
 
-        _psql(source, _DATABASE, f"GRANT CONNECT ON DATABASE postgres TO {_BACKUP_USER};")
-        with pytest.raises(RuntimeError, match="authority outside the target database"):
+        _psql(source, _DATABASE, f"GRANT CREATE ON DATABASE postgres TO {_BACKUP_USER};")
+        with pytest.raises(RuntimeError, match="unsafe role or cross-database privileges"):
             _run_backup(
                 name=negative_runners[5],
                 network=network,
@@ -1117,14 +1126,14 @@ def test_exact_postgresql_two_backups_and_two_fresh_restores(
                 password=backup_password,
                 runner_image=runner_image,
             )
-        _psql(source, _DATABASE, f"REVOKE CONNECT ON DATABASE postgres FROM {_BACKUP_USER};")
+        _psql(source, _DATABASE, f"REVOKE CREATE ON DATABASE postgres FROM {_BACKUP_USER};")
 
         _psql(
             source,
             _DATABASE,
-            f"GRANT TEMPORARY ON DATABASE {_DATABASE} TO {_BACKUP_USER};",
+            f"GRANT CREATE ON DATABASE {_DATABASE} TO {_BACKUP_USER};",
         )
-        with pytest.raises(RuntimeError, match="temporary database privilege"):
+        with pytest.raises(RuntimeError, match="excessive privileges"):
             _run_backup(
                 name=negative_runners[10],
                 network=network,
@@ -1136,11 +1145,11 @@ def test_exact_postgresql_two_backups_and_two_fresh_restores(
         _psql(
             source,
             _DATABASE,
-            f"REVOKE TEMPORARY ON DATABASE {_DATABASE} FROM {_BACKUP_USER};",
+            f"REVOKE CREATE ON DATABASE {_DATABASE} FROM {_BACKUP_USER};",
         )
 
         _psql(source, _DATABASE, f"GRANT pg_signal_backend TO {_BACKUP_USER};")
-        with pytest.raises(RuntimeError, match="authority outside the target database"):
+        with pytest.raises(RuntimeError, match="unsafe role or cross-database privileges"):
             _run_backup(
                 name=negative_runners[11],
                 network=network,
@@ -1248,6 +1257,14 @@ RESET ROLE;
         artifacts: list[Path] = []
         generations: set[str] = set()
         sidecars: list[dict[str, Any]] = []
+        # 0.4.4 permits shared read-only roles, CONNECT and temporary tables.
+        _psql(
+            source,
+            _DATABASE,
+            f"GRANT pg_read_all_data TO {_BACKUP_USER}; "
+            f"GRANT CONNECT ON DATABASE postgres TO {_BACKUP_USER}; "
+            f"GRANT TEMPORARY ON DATABASE {_DATABASE} TO {_BACKUP_USER};",
+        )
         for index, runner in enumerate(backup_runners):
             if index == 1:
                 _mutate_source_for_phase_b(source)
