@@ -556,6 +556,7 @@ def test_milestone2_astra_review_regressions(
 
     from app.control.cli import load_worker_profiles
     from app.control.cli import main as cli_main
+    from app.control.schemas import ServiceCreateRequest
 
     tokens = _setup_tokens(tmp_path, monkeypatch)
     clock = MutableClock()
@@ -778,3 +779,109 @@ def test_milestone2_astra_review_regressions(
             assert (tmp_path / "cli_state" / "worker_heartbeat.prom").is_file()
         finally:
             rest.stop()
+
+
+def test_cli_loads_invoiceninja_composite_pilot_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify homelab-infra's Invoice Ninja pilot profiles.json loads and backs up cleanly."""
+    from app.control.cli import load_worker_profiles
+    from app.control.schemas import ServiceCreateRequest
+
+    tokens = _setup_tokens(tmp_path, monkeypatch)
+    export_file = tmp_path / "invoiceninja.tar"
+    export_payload = b"invoiceninja-consistent-bundle-bytes"
+    export_file.write_bytes(export_payload)
+
+    service_id = UUID("994c25c3-a5d9-4e82-b92a-b61e5dedab90")
+    source_id = UUID("00000000-0000-0000-0000-00000000000c")
+    profiles_json = tmp_path / "profiles.json"
+    profiles_json.write_text(
+        json.dumps(
+            [
+                {
+                    "profile_id": "invoiceninja_billing",
+                    "service_id": str(service_id),
+                    "source_id": str(source_id),
+                    "plugin_name": "invoiceninja_composite",
+                    "display_name": "Invoice Ninja",
+                    "tier": "work",
+                    "version": "5.14.1",
+                    "export_path": str(export_file),
+                    "scope_summary": "Invoices, clients, documents, MySQL database dump, and files.",
+                    "exclusions_summary": "Temporary caches, sessions, and logs.",
+                    "recovery_note": "Requires Invoice Ninja APP_KEY and docker restic password.",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_worker_profiles(profiles_json)
+    assert len(loaded) == 1
+    assert isinstance(loaded[0], LocalExportProfile)
+    assert loaded[0].source.service == "invoiceninja_composite"
+    assert loaded[0].source.method == "online_dump"
+
+    binary_env = os.getenv("HB_RESTIC_BINARY")
+    if not binary_env:
+        return
+    binary = Path(binary_env)
+    rest = AppendOnlyRestServer(tmp_path / "rest", users={"docker": "pilot-pass"})
+    rest.start()
+    try:
+        pw = tmp_path / "docker.pw"
+        pw.write_text("pilot-repo-secret", encoding="ascii")
+        os.chmod(pw, 0o600)
+        creds = tmp_path / "docker.creds"
+        creds.write_text("docker:pilot-pass\n", encoding="ascii")
+        os.chmod(creds, 0o600)
+
+        store = Store.initialize(
+            rest.repo_url("docker"),
+            pw,
+            binary,
+            cacert=rest.ca_cert,
+            credentials_file=creds,
+        )
+        app = create_server_app(tmp_path / "control.db")
+        app.state.catalog.register_expected_worker("docker", "Docker VM")
+        client = TestClient(app, base_url=PUBLIC_ORIGIN)
+
+        worker = LocalWorker(
+            worker_id="docker",
+            state_dir=tmp_path / "state",
+            scratch_dir=tmp_path / "scratch",
+            scratch_marker=uuid4(),
+            store=store,
+            profiles=loaded,
+            server_url=PUBLIC_ORIGIN,
+            token=tokens["docker"],
+            http_client=client,
+        )
+        worker.sync_once(execute_requests=False)
+        app.state.catalog.create_service(
+            ServiceCreateRequest(
+                worker_id="docker",
+                profile_id="invoiceninja_billing",
+                schedule_cron="0 2 * * *",
+                enabled=True,
+            )
+        )
+        worker.sync_once(execute_requests=False)
+        result = worker.run_backup(str(service_id), trigger="manual")
+        assert result["status"] == "verified", result
+        worker.sync_once(execute_requests=False)
+
+        detail = app.state.catalog.get_service_detail(str(service_id))
+        latest = detail.attempts[0]
+        assert latest.status == "verified"
+        assert latest.snapshot_id and latest.manifest_digest
+
+        detached = Store(rest.local_repo_path("docker"), pw, store.repository_id, binary)
+        restored = read_export(
+            detached, loaded[0].source, latest.snapshot_id, latest.manifest_digest
+        )
+        assert restored == export_payload
+    finally:
+        rest.stop()

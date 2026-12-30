@@ -24,7 +24,14 @@ MEMBER = "data/export"
 class Source(Contract):
     source_id: UUID
     service: Literal[
-        "calcom", "speakr", "vaultwarden", "gitea", "monica", "standard_notes", "paperless"
+        "calcom",
+        "speakr",
+        "vaultwarden",
+        "gitea",
+        "monica",
+        "standard_notes",
+        "paperless",
+        "invoiceninja_composite",
     ]
     version: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,80}$")
 
@@ -38,7 +45,11 @@ class Source(Contract):
 
     @property
     def method(self) -> ConsistencyMethod:
-        return "online_dump" if self.service == "calcom" else "writer_barrier"
+        return (
+            "online_dump"
+            if self.service in {"calcom", "invoiceninja_composite"}
+            else "writer_barrier"
+        )
 
 
 class ExportReceipt(Contract):

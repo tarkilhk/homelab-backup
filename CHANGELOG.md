@@ -5,21 +5,40 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
-### M0 safety changes
+## [0.5.0] - 2026-12-30
 
-- Breaking changes require a trusted session verifier, separate monitoring
-  credentials, reviewed source profiles and a repository identity marker.
-  Read [Access](docs/ACCESS.md) before changing an installation. Sources
-  requiring privileged host operations stay disabled. The production API
-  has no restore operation.
-- Archive jobs and targets with their history. The SQLite upgrade refuses
-  orphaned records. Preserve a separate verified database copy before
-  upgrading. A schema upgrade cannot be undone by restarting an old image.
-- Review proposed deletions in Options. Cleanup protects the two newest
-  verified generations where available and the latest recovery proof.
-  Missing evidence suspends expiry. Monitor free space during an outage.
-- [Protection](docs/PROTECTION.md) reports readable copies, incomplete scans,
-  missed schedules and repository failures separately from web health.
+### Added
+
+- **Autonomous per-host workers and central service-first control plane (Plan 026):**
+  - Single backend image supporting `homelab-backup server`, `homelab-backup worker`, and
+    `homelab-backup import-receipt` CLI modes.
+  - Central SQLite catalog (`homelab_backup_control.db`, distinct from legacy catalogs)
+    storing **Workers**, **Services**, and **Attempts** only, with zero source access,
+    zero repository encryption keys, and zero retention/deletion privileges.
+  - Outbound-only HTTPS worker synchronization (`POST /api/v1/worker/sync`) isolated
+    from browser sessions (`404` on browser ingress) and metrics credentials.
+  - Autonomous local worker scheduling (APScheduler + `worker_state.db`) that continues
+    capturing and writing atomic Prometheus textfile heartbeats (`worker_heartbeat.prom`)
+    even during central server outages.
+  - Verified HTTPS append-only `restic 0.16.4` storage client (`--no-cache`, `--cacert`,
+    credentials in scrubbed env only, stable `service=<uuid>` snapshot tags for native
+    `homelab-infra` `restic forget`/`prune`).
+  - External Prometheus worker alerting rules (`deploy/monitoring/workers.rules.yml`)
+    validated with `promtool`.
+  - Redesigned three-screen service-first web console (**Services**, **Activity**,
+    **Settings**) with direct per-service schedules, probes, manual backups, archiving,
+    and deduplicated redacted failure email notifications.
+  - Isolated container-restart drills verifying all 8 work services (Invoice Ninja,
+    Cal.com, Docker Gitea, NAS Gitea, Standard Notes, Paperless-ngx, Monica, Speakr)
+    end-to-end through `LocalWorker`, verified HTTPS append-only storage, offline
+    extraction, and `homelab-backup import-receipt`.
+
+### Changed
+
+- Retired legacy tag-dispatch Jobs/Groups/Tags/Targets/Runs/Maintenance screens and
+  routes, SSH pull execution (`app/primary/pull.py`), and in-app retention cleanup
+  scheduling (now owned by native `restic 0.16.4` on the NAS via `homelab-infra`).
+  All 21 backup plugin modules remain preserved under `backend/app/plugins/`.
 
 ## [0.4.4] - 2026-12-15
 
@@ -221,7 +240,9 @@ All notable changes to Homelab Backup are recorded here. This project follows
 - Repaired Pi-hole v6 authentication and current database, Servarr, Jellyfin,
   Invoice Ninja, Vaultwarden, and WordPress backup behavior.
 
-[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.4...v0.5.0
+[0.4.4]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.0...v0.4.4
 [0.4.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.1...v0.3.2
