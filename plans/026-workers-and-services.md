@@ -4,6 +4,12 @@
 results. This changes the direction for the next build. It changes no running
 job, permission, network route or data. Keep both installations and Proxmox.
 
+**Ownership.** Homelab Backup schedules captures, verifies each new point
+and reports recovery evidence. `homelab-infra` defines retention and
+schedules the NAS maintenance tasks. Restic selects and removes expired
+snapshots and reclaims space. No cleanup service or application-side
+retention engine.
+
 **Product test.** Open Invoice Ninja, see what is protected, change the
 schedule, start a backup, follow it and find the last tested copy on one
 page. Stop the server and restart the worker. The next backup must still
@@ -54,10 +60,11 @@ success percentages from the first screen.
 
 **Three records in the server catalog.** A worker identifies a host. A
 service binds one recoverable instance to its approved source and worker.
-Each service has one schedule, enabled state, work or other tier, retention
-choice and optional filter labels. An attempt belongs directly to a service
+Each service has one backup schedule, enabled state, work or other tier
+and optional filter labels. An attempt belongs directly to a service
 and records its original source, version, timing, result and snapshot.
-Manual requests start as queued attempts. No hidden tags or job records.
+Manual requests start as queued attempts. No tag-based scheduling or
+separate job records. Storage tags never appear in this workflow.
 Billing's DB and files form one service. The two Giteas are separate.
 
 Choose from approved profiles reported by expected hosts. Show hosts that
@@ -74,13 +81,13 @@ cron and sanitised diagnostics in details. No secrets or paths in the UI.
 | Dashboard, Targets, Jobs | **Services** and service detail. Choose an approved instance, test connectivity on its worker, edit or disable its schedule, back up now and follow that attempt. Show exclusions and recovery instructions. |
 | Groups, Tags | Retire both editors. Optional labels filter Services only. No bulk editor or automatic inheritance. Account for dynamic membership, shared schedules, multiple calendars and policy differences before handover. |
 | Runs | **Activity** and the same history filtered on service detail. Preserve links to failed, partial and archived attempts within the new catalog. |
-| Options, Maintenance Jobs | **Settings** for theme, defaults, worker and storage health, maintenance status and policy preview. Keep service overrides on detail. Retire file scans, scheduled file cleanup and Run Cleanup for encrypted storage. |
+| Options, Maintenance Jobs | **Settings** for theme, worker health and read-only NAS reporting. Retire the retention editor, file scans, cleanup scheduler, preview and execution routes. Account for non-storage maintenance separately. |
 
-An operator can mark a snapshot held on service detail. Preview uses
-recorded snapshots, holds and proof. It cannot establish current availability,
-enforce an external prune or delete anything. Only a successful isolated
-drill can supply restore proof. Import its receipt through a trusted local
-command matching service, source, repository, snapshot and manifest digest.
+Show effective retention on service detail when reported by the NAS.
+No UI override or hold switch. A hold must be enforced where expiry runs.
+Only a successful isolated drill can supply restore proof. Import its
+receipt through a trusted local command matching service, source,
+repository, snapshot and manifest digest.
 Reject mismatches. A worker readback or browser click cannot create proof.
 The web app cannot restore.
 
@@ -88,7 +95,8 @@ The web app cannot restore.
 
 - **Server on Docker** runs the existing web app and its SQLite catalog.
   It records desired schedules, requests and reported results. It never
-  opens source data, holds repository keys or starts a backup timer.
+  opens source data, holds repository keys, starts a backup timer or
+  issues maintenance instructions.
 - **Worker on Docker, NAS and DMZ** runs the same backend image in worker
   mode, once per host with local data. No extra worker per application.
   Reuse APScheduler, the [pilot lock and reconciliation](../backend/app/primary/worker.py),
@@ -106,7 +114,7 @@ backend from [browser sessions](../docs/ACCESS.md) and metrics credentials.
 Keep browser origin, role and CSRF checks unchanged. No inbound worker port.
 
 - Send heartbeat, safe profile identifiers, applied revision and outstanding
-  results. Return only this host's schedules, pending backup or probe
+  results. Return only this host's backup schedules, pending backup or probe
   requests with ID and expiry, and acknowledgements. Reject wrong owners,
   unknown profiles and arbitrary commands. Keep tokens out of logs.
 - Use a local SQLite file for applied schedules and attempts awaiting
@@ -141,9 +149,10 @@ by the audited declarations. Otherwise the one additional candidate is
 a stock [rest-server](https://github.com/restic/rest-server) on the NAS,
 with TLS, private repositories, append-only access and storage quotas.
 It avoids a custom upload service and broad writable NAS mounts.
-Count it explicitly in the footprint. Keep prune credentials with the
-operator. [Append-only limitations](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode)
-still apply. Secondary copies stay outside this app.
+Count it explicitly in the footprint. Each worker gets a separately
+initialised repository, password and storage login. Extra passwords on a
+shared repository would still unlock the same history. Secondary copies
+stay outside this app.
 
 In milestone 2 add only the restic HTTPS backend required for this trial.
 Use a trusted CA and separate storage credentials per host. Include the NAS
@@ -160,6 +169,85 @@ and narrow outbound routes to the server and storage. Neither route is
 established. Keep the logging tunnel separate. Proceed with Docker and NAS
 independently. No second upload mechanism in this plan.
 
+## Retention lives in homelab-infra
+
+Use the established IaC delivery path for two scheduled NAS commands.
+The input is an infrastructure variable rendered into [restic 0.16.4
+flags](https://restic.readthedocs.io/en/v0.16.4/060_forget.html).
+Restic does not consume this YAML directly. The values below illustrate
+sizing and cadence. No live deletion settings have been selected.
+
+```yaml
+restic_retention:
+  defaults:
+    keep_within: 7d
+    keep_daily: 30
+    keep_weekly: 12
+    keep_monthly: 12
+    keep_yearly: 3
+  maintenance:
+    forget_schedule: "0 3 * * *"
+    prune_schedule: "0 4 * * 0"
+```
+
+- **Who can delete.** A separate NAS maintenance account runs stock restic
+  locally against each repository. It needs read, write, delete and the
+  corresponding repository password. It can therefore read all three
+  histories. Supply secrets outside Git. Each worker knows only its own
+  key and append-only login. The server has neither. No worker or server
+  receives a raw repository mount or the maintenance credentials.
+  No privileged network endpoint or third application mode.
+- **Which snapshots belong together.** The [pilot](../backend/app/primary/restic.py)
+  backs up a staging directory without a service tag. On new captures write
+  one stable restic tag `service=<instance-uuid>` from the approved binding.
+  Renames, container IDs, display labels and software versions never affect
+  this tag. IaC declares the same stable IDs with their repository.
+  For each declared repository and service, use
+  `restic forget --dry-run --tag "service=$service_id" --group-by tags`
+  with the rendered keep flags. Never use a repository-wide default sweep.
+  Leave untagged and unknown history untouched. Restic matches a tag even
+  when other tags are present. If the selection contains any group except
+  the single expected tag, skip expiry and flag the ambiguity. A tag cannot
+  establish that the data is valid.
+- **When.** Daily `forget` removes snapshot references. Weekly `prune`
+  reclaims unreferenced data once per repository. Use NAS local time,
+  serialize maintenance and avoid active backups. Respect restic locks.
+  Defer on contention and report failures. Never force an unlock. The keep
+  rules combine. `keep_within` is relative to the latest snapshot in each
+  series. Calendar counts refer to periods that contain backups.
+- **Safety.** Start with `forget --dry-run` only and leave `prune` disabled.
+  [Append-only clients can still
+  submit misleading snapshots](https://restic.readthedocs.io/en/v0.16.4/060_forget.html#security-considerations-in-append-only-mode).
+  Keep the time window. A count alone cannot protect verified copies.
+  Honour holds by pausing expiry for the whole affected service in IaC.
+  Before enabling deletion, account for the [two newest verified points
+  and latest successful restore proof](025-audit.md#storage-decision-for-the-pilot).
+  If those survivors cannot be independently established and protected on
+  the NAS, leave that service on dry run. Never rely on a UI flag or treat
+  a restored snapshot as automatically pinned by restic. After a failed or
+  uncertain forget, reconcile the repository before any prune.
+- **Visibility.** The NAS task writes a small, sanitised status file outside
+  repository storage. The NAS worker can read it and relay the effective
+  policy, space usage, last forget and prune outcomes and timestamps through
+  its normal sync. Distinguish dry run, suspended, failed and applied.
+  Missing or stale reports show unknown. A reported backup remains historical
+  evidence after expiry. Never infer present availability from it.
+
+**Selection check with restic 0.16.4.** In one disposable repository, seven
+hourly snapshots shared a host and path. Three had service A's tag, two
+had B's, one had neither and one had both. Ran the following for each
+service with the temporary repository and password supplied separately.
+
+```sh
+restic forget --dry-run --tag "service=$service_id" --group-by tags --keep-within 7d --keep-daily 30 --keep-weekly 12 --keep-monthly 12 --keep-yearly 3 --json
+restic forget --dry-run --tag "service=$service_id" --group-by tags --keep-last 2 --json
+```
+
+The example kept all selected points. The second command was a diagnostic.
+Only A's oldest point appeared as a removal candidate. Both queries matched
+the extra two-tag group. Neither selected the untagged point. All seven
+snapshot IDs were unchanged. This tested selection only.
+
 ## Delivery order and evidence
 
 Use isolated fixtures throughout. Follow [the repo verification ladder](../AGENTS.md#verification-economy),
@@ -170,9 +258,10 @@ to the affected path. No live changes in this plan.
    worker and local restic. Build Services and detail only. On desktop and
    phone test the connection, change a schedule, follow a manual backup to
    verified readback and match a drill receipt. Changing a label must leave
-   the schedule intact. Deny viewer edits, probes and captures. Reject wrong
-   credentials, a second owner and unknown profiles. Stop the server and
-   restart the worker. Verify the scheduled capture and local heartbeat.
+   the schedule and stable snapshot tag intact. Deny viewer edits, probes
+   and captures. Reject wrong credentials, a second owner and unknown
+   profiles. Stop the server and restart the worker. Verify the scheduled
+   capture and local heartbeat.
    Connect an empty replacement catalog and prove the schedule survives.
    Reconnect the original, lose an acknowledgement and count one result.
 2. **Docker and NAS.** Use the same image with separate state and credentials.
@@ -180,6 +269,11 @@ to the affected path. No live changes in this plan.
    reads on disposable storage. Stop the Docker VM through a due time. NAS must
    capture and verify independently. Test pending disable, duplicate click,
    storage outage, stale alerts and recovery without the server catalog.
+   In a disposable repository, exercise native retention on two services
+   with different schedules. Check a held service, an older tested copy,
+   an untagged point and a failed readback. Prove the intended survivors
+   restore after interruption between forget and prune and again after
+   prune. Keep real maintenance outside this repository.
    No DMZ access decision is needed for this milestone.
 3. **Prove the work coverage and simplify the rest.** Port the two Gitea
    instances, Vaultwarden, Cal.com and Speakr first, then Standard Notes,
@@ -189,8 +283,8 @@ to the affected path. No live changes in this plan.
    Vaultwarden and Audiobookshelf evidence and reconcile all [21 plugins
    and operator controls](025-audit.md) before retiring replaced paths.
    Test the DMZ role in isolation through a Docker outage. Finish Activity
-   and Settings, including retention preview, archived history, email and
-   maintenance status. Verify desktop and phone.
+   and Settings, including read-only retention, archived history, email and
+   stale maintenance reports. Verify desktop and phone.
 
 **Replacement sequence.** Develop on a separate branch against disposable
 state. Leave plugin modules and existing coverage intact during the first
