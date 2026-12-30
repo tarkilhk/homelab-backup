@@ -285,7 +285,8 @@ All notable changes to Homelab Backup are recorded here. This project follows
 - Repaired Pi-hole v6 authentication and current database, Servarr, Jellyfin,
   Invoice Ninja, Vaultwarden, and WordPress backup behavior.
 
-[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.0...v0.5.1
