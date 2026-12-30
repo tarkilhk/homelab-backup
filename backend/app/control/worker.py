@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
+import queue
 import shutil
 import sqlite3
 import ssl
@@ -217,6 +218,12 @@ class LocalWorker:
         self._db_path = self.state_dir / "worker_state.db"
         self._heartbeat_path = self.state_dir / "worker_heartbeat.prom"
         self._scheduler: BackgroundScheduler | None = None
+        self._stop_event = threading.Event()
+        self._sync_thread: threading.Thread | None = None
+        self._request_thread: threading.Thread | None = None
+        self._request_queue: queue.Queue[WorkerPendingRequest | None] = queue.Queue()
+        self._enqueued_ids: set[str] = set()
+        self._enqueued_lock = threading.Lock()
         self._init_state()
 
     @contextmanager
@@ -397,27 +404,77 @@ class LocalWorker:
         return self._heartbeat_path
 
     def start_scheduler(self, *, sync_interval_seconds: float = 2.0) -> BackgroundScheduler:
-        """Start local APScheduler from persisted schedules plus periodic outbound sync."""
+        """Start local APScheduler for cron jobs plus dedicated sync and request threads.
+
+        Keeping heartbeat/sync on its own daemon thread ensures long-running backups
+        never starve heartbeats or flip the worker to offline.
+        """
+        self._stop_event.clear()
         scheduler = BackgroundScheduler(timezone=_TZ)
         self._scheduler = scheduler
         self._reload_scheduler_jobs()
-        scheduler.add_job(
-            self._sync_tick,
-            "interval",
-            seconds=sync_interval_seconds,
-            id="__worker_sync",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            next_run_time=self._clock(),
-        )
         scheduler.start()
+
+        self._request_thread = threading.Thread(
+            target=self._request_loop,
+            name=f"hb-worker-req-{self.worker_id}",
+            daemon=True,
+        )
+        self._request_thread.start()
+
+        self._sync_thread = threading.Thread(
+            target=self._sync_loop,
+            args=(sync_interval_seconds,),
+            name=f"hb-worker-sync-{self.worker_id}",
+            daemon=True,
+        )
+        self._sync_thread.start()
         return scheduler
 
     def stop_scheduler(self) -> None:
+        self._stop_event.set()
+        self._request_queue.put(None)
         if self._scheduler is not None:
             self._scheduler.shutdown(wait=False)
             self._scheduler = None
+        if self._sync_thread is not None:
+            self._sync_thread.join(timeout=3.0)
+            self._sync_thread = None
+        if self._request_thread is not None:
+            self._request_thread.join(timeout=3.0)
+            self._request_thread = None
+        with self._enqueued_lock:
+            self._enqueued_ids.clear()
+
+    def _sync_loop(self, sync_interval_seconds: float) -> None:
+        while not self._stop_event.is_set():
+            self._sync_tick()
+            self._stop_event.wait(sync_interval_seconds)
+
+    def _request_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                req = self._request_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if req is None:
+                break
+            aid = str(req.attempt_id)
+            try:
+                self._run_dispatched_request(req)
+            except Exception:
+                logger.exception("Unhandled error in dispatched worker request %s", aid)
+            finally:
+                with self._enqueued_lock:
+                    self._enqueued_ids.discard(aid)
+
+    def _enqueue_request(self, req: WorkerPendingRequest) -> None:
+        aid = str(req.attempt_id)
+        with self._enqueued_lock:
+            if aid in self._enqueued_ids:
+                return
+            self._enqueued_ids.add(aid)
+        self._request_queue.put(req)
 
     def _reload_scheduler_jobs(self) -> None:
         scheduler = self._scheduler
@@ -451,15 +508,9 @@ class LocalWorker:
         try:
             self.write_heartbeat_file()
             pending = self._sync_round()
-            if pending and self._scheduler is not None:
-                # Dispatch requests on the executor so heartbeats survive long captures.
+            if pending:
                 for req in pending:
-                    self._scheduler.add_job(
-                        self._run_dispatched_request,
-                        args=[req],
-                        id=f"req:{req.attempt_id}",
-                        replace_existing=False,
-                    )
+                    self._enqueue_request(req)
         except Exception:
             logger.debug("Worker sync tick deferred while server unavailable")
 
@@ -964,15 +1015,26 @@ class LocalWorker:
                     "error_code": "storage_refused",
                     "error": msg,
                 }
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Worker backup failed for service %s (attempt %s): %s: %s",
+                    service_id,
+                    aid,
+                    type(exc).__name__,
+                    str(exc)[:300],
+                )
                 finished_iso = format_utc(self._clock())
                 with self._connect() as conn:
+                    # Only classify as publication_uncertain once manifest_digest was persisted
+                    # immediately before store.commit(); pre-upload capture errors are capture_failed.
                     row_now = conn.execute(
-                        "SELECT capture_id FROM local_attempts WHERE attempt_id = ?", (aid,)
+                        "SELECT manifest_digest FROM local_attempts WHERE attempt_id = ?", (aid,)
                     ).fetchone()
-                    has_intent = bool(row_now and row_now["capture_id"])
+                    commit_started = bool(row_now and row_now["manifest_digest"])
                 err_code = (
-                    "publication_uncertain" if (generation_id or has_intent) else "capture_failed"
+                    "publication_uncertain"
+                    if (generation_id or commit_started)
+                    else "capture_failed"
                 )
                 msg = (
                     "Backup upload requires reconciliation before retrying."
@@ -1197,7 +1259,7 @@ class LocalWorker:
                         capture_id=capture_uuid,
                         source_id=local_profile.source.source_id,
                         quota_bytes=EXPORT_MAX_BYTES + 2 * HEADER_LIMIT + RECOVERY_MANUAL_LIMIT,
-                        deadline=time.monotonic() + 1800,
+                        deadline=time.monotonic() + 2400,
                     ) as stage:
                         result = write_backup_file(
                             stage,
