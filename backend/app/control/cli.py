@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import logging
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -29,6 +31,20 @@ from .server import create_server_app
 from .worker import LocalExportProfile, LocalProfile, LocalWorker
 
 _SUBPROCESS_PATH = "/usr/local/bin:/usr/bin:/bin"
+logger = logging.getLogger(__name__)
+_URL_CRED_RE = re.compile(r"(https?://)[^@\s/]+@")
+
+
+def _sanitize_stderr(stderr: bytes | None, secret: str = "") -> str:
+    """Return a single-line redacted stderr summary safe for operator logs (never leaks secrets)."""
+    if not stderr:
+        return "(no stderr)"
+    text = stderr.decode("utf-8", errors="replace")
+    if secret and len(secret) >= 3:
+        text = text.replace(secret, "[REDACTED]")
+    text = _URL_CRED_RE.sub(r"\1[REDACTED]@", text)
+    text = " ".join(text.split())
+    return text[:400] if len(text) > 400 else text
 
 
 def _read_secret_value(secret_file: Path, env_key: str | None = None) -> str:
@@ -188,19 +204,23 @@ def _export_mysql_and_dirs_to_file(
         str(mysql_cfg["user"]),
         str(mysql_cfg["database"]),
     ]
+    secret_val = _read_secret_value(password_file, password_key)
+    env = {"PATH": os.environ.get("PATH", _SUBPROCESS_PATH), "MYSQL_PWD": secret_val}
     with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".mysql-") as work:
         sql_path = Path(work) / "database.sql"
         with sql_path.open("wb") as out_f:
             res = subprocess.run(
                 cmd,
-                env=_mysql_env(password_file, password_key),
+                env=env,
                 stdout=out_f,
                 stderr=subprocess.PIPE,
-                timeout=300,
+                timeout=900,
                 check=False,
             )
         if res.returncode != 0 or sql_path.stat().st_size == 0:
-            raise RuntimeError("MySQL dump failed")
+            detail = _sanitize_stderr(res.stderr, secret_val)
+            logger.warning("mysqldump failed (exit %s): %s", res.returncode, detail)
+            raise RuntimeError(f"MySQL dump failed (exit {res.returncode})")
         with tarfile.open(dest_file, mode="w:gz") as tar:
             tar.add(sql_path, arcname="database.sql", recursive=False)
             _add_directories_to_tar(tar, directories)
@@ -270,19 +290,23 @@ def _export_postgres_and_dirs_to_file(
     ]
     if fmt == "custom":
         cmd.append("--format=custom")
+    secret_val = _read_secret_value(password_file, password_key)
+    env = {"PATH": os.environ.get("PATH", _SUBPROCESS_PATH), "PGPASSWORD": secret_val}
     with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".pg-") as work:
         dump_path = Path(work) / arc_name
         with dump_path.open("wb") as out_f:
             res = subprocess.run(
                 cmd,
-                env=_postgres_env(password_file, password_key),
+                env=env,
                 stdout=out_f,
                 stderr=subprocess.PIPE,
-                timeout=300,
+                timeout=900,
                 check=False,
             )
         if res.returncode != 0 or dump_path.stat().st_size == 0:
-            raise RuntimeError("PostgreSQL dump failed")
+            detail = _sanitize_stderr(res.stderr, secret_val)
+            logger.warning("pg_dump failed (exit %s): %s", res.returncode, detail)
+            raise RuntimeError(f"PostgreSQL dump failed (exit {res.returncode})")
         with tarfile.open(dest_file, mode="w:gz") as tar:
             tar.add(dump_path, arcname=arc_name, recursive=False)
             _add_directories_to_tar(tar, directories)
@@ -669,7 +693,7 @@ def main(argv: list[str] | None = None) -> int:
             cacert=args.cacert,
             credentials_file=args.storage_credentials_file,
             verify_on_init=False,
-            timeout_seconds=600.0,
+            timeout_seconds=1800.0,
         )
         worker = LocalWorker(
             worker_id=args.worker_id,

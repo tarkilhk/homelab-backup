@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import selectors
@@ -26,6 +27,14 @@ _MAX_STDERR_BYTES = 65_536
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _REMOTE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 _TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}$")
+_URL_CRED_RE = re.compile(r"(https?://)[^@\s/]+@")
+logger = logging.getLogger(__name__)
+
+
+def _sanitize_restic_stderr(stderr: bytes) -> str:
+    text = stderr.decode("utf-8", errors="replace")
+    text = _URL_CRED_RE.sub(r"\1[REDACTED]@", text)
+    return " ".join(text.split())[:400]
 
 
 def _validate_tag(tag: str) -> str:
@@ -333,10 +342,15 @@ class Store:
         cmd.extend(["-p", str(self._password_file)])
         cmd.extend(args)
 
+        op_timeout = (
+            min(self._timeout_seconds, DEFAULT_TIMEOUT_SECONDS)
+            if args and args[0] in {"cat", "list", "ls"}
+            else self._timeout_seconds
+        )
         try:
             rc, stdout, stderr = _run_subprocess(
                 cmd,
-                timeout_seconds=self._timeout_seconds,
+                timeout_seconds=op_timeout,
                 max_stdout_bytes=(
                     DEFAULT_MAX_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
                 ),
@@ -346,6 +360,7 @@ class Store:
             )
         except StoreError as exc:
             if self._path is None and "timed out" in str(exc):
+                logger.warning("restic %s timed out after %.1fs", args[0], op_timeout)
                 raise StorageRefusedError(
                     f"restic {args[0]} timed out against remote storage"
                 ) from exc
@@ -354,6 +369,12 @@ class Store:
             err_lower = stderr.strip().lower()
             if stderr.strip() == b"Fatal: wrong password or no key found":
                 raise RepositoryKeyRejected("Repository key rejected")
+            logger.warning(
+                "restic %s failed (exit %s): %s",
+                args[0],
+                rc,
+                _sanitize_restic_stderr(stderr),
+            )
             if self._path is None and any(
                 marker in err_lower
                 for marker in (

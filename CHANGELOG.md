@@ -5,6 +5,15 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-30
+
+### Fixed
+
+- Run worker heartbeat/sync on an independent daemon thread and drain manual backup/probe requests through a dedicated serialized queue thread, preventing APScheduler threadpool starvation and false `worker_offline` alerts during multi-service or >90s captures.
+- Raise `restic backup` / `verify_member_stream` timeouts to `1800s` (keeping `60s` for quick metadata calls) and `mysqldump` / `pg_dump` timeouts to `900s` for large services (Gitea, Paperless, Hindsight, Immich DB).
+- Log sanitized, password-redacted subprocess stderr on `mysqldump`, `pg_dump`, and `restic` failures so Loki immediately exposes root causes without leaking credentials.
+- Classify pre-upload capture failures (`mysqldump`/`pg_dump`/`sqlite`/staging) as `capture_failed` instead of `publication_uncertain`; reserve `publication_uncertain` strictly for failures after `manifest_digest` is persisted immediately before `store.commit()`.
+
 ## [0.5.2] - 2026-12-30
 
 ### Fixed
@@ -259,7 +268,8 @@ All notable changes to Homelab Backup are recorded here. This project follows
 - Repaired Pi-hole v6 authentication and current database, Servarr, Jellyfin,
   Invoice Ninja, Vaultwarden, and WordPress backup behavior.
 
-[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.4...v0.5.0

@@ -644,3 +644,159 @@ def test_readonly_wal_sqlite_and_stale_scratch_cleanup(tmp_path: Path) -> None:
     )
     assert not stale_file.exists()
     assert not stale_dir.exists()
+
+
+def test_dedicated_sync_thread_survives_slow_backup_and_pre_upload_error_is_capture_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify heartbeats never starve during slow captures and mysqldump errors are capture_failed."""
+    import threading
+    import time
+
+    from tests.test_control_m1 import MemoryStore
+
+    # 1. Pre-upload mysqldump failure must report capture_failed (NOT publication_uncertain)
+    #    and log sanitized stderr with password redacted!
+    secret = "UltraSecretDbPass!77"
+    pw_file = tmp_path / "mysql.pw"
+    pw_file.write_text(secret + "\n", encoding="utf-8")
+    svc_fail = uuid4()
+    profiles_json = tmp_path / "fail_profiles.json"
+    profiles_json.write_text(
+        json.dumps(
+            [
+                {
+                    "profile_id": "monica_fail",
+                    "service_id": str(svc_fail),
+                    "source_id": str(uuid4()),
+                    "plugin_name": "monica",
+                    "display_name": "Monica",
+                    "version": "4.1.2",
+                    "scope_summary": "Monica DB",
+                    "mysql": {
+                        "host": "monica-mariadb",
+                        "port": 3306,
+                        "database": "monica",
+                        "user": "monica",
+                        "password_file": str(pw_file),
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded_fail = load_worker_profiles(profiles_json, worker_id="docker")
+
+    def fake_fail_run(
+        cmd: list[str], *args: Any, **kwargs: Any
+    ) -> subprocess.CompletedProcess[Any]:
+        prog = Path(str(cmd[0])).name
+        if prog == "mysql":
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"1\n", stderr=b"")
+        return subprocess.CompletedProcess(
+            cmd,
+            2,
+            stdout=b"",
+            stderr=f"mysqldump: Unknown table COLUMN_STATISTICS using {secret}".encode(),
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_fail_run)
+    worker_fail = LocalWorker(
+        worker_id="docker",
+        state_dir=tmp_path / "fail_state",
+        scratch_dir=tmp_path / "fail_scratch",
+        scratch_marker=uuid4(),
+        store=MemoryStore(),
+        profiles=loaded_fail,
+        server_url=PUBLIC_ORIGIN,
+        token="tok",
+    )
+    with caplog.at_level("WARNING"):
+        res = worker_fail.run_backup(str(svc_fail), trigger="manual")
+    assert res["status"] == "failed"
+    assert res["error_code"] == "capture_failed"
+    assert "Unknown table COLUMN_STATISTICS" in caplog.text
+    assert secret not in caplog.text
+
+    # 2. Dedicated sync/heartbeat thread continues firing while a slow backup holds _scratch_lock.
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    sync_ticks: list[float] = []
+
+    src_dir = tmp_path / "slow_src"
+    src_dir.mkdir()
+    (src_dir / "f.txt").write_text("ok", encoding="utf-8")
+    svc_slow = uuid4()
+    slow_json = tmp_path / "slow_profiles.json"
+    slow_json.write_text(
+        json.dumps(
+            [
+                {
+                    "profile_id": "slow_svc",
+                    "service_id": str(svc_slow),
+                    "source_id": str(uuid4()),
+                    "plugin_name": "hindsight",
+                    "display_name": "Slow Svc",
+                    "version": "1.0.0",
+                    "scope_summary": "Slow backup",
+                    "directories": {"d": str(src_dir)},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded_slow = load_worker_profiles(slow_json, worker_id="docker")
+    orig_export = loaded_slow[0].export_to_file
+    assert isinstance(loaded_slow[0], LocalExportProfile) and orig_export is not None
+
+    def slow_export(dst: Path) -> None:
+        slow_started.set()
+        release_slow.wait(timeout=5.0)
+        orig_export(dst)
+
+    slow_prof = LocalExportProfile(
+        profile=loaded_slow[0].profile,
+        source=loaded_slow[0].source,
+        export_to_file=slow_export,
+        check=lambda: True,
+        recovery_spec=loaded_slow[0].recovery_spec,
+    )
+    worker_slow = LocalWorker(
+        worker_id="docker",
+        state_dir=tmp_path / "slow_state",
+        scratch_dir=tmp_path / "slow_scratch",
+        scratch_marker=uuid4(),
+        store=MemoryStore(),
+        profiles=[slow_prof],
+        server_url=PUBLIC_ORIGIN,
+        token="tok",
+    )
+
+    def fake_sync_round() -> list[Any]:
+        sync_ticks.append(time.monotonic())
+        return []
+
+    monkeypatch.setattr(worker_slow, "_sync_round", fake_sync_round)
+    worker_slow.start_scheduler(sync_interval_seconds=0.05)
+    try:
+        from app.control.schemas import WorkerPendingRequest
+
+        # Enqueue a slow backup request on the dedicated request queue.
+        worker_slow._enqueue_request(
+            WorkerPendingRequest(
+                attempt_id=uuid4(),
+                service_id=svc_slow,
+                profile_id="slow_svc",
+                kind="backup",
+                requested_at=datetime.now(timezone.utc).isoformat(),
+                expires_at=datetime.now(timezone.utc).isoformat(),
+            )
+        )
+        assert slow_started.wait(timeout=3.0)
+        ticks_before = len(sync_ticks)
+        time.sleep(0.25)
+        ticks_during = len(sync_ticks) - ticks_before
+        assert ticks_during >= 2, f"Expected >=2 heartbeats during slow backup, got {ticks_during}"
+    finally:
+        release_slow.set()
+        worker_slow.stop_scheduler()
