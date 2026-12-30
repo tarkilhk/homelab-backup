@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import argparse
-import io
+import fnmatch
 import json
 import os
+import shutil
 import signal
+import sqlite3
 import subprocess
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
+from app.primary.base import ConsistencyMethod
 from app.primary.exporter import Source as ExportSource
 from app.primary.restic import Store
 
 from .catalog import ReceiptMismatchError, ServerCatalog
+from .recovery_manual import CaptureKind, DirectorySpec, RecoverySpec
 from .schemas import ReportedProfile, RestoreReceipt
 from .server import create_server_app
 from .worker import LocalExportProfile, LocalProfile, LocalWorker
@@ -48,6 +54,78 @@ def _read_secret_value(secret_file: Path, env_key: str | None = None) -> str:
     raise ValueError(f"Missing {env_key} in secret file")
 
 
+def _parse_directories(raw_dirs: object) -> tuple[DirectorySpec, ...]:
+    if not raw_dirs:
+        return ()
+    if not isinstance(raw_dirs, dict):
+        raise ValueError("directories profile block must be an object")
+    specs: list[DirectorySpec] = []
+    for raw_label, entry in sorted(raw_dirs.items()):
+        label = str(raw_label)
+        if not label or "/" in label or ".." in label:
+            raise ValueError(f"Invalid directory label: {label!r}")
+        if isinstance(entry, str):
+            specs.append(DirectorySpec(label=label, container_path=str(Path(entry).resolve())))
+        elif isinstance(entry, dict):
+            cpath = str(Path(str(entry["path"])).resolve())
+            hpath = str(entry["host_path"]) if entry.get("host_path") else None
+            raw_excl = entry.get("excludes") or []
+            if not isinstance(raw_excl, list):
+                raise ValueError("directory excludes must be a list")
+            specs.append(
+                DirectorySpec(
+                    label=label,
+                    container_path=cpath,
+                    host_path=hpath,
+                    excludes=tuple(str(x) for x in raw_excl),
+                )
+            )
+        else:
+            raise ValueError(f"Invalid directory entry for {label!r}")
+    return tuple(specs)
+
+
+def _is_excluded(rel_posix: str, excludes: tuple[str, ...]) -> bool:
+    for pattern in excludes:
+        if fnmatch.fnmatch(rel_posix, pattern) or fnmatch.fnmatch(Path(rel_posix).name, pattern):
+            return True
+    return False
+
+
+def _add_directories_to_tar(tar: tarfile.TarFile, directories: tuple[DirectorySpec, ...]) -> None:
+    for d in directories:
+        root_dir = Path(d.container_path)
+        if not root_dir.is_dir():
+            raise RuntimeError(f"Required source directory missing: {d.label}")
+        for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            current_path = Path(current_root)
+            rel_dir = current_path.relative_to(root_dir)
+            kept_dirs: list[str] = []
+            for dn in sorted(dirnames):
+                rel_child = (rel_dir / dn).as_posix().lstrip("./")
+                if not _is_excluded(rel_child, d.excludes) and not _is_excluded(
+                    rel_child + "/", d.excludes
+                ):
+                    kept_dirs.append(dn)
+            dirnames[:] = kept_dirs
+            for fname in sorted(filenames):
+                file_path = current_path / fname
+                if file_path.is_symlink() or not file_path.is_file():
+                    continue
+                rel_file = (rel_dir / fname).as_posix().lstrip("./")
+                if _is_excluded(rel_file, d.excludes):
+                    continue
+                arcname = (Path("files") / d.label / rel_dir / fname).as_posix()
+                tar.add(file_path, arcname=arcname, recursive=False)
+
+
+def _check_directories(directories: tuple[DirectorySpec, ...]) -> bool:
+    return all(Path(d.container_path).is_dir() for d in directories)
+
+
+# ---------------------------------------------------------------------------
+# 1. MySQL / MariaDB (+ optional directories)
+# ---------------------------------------------------------------------------
 def _mysql_env(password_file: Path, password_key: str | None) -> dict[str, str]:
     return {
         "PATH": os.environ.get("PATH", _SUBPROCESS_PATH),
@@ -55,10 +133,11 @@ def _mysql_env(password_file: Path, password_key: str | None) -> dict[str, str]:
     }
 
 
-def _check_mysql_and_dirs(mysql_cfg: dict[str, Any], directories: dict[str, Path]) -> bool:
-    for path in directories.values():
-        if not path.is_dir():
-            return False
+def _check_mysql_and_dirs(
+    mysql_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...]
+) -> bool:
+    if not _check_directories(directories):
+        return False
     password_file = Path(str(mysql_cfg["password_file"])).resolve()
     password_key = str(mysql_cfg["password_key"]) if mysql_cfg.get("password_key") else None
     cmd = [
@@ -87,7 +166,9 @@ def _check_mysql_and_dirs(mysql_cfg: dict[str, Any], directories: dict[str, Path
     return res.returncode == 0 and res.stdout.strip() == b"1"
 
 
-def _export_mysql_and_dirs(mysql_cfg: dict[str, Any], directories: dict[str, Path]) -> bytes:
+def _export_mysql_and_dirs_to_file(
+    mysql_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...], dest_file: Path
+) -> None:
     password_file = Path(str(mysql_cfg["password_file"])).resolve()
     password_key = str(mysql_cfg["password_key"]) if mysql_cfg.get("password_key") else None
     cmd = [
@@ -106,42 +187,167 @@ def _export_mysql_and_dirs(mysql_cfg: dict[str, Any], directories: dict[str, Pat
         str(mysql_cfg["user"]),
         str(mysql_cfg["database"]),
     ]
+    with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".mysql-") as work:
+        sql_path = Path(work) / "database.sql"
+        with sql_path.open("wb") as out_f:
+            res = subprocess.run(
+                cmd,
+                env=_mysql_env(password_file, password_key),
+                stdout=out_f,
+                stderr=subprocess.PIPE,
+                timeout=300,
+                check=False,
+            )
+        if res.returncode != 0 or sql_path.stat().st_size == 0:
+            raise RuntimeError("MySQL dump failed")
+        with tarfile.open(dest_file, mode="w:gz") as tar:
+            tar.add(sql_path, arcname="database.sql", recursive=False)
+            _add_directories_to_tar(tar, directories)
+
+
+# ---------------------------------------------------------------------------
+# 2. PostgreSQL (+ optional directories)
+# ---------------------------------------------------------------------------
+def _postgres_env(password_file: Path, password_key: str | None) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", _SUBPROCESS_PATH),
+        "PGPASSWORD": _read_secret_value(password_file, password_key),
+    }
+
+
+def _check_postgres_and_dirs(
+    pg_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...]
+) -> bool:
+    if not _check_directories(directories):
+        return False
+    password_file = Path(str(pg_cfg["password_file"])).resolve()
+    password_key = str(pg_cfg["password_key"]) if pg_cfg.get("password_key") else None
+    cmd = [
+        "psql",
+        "-h",
+        str(pg_cfg["host"]),
+        "-p",
+        str(int(pg_cfg.get("port", 5432))),
+        "-U",
+        str(pg_cfg["user"]),
+        "-d",
+        str(pg_cfg["database"]),
+        "-tAc",
+        "SELECT 1",
+    ]
     res = subprocess.run(
         cmd,
-        env=_mysql_env(password_file, password_key),
+        env=_postgres_env(password_file, password_key),
         capture_output=True,
-        timeout=180,
+        timeout=15,
         check=False,
     )
-    if res.returncode != 0 or not res.stdout:
-        raise RuntimeError("MySQL dump failed")
-    sql_bytes = res.stdout
-
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        sql_info = tarfile.TarInfo(name="database.sql")
-        sql_info.size = len(sql_bytes)
-        sql_info.mode = 0o600
-        tar.addfile(sql_info, io.BytesIO(sql_bytes))
-
-        for label, root_dir in sorted(directories.items()):
-            if not root_dir.is_dir():
-                raise RuntimeError(f"Required source directory missing: {label}")
-            for current_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
-                dirnames.sort()
-                filenames.sort()
-                current_path = Path(current_root)
-                rel_dir = current_path.relative_to(root_dir)
-                for fname in filenames:
-                    file_path = current_path / fname
-                    if file_path.is_symlink() or not file_path.is_file():
-                        continue
-                    arcname = (Path("files") / label / rel_dir / fname).as_posix()
-                    tar.add(file_path, arcname=arcname, recursive=False)
-    return buf.getvalue()
+    return res.returncode == 0 and res.stdout.strip() == b"1"
 
 
-def load_worker_profiles(profiles_file: Path) -> list[LocalProfile]:
+def _export_postgres_and_dirs_to_file(
+    pg_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...], dest_file: Path
+) -> None:
+    password_file = Path(str(pg_cfg["password_file"])).resolve()
+    password_key = str(pg_cfg["password_key"]) if pg_cfg.get("password_key") else None
+    fmt = str(pg_cfg.get("format", "sql")).lower()
+    if fmt not in {"sql", "custom"}:
+        raise ValueError(f"Unsupported postgres format: {fmt!r}")
+    arc_name = "database.dump" if fmt == "custom" else "database.sql"
+    cmd = [
+        "pg_dump",
+        "--no-owner",
+        "--no-privileges",
+        "-h",
+        str(pg_cfg["host"]),
+        "-p",
+        str(int(pg_cfg.get("port", 5432))),
+        "-U",
+        str(pg_cfg["user"]),
+        "-d",
+        str(pg_cfg["database"]),
+    ]
+    if fmt == "custom":
+        cmd.append("--format=custom")
+    with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".pg-") as work:
+        dump_path = Path(work) / arc_name
+        with dump_path.open("wb") as out_f:
+            res = subprocess.run(
+                cmd,
+                env=_postgres_env(password_file, password_key),
+                stdout=out_f,
+                stderr=subprocess.PIPE,
+                timeout=300,
+                check=False,
+            )
+        if res.returncode != 0 or dump_path.stat().st_size == 0:
+            raise RuntimeError("PostgreSQL dump failed")
+        with tarfile.open(dest_file, mode="w:gz") as tar:
+            tar.add(dump_path, arcname=arc_name, recursive=False)
+            _add_directories_to_tar(tar, directories)
+
+
+# ---------------------------------------------------------------------------
+# 3. SQLite online backup (+ optional directories)
+# ---------------------------------------------------------------------------
+def _check_sqlite_and_dirs(
+    sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...]
+) -> bool:
+    if not _check_directories(directories):
+        return False
+    db_path = Path(str(sqlite_cfg["path"])).resolve()
+    if not db_path.is_file():
+        return False
+    uri = f"file:{quote(str(db_path))}?mode=ro"
+    try:
+        with sqlite3.connect(uri, uri=True, timeout=5.0) as conn:
+            row = conn.execute("PRAGMA quick_check;").fetchone()
+            return bool(row and row[0] == "ok")
+    except sqlite3.Error:
+        return False
+
+
+def _export_sqlite_and_dirs_to_file(
+    sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...], dest_file: Path
+) -> None:
+    db_path = Path(str(sqlite_cfg["path"])).resolve()
+    if not db_path.is_file():
+        raise RuntimeError("SQLite database file missing")
+    uri = f"file:{quote(str(db_path))}?mode=ro"
+    with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".sqlite-") as work:
+        snap_path = Path(work) / "database.sqlite"
+        src = sqlite3.connect(uri, uri=True, timeout=30.0)
+        dst = sqlite3.connect(str(snap_path))
+        try:
+            src.backup(dst)
+            row = dst.execute("PRAGMA integrity_check;").fetchone()
+            if not row or row[0] != "ok":
+                raise RuntimeError("SQLite snapshot failed integrity_check")
+        finally:
+            dst.close()
+            src.close()
+        with tarfile.open(dest_file, mode="w:gz") as tar:
+            tar.add(snap_path, arcname="database.sqlite", recursive=False)
+            _add_directories_to_tar(tar, directories)
+
+
+# ---------------------------------------------------------------------------
+# 4. Directories-only tar.gz (+ pre-exported export_path)
+# ---------------------------------------------------------------------------
+def _export_dirs_to_file(directories: tuple[DirectorySpec, ...], dest_file: Path) -> None:
+    if not directories:
+        raise ValueError("No directories configured")
+    with tarfile.open(dest_file, mode="w:gz") as tar:
+        _add_directories_to_tar(tar, directories)
+
+
+def _export_path_to_file(export_path: Path, dest_file: Path) -> None:
+    if not export_path.is_file() or export_path.stat().st_size <= 0:
+        raise RuntimeError("Export file missing or empty")
+    shutil.copyfile(export_path, dest_file)
+
+
+def load_worker_profiles(profiles_file: Path, *, worker_id: str = "local") -> list[LocalProfile]:
     """Load approved host-local export profiles from a JSON file (no arbitrary commands)."""
     raw = json.loads(profiles_file.read_text(encoding="utf-8"))
     if not isinstance(raw, list):
@@ -165,38 +371,161 @@ def load_worker_profiles(profiles_file: Path) -> list[LocalProfile]:
         )
         barrier_raw = item.get("barrier_dir")
         barrier_dir = Path(barrier_raw).resolve() if barrier_raw else None
+        consistency: ConsistencyMethod = (
+            "writer_barrier" if barrier_dir is not None else "online_dump"
+        )
         source = ExportSource(
             source_id=profile.source_id,
             service=item["plugin_name"],
             version=str(item["version"]),
+            consistency=consistency,
         )
+        directories = _parse_directories(item.get("directories"))
+
         if "mysql" in item:
             mysql_cfg = item["mysql"]
             if not isinstance(mysql_cfg, dict):
                 raise ValueError("mysql profile block must be an object")
-            raw_dirs = item.get("directories") or {}
-            if not isinstance(raw_dirs, dict):
-                raise ValueError("directories profile block must be an object")
-            directories = {str(k): Path(str(v)).resolve() for k, v in raw_dirs.items()}
+            spec = RecoverySpec(
+                capture_kind="mysql",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                db_host=str(mysql_cfg["host"]),
+                db_port=int(mysql_cfg.get("port", 3306)),
+                db_name=str(mysql_cfg["database"]),
+                db_user=str(mysql_cfg["user"]),
+                db_format="sql",
+                directories=directories,
+            )
             loaded.append(
                 LocalExportProfile(
                     profile=profile,
                     source=source,
-                    export_bytes=lambda m=mysql_cfg, d=directories: _export_mysql_and_dirs(m, d),  # type: ignore[misc]
+                    export_to_file=lambda dst, m=mysql_cfg, d=directories: _export_mysql_and_dirs_to_file(m, d, dst),  # type: ignore[misc]
                     check=lambda m=mysql_cfg, d=directories: _check_mysql_and_dirs(m, d),  # type: ignore[misc]
                     barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "postgres" in item:
+            pg_cfg = item["postgres"]
+            if not isinstance(pg_cfg, dict):
+                raise ValueError("postgres profile block must be an object")
+            pg_fmt = str(pg_cfg.get("format", "sql")).lower()
+            spec = RecoverySpec(
+                capture_kind="postgres",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                db_host=str(pg_cfg["host"]),
+                db_port=int(pg_cfg.get("port", 5432)),
+                db_name=str(pg_cfg["database"]),
+                db_user=str(pg_cfg["user"]),
+                db_format=pg_fmt,
+                directories=directories,
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, p=pg_cfg, d=directories: _export_postgres_and_dirs_to_file(p, d, dst),  # type: ignore[misc]
+                    check=lambda p=pg_cfg, d=directories: _check_postgres_and_dirs(p, d),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "sqlite" in item:
+            sq_cfg = item["sqlite"]
+            if not isinstance(sq_cfg, dict):
+                raise ValueError("sqlite profile block must be an object")
+            spec = RecoverySpec(
+                capture_kind="sqlite",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                db_format="sqlite",
+                sqlite_container_path=str(Path(str(sq_cfg["path"])).resolve()),
+                sqlite_host_path=str(sq_cfg["host_path"]) if sq_cfg.get("host_path") else None,
+                directories=directories,
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, s=sq_cfg, d=directories: _export_sqlite_and_dirs_to_file(s, d, dst),  # type: ignore[misc]
+                    check=lambda s=sq_cfg, d=directories: _check_sqlite_and_dirs(s, d),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if directories and "export_path" not in item:
+            spec = RecoverySpec(
+                capture_kind="directories",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                directories=directories,
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, d=directories: _export_dirs_to_file(d, dst),  # type: ignore[misc]
+                    check=lambda d=directories: _check_directories(d),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
                 )
             )
             continue
 
         export_path = Path(item["export_path"]).resolve()
+        capture_kind: CaptureKind = "export_path"
+        spec = RecoverySpec(
+            capture_kind=capture_kind,
+            service_id=str(profile.service_id),
+            profile_id=profile.profile_id,
+            display_name=profile.display_name,
+            worker_id=worker_id,
+            version=source.version,
+            scope_summary=profile.scope_summary,
+            exclusions_summary=profile.exclusions_summary,
+            recovery_note=profile.recovery_note,
+        )
         loaded.append(
             LocalExportProfile(
                 profile=profile,
                 source=source,
-                export_bytes=lambda p=export_path: p.read_bytes(),  # type: ignore[misc]
+                export_to_file=lambda dst, p=export_path: _export_path_to_file(p, dst),  # type: ignore[misc]
                 check=lambda p=export_path: p.is_file(),  # type: ignore[misc]
                 barrier_dir=barrier_dir,
+                recovery_spec=spec,
             )
         )
     return loaded
@@ -261,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "worker":
         token = args.token_file.read_text(encoding="ascii").strip()
-        profiles = load_worker_profiles(args.profiles_file)
+        profiles = load_worker_profiles(args.profiles_file, worker_id=args.worker_id)
         repo: Path | str = (
             args.repository if args.repository.startswith("rest:") else Path(args.repository)
         )

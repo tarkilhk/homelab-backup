@@ -23,7 +23,7 @@ class Contract(BaseModel):
 
     def encode(self) -> bytes:
         return json.dumps(
-            self.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+            self.model_dump(mode="json", exclude_none=True), sort_keys=True, separators=(",", ":")
         ).encode()
 
     @property

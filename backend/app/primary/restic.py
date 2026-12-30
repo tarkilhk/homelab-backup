@@ -529,3 +529,79 @@ class Store:
             no_lock=True,
             max_stdout_bytes=limit,
         )
+
+    def verify_member_stream(
+        self,
+        snapshot_id: str,
+        member: str,
+        *,
+        expected_size: int,
+        expected_sha256: str,
+    ) -> None:
+        """Stream-verify a snapshot member's exact byte length and SHA-256 without buffering in RAM."""
+        snap = _validate_hex64(snapshot_id, "snapshot_id")
+        rel_member = _validate_member(member)
+        abs_member = f"/{rel_member}"
+
+        ls_raw = self._run(["ls", "--json", "--", snap, abs_member], no_lock=True)
+        matched_node: dict[str, object] | None = None
+        for line in ls_raw.decode("utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise StoreError("Invalid restic ls JSON output") from exc
+            if (
+                isinstance(entry, dict)
+                and entry.get("struct_type") == "node"
+                and entry.get("path") == abs_member
+            ):
+                matched_node = entry
+                break
+        if matched_node is None or matched_node.get("type") != "file":
+            raise InvalidMember(f"Snapshot member not found or not a file: {rel_member}")
+        if matched_node.get("size") != expected_size:
+            raise InvalidMember("Snapshot member size mismatch")
+
+        cmd: list[str] = [str(self._binary), "--no-cache", "--no-lock"]
+        if self._cacert is not None:
+            cmd.extend(["--cacert", str(self._cacert)])
+        cmd.extend(["-p", str(self._password_file), "dump", "--", snap, abs_member])
+        env = _scrubbed_env(self._repo_env())
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+        assert proc.stdout is not None and proc.stderr is not None
+        digest = hashlib.sha256()
+        total = 0
+        deadline = time.monotonic() + self._timeout_seconds
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    raise StoreError("restic dump stream timed out")
+                chunk = proc.stdout.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > expected_size:
+                    proc.kill()
+                    raise InvalidMember("Snapshot member exceeded expected size")
+                digest.update(chunk)
+            stderr = proc.stderr.read(65536)
+            rc = proc.wait(timeout=10)
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+        if rc != 0:
+            if stderr.strip() == b"Fatal: wrong password or no key found":
+                raise RepositoryKeyRejected("Repository key rejected")
+            raise StoreError(f"restic dump failed (exit {rc})")
+        if total != expected_size or not hmac.compare_digest(digest.hexdigest(), expected_sha256):
+            raise InvalidMember("Snapshot member checksum mismatch")

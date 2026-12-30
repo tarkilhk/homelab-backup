@@ -305,7 +305,10 @@ def test_milestone3_all_eight_work_services_dmz_outage_archive_and_email(
                 assert res["status"] == "verified", (spec["profile_id"], res)
                 snap_id = str(res["snapshot_id"])
                 digest = str(res["manifest_digest"])
-                assert stores[host].snapshot_tags(snap_id) == [f"service={sid_str}"]
+                assert set(stores[host].snapshot_tags(snap_id)) == {
+                    f"service={sid_str}",
+                    spec["profile_id"],
+                }
                 captured[sid_str] = (host, snap_id, digest)
                 # Confirm cooperative writer resumed with zero lingering alarm!
                 bdir = barriers_by_sid[sid_str]

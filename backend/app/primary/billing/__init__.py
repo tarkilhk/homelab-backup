@@ -66,6 +66,8 @@ def capture(
     dump: Callable[[], bytes],
     roots: Callable[[], tuple[Path, Path]],
     healthy: Callable[[], bool],
+    *,
+    recovery_manual: Callable[[datetime], bytes] | None = None,
 ) -> Iterator[tuple[Path, Manifest]]:
     probe(plan, key, images, storage)
     with staging(
@@ -105,6 +107,8 @@ def capture(
             members=tuple(r.sidecar for r in results),
         )
         stage.write_manifest(manifest.encode())
+        if recovery_manual is not None:
+            stage.write_recovery_manual(recovery_manual(cut))
         stage.check()
         yield stage.root, manifest
         stage.check()

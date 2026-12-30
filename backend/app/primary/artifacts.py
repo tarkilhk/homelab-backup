@@ -142,6 +142,52 @@ def _unlink_owned(parent: int, name: str, identity: Identity) -> None:
         pass
 
 
+def _publish_file(
+    parent: int, name: str, source_file: Path, deadline: float
+) -> tuple[os.stat_result, int, str]:
+    """Stream a local file into the staging directory while computing SHA-256 without RAM spikes."""
+    _before(deadline)
+    temporary = f".{uuid4()}.tmp"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=parent)
+    identity = _identity(os.fstat(fd))
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with source_file.open("rb") as src:
+            while True:
+                _before(deadline)
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("Incomplete scratch write")
+                    view = view[written:]
+                    total += written
+        if total <= 0:
+            raise ValueError("Expected nonempty file")
+        os.fsync(fd)
+        _before(deadline)
+        if _identity(_named(parent, temporary)) != identity:
+            raise OSError("Scratch temporary file changed")
+        os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=parent, follow_symlinks=True)
+        _unlink_owned(parent, temporary, identity)
+        os.fsync(parent)
+        published = _named(parent, name)
+        if _identity(published) != identity:
+            raise OSError("Scratch publication changed")
+        return published, total, digest.hexdigest()
+    except BaseException:
+        _unlink_owned(parent, name, identity)
+        raise
+    finally:
+        os.close(fd)
+        _unlink_owned(parent, temporary, identity)
+
+
 def _publish(parent: int, name: str, data: bytes, deadline: float) -> os.stat_result:
     """Link the fsynced descriptor without replacing a preexisting destination."""
     _before(deadline)
@@ -253,6 +299,82 @@ class Stage:
 
     def write_manifest(self, data: bytes) -> None:
         self._put({"manifest.json": data})
+
+    def write_recovery_manual(self, data: bytes) -> None:
+        self._put({"RECOVERY.txt": data})
+
+    def _put_file(
+        self,
+        member_path: str,
+        source_file: Path,
+        *,
+        cut_time: datetime,
+        consistency_method: ConsistencyMethod,
+    ) -> PluginResult:
+        self.check()
+        file_size = source_file.stat().st_size
+        if file_size <= 0:
+            raise ValueError("Expected nonempty file")
+        if file_size > self.quota_bytes - self._used:
+            raise ValueError("Scratch quota exceeded")
+        with ExitStack() as stack, ExitStack() as rollback:
+            parent = _parent(stack, self._fd, member_path, create=True)
+            name = Path(member_path).name
+            info, size_bytes, sha256_hex = _publish_file(parent, name, source_file, self.deadline)
+            rollback.callback(_unlink_owned, parent, name, _identity(info))
+            self._published[member_path] = info
+            rollback.callback(self._published.pop, member_path)
+            _verify_file(parent, name, size_bytes, sha256_hex)
+
+            sidecar = Sidecar(
+                capture_id=self.capture_id,
+                source_id=self.source_id,
+                member_path=member_path,
+                size_bytes=size_bytes,
+                sha256=sha256_hex,
+            )
+            metadata = sidecar.model_dump_json().encode()
+            if size_bytes + len(metadata) > self.quota_bytes - self._used:
+                raise ValueError("Scratch quota exceeded")
+            meta_parent = _parent(stack, self._fd, sidecar.metadata_path, create=True)
+            meta_name = Path(sidecar.metadata_path).name
+            meta_info = _publish(meta_parent, meta_name, metadata, self.deadline)
+            rollback.callback(_unlink_owned, meta_parent, meta_name, _identity(meta_info))
+            self._published[sidecar.metadata_path] = meta_info
+            rollback.callback(self._published.pop, sidecar.metadata_path)
+            _verify_bytes(meta_parent, meta_name, metadata)
+
+            result = PluginResult(
+                artifact_path=self.root / member_path,
+                cut_time=cut_time,
+                consistency_method=consistency_method,
+                sidecar=sidecar,
+            )
+            cut = (cut_time, consistency_method)
+            if self._cut is not None and self._cut != cut:
+                raise ValueError("Components must share one consistent cut")
+            self.check()
+            rollback.pop_all()
+        self._used += size_bytes + len(metadata)
+        self._cut = cut
+        return result
+
+
+def write_backup_file(
+    stage: Stage,
+    member_path: str,
+    source_file: Path,
+    *,
+    cut_time: datetime,
+    consistency_method: ConsistencyMethod,
+) -> PluginResult:
+    """Stream one local file into staging and emit its canonical JSON sidecar."""
+    return stage._put_file(
+        member_path,
+        source_file,
+        cut_time=cut_time,
+        consistency_method=consistency_method,
+    )
 
 
 def write_backup_bytes(

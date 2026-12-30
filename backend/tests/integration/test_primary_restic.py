@@ -99,7 +99,10 @@ def test_reconcile_full_size_encrypted_cut(tmp_path: Path, monkeypatch: pytest.M
 
     snap_id = str(res2["snapshot_id"])
     digest = str(res2["manifest_digest"])
-    assert store.snapshot_tags(snap_id) == [f"service={BILLING_SERVICE_ID}"]
+    assert set(store.snapshot_tags(snap_id)) == {
+        f"service={BILLING_SERVICE_ID}",
+        "invoiceninja_billing",
+    }
 
     extracted = tmp_path / "extracted"
     restore(Store(repo, password, store.repository_id, binary), snap_id, digest, app_key, extracted)
