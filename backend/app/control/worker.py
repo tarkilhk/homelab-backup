@@ -261,7 +261,9 @@ class LocalWorker:
                 os.close(fd)
         # Reclaim any crashed streaming temp files/directories left under scratch_dir.
         for entry in self.scratch_dir.iterdir():
-            if entry.name.startswith((".stream-", ".mysql-", ".pg-", ".sqlite-")):
+            if entry.name.startswith(
+                (".stream-", ".mysql-", ".pg-", ".sqlite-", ".zipdb-", ".termix-")
+            ):
                 try:
                     if entry.is_dir():
                         shutil.rmtree(entry, ignore_errors=True)

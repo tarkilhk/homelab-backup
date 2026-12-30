@@ -5,6 +5,23 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-30
+
+### Added
+
+- **Native backup API & encrypted-DB worker adapters** (`app/control/native_api.py`):
+  - `servarr` (Radarr, Sonarr, Lidarr, Prowlarr, Readarr): triggers official `POST {api_prefix}/command {"name":"Backup"}`, downloads/reads the resulting consistent `.zip` (reading `<ApiKey>` directly from `config.xml` or `api_key_file`), verifies `zipfile.testzip()` + `config.xml` + SQLite `PRAGMA integrity_check` on every `*.db`, and cleans up temporary manual backups.
+  - `bazarr`: triggers `POST /api/system/backups` (reading `auth.apikey` from `config.yaml` or `api_key_file`), verifies `zipfile.testzip()` + `config.yaml` + `bazarr.db` `PRAGMA integrity_check`, and cleans up temporary manual backups.
+  - `jellyfin`: triggers `POST /Backup/Create` (Jellyfin 10.11+ Backup API), verifies `manifest.json` + `database/*.db` `PRAGMA integrity_check` without requiring write access to `:ro` mounts.
+  - `pihole`: authenticates via Pi-hole v6 `POST /api/auth`, streams `GET /api/teleporter`, always logs out via `DELETE /api/auth`, and verifies `etc/pihole/pihole.toml` + `gravity.db` `PRAGMA integrity_check`.
+  - `termix`: stability-copies `.env` + `db.sqlite.encrypted` (+ optional `.opk/config.yml`), verifies Termix v2 AES-256-GCM envelope authentication + decrypted SQLite `PRAGMA integrity_check` in scratch (deleting decrypted temp file immediately), and archives the verified encrypted state.
+- **SQLite auto-exclude & multi-DB support** (`app/control/cli.py`):
+  - Uses `pysqlite3` (SQLite 3.51) when available so modern SQLite databases verify cleanly.
+  - Automatically skips live SQLite DBs and their `-wal`/`-shm`/`-journal` siblings from accompanying `directories` archives so no torn DB copies are ever archived alongside `database.sqlite`.
+  - Supports multi-DB `sqlite.databases` maps (`databases/<label>.sqlite`) alongside single-DB `sqlite.path`.
+- **Tailored `RECOVERY.txt` manuals** for `servarr`, `bazarr`, `jellyfin`, `pihole`, `termix`, and multi-DB `sqlite`, verified by executable command tests in `tests/test_native_api.py`.
+- Reclaim abandoned `.zipdb-*` and `.termix-*` scratch directories on worker startup.
+
 ## [0.5.3] - 2026-12-30
 
 ### Fixed
