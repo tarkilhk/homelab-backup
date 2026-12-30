@@ -7,8 +7,9 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,11 +22,19 @@ import httpx
 from apscheduler.schedulers.background import BackgroundScheduler  # type: ignore[import-untyped]
 from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped]
 
-from app.primary.artifacts import cleanup_abandoned
+from app.primary.artifacts import (
+    cleanup_abandoned,
+    staging,
+    validate_backup_artifact,
+    write_backup_bytes,
+)
+from app.primary.barrier import writer_barrier
 from app.primary.billing import IMAGES, capture, lab_plan
-from app.primary.manifest import Manifest, find_capture
-from app.primary.reader import inspect_snapshot, verify_members
-from app.primary.restic import Store
+from app.primary.exporter import HEADER_LIMIT, MEMBER, Export
+from app.primary.exporter import Source as ExportSource
+from app.primary.manifest import MAX_BYTES, Manifest, find_capture
+from app.primary.reader import inspect_snapshot, read_export, verify_members
+from app.primary.restic import StorageRefusedError, Store
 from app.primary.worker import BillingSource
 
 from .schemas import (
@@ -110,11 +119,27 @@ class SnapshotStore(Protocol):
 
 @dataclass(frozen=True)
 class LocalBillingProfile:
-    """Approved local source profile bound on this host."""
+    """Approved local Invoice Ninja composite source bound on this host."""
 
     profile: ReportedProfile
     source: BillingSource
     app_key: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class LocalExportProfile:
+    """Approved local work-service export source bound on this host."""
+
+    profile: ReportedProfile
+    source: ExportSource
+    export_bytes: Callable[[], bytes]
+    check: Callable[[], bool]
+    barrier_dir: Path | None = None
+    barrier_pause_seconds: float = 5.0
+    barrier_ready_seconds: float = 2.0
+
+
+LocalProfile = LocalBillingProfile | LocalExportProfile
 
 
 class LocalWorker:
@@ -128,7 +153,7 @@ class LocalWorker:
         scratch_dir: Path,
         scratch_marker: UUID,
         store: SnapshotStore,
-        profiles: list[LocalBillingProfile],
+        profiles: list[LocalProfile],
         server_url: str,
         token: str,
         http_client: httpx.Client | None = None,
@@ -607,11 +632,20 @@ class LocalWorker:
                 return {"attempt_id": aid, "status": "duplicate"}
         try:
             self.store.check_identity()
-            if local_profile.source.check() is not True:
+            ok = (
+                local_profile.source.check()
+                if isinstance(local_profile, LocalBillingProfile)
+                else local_profile.check()
+            )
+            if ok is not True:
                 raise RuntimeError("Source health check returned false")
             status = "verified"
             error_code = None
             message = "Connection and storage checks passed."
+        except StorageRefusedError:
+            status = "failed"
+            error_code = "storage_refused"
+            message = "Storage refused the request on this worker."
         except Exception:
             status = "failed"
             error_code = "probe_failed"
@@ -667,7 +701,7 @@ class LocalWorker:
 
     def _run_backup_locked(
         self,
-        local_profile: LocalBillingProfile,
+        local_profile: LocalProfile,
         service_id: str,
         *,
         trigger: str,
@@ -709,76 +743,50 @@ class LocalWorker:
                     (service_id, aid),
                 ).fetchone()
 
-            plan = lab_plan(local_profile.app_key)
             stable_tag = f"service={service_id}"
             generation_id: str | None = None
 
             try:
                 self.store.check_identity()
-                recovered: tuple[str, Manifest] | None = None
-                if pending_row is not None and pending_row["status"] != "verified":
-                    recovered = self._reconcile_pending(pending_row, local_profile.app_key)
-                    with self._connect(write=True) as conn:
-                        if recovered is not None:
-                            conn.execute(
-                                "UPDATE local_attempts SET reconciled = 1, snapshot_id = ? WHERE attempt_id = ?",
-                                (recovered[0], pending_row["attempt_id"]),
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE local_attempts SET reconciled = 1 WHERE attempt_id = ?",
-                                (pending_row["attempt_id"],),
-                            )
-
-                if recovered is not None:
-                    snapshot_id, manifest = recovered
-                    message = "Reconciled and verified prior backup snapshot."
+                if isinstance(local_profile, LocalBillingProfile):
+                    (
+                        snapshot_id,
+                        manifest_digest,
+                        capture_uuid_str,
+                        cut_dt,
+                        bytes_total,
+                        source_version,
+                        message,
+                    ) = self._execute_billing_backup(
+                        local_profile,
+                        aid=aid,
+                        pending_row=pending_row,
+                        stable_tag=stable_tag,
+                        lease_fd=lease_fh.fileno(),
+                        record_generation=lambda gid, dig: self._record_intent(aid, gid, dig),
+                    )
+                    generation_id = capture_uuid_str
                 else:
-                    capture_uuid = uuid4()
-                    with capture(
-                        plan,
-                        self.scratch_dir,
-                        self.scratch_marker,
-                        capture_uuid,
-                        local_profile.app_key,
-                        IMAGES,
-                        "local",
-                        local_profile.source.drain,
-                        local_profile.source.dump,
-                        local_profile.source.files,
-                        local_profile.source.check,
-                    ) as (stage_root, manifest):
-                        generation_id = str(manifest.capture_id)
-                        with self._connect(write=True) as conn:
-                            conn.execute(
-                                """
-                                UPDATE local_attempts
-                                SET capture_id = ?, manifest_digest = ?, repository_id = ?, acked = 0
-                                WHERE attempt_id = ?
-                                """,
-                                (
-                                    generation_id,
-                                    manifest.digest,
-                                    self.store.repository_id,
-                                    aid,
-                                ),
-                            )
-                        self.store.check_identity()
-                        snapshot_id = self.store.commit(
-                            stage_root,
-                            lease_fd=lease_fh.fileno(),
-                            tags=(stable_tag,),
-                        )
-                        read = lambda name, limit: self.store.read(snapshot_id, name, limit)
-                        if inspect_snapshot(plan, read) != manifest:
-                            raise ValueError("Readback manifest mismatch")
-                        verify_members(manifest, read)
-                    message = "Verified by worker readback."
+                    (
+                        snapshot_id,
+                        manifest_digest,
+                        capture_uuid_str,
+                        cut_dt,
+                        bytes_total,
+                        source_version,
+                        message,
+                    ) = self._execute_export_backup(
+                        local_profile,
+                        aid=aid,
+                        pending_row=pending_row,
+                        stable_tag=stable_tag,
+                        lease_fd=lease_fh.fileno(),
+                        record_generation=lambda gid, dig: self._record_intent(aid, gid, dig),
+                    )
+                    generation_id = capture_uuid_str
 
                 self.store.check_identity()
                 finished_iso = format_utc(self._clock())
-                bytes_total = sum(m.size_bytes for m in manifest.members)
-                source_version = f"billing-v1:{IMAGES[0][:12]}"
                 with self._connect(write=True) as conn:
                     conn.execute(
                         """
@@ -799,14 +807,14 @@ class LocalWorker:
                         WHERE attempt_id = ?
                         """,
                         (
-                            format_utc(manifest.cut_time),
+                            format_utc(cut_dt),
                             finished_iso,
                             finished_iso,
                             source_version,
                             self.store.repository_id,
                             snapshot_id,
-                            manifest.digest,
-                            str(manifest.capture_id),
+                            manifest_digest,
+                            capture_uuid_str,
                             bytes_total,
                             message,
                             aid,
@@ -818,15 +826,46 @@ class LocalWorker:
                     "attempt_id": aid,
                     "status": "verified",
                     "snapshot_id": snapshot_id,
-                    "manifest_digest": manifest.digest,
+                    "manifest_digest": manifest_digest,
                     "repository_id": self.store.repository_id,
+                }
+            except StorageRefusedError:
+                finished_iso = format_utc(self._clock())
+                msg = "Storage refused the last upload. Check storage access, then retry."
+                with self._connect(write=True) as conn:
+                    conn.execute(
+                        """
+                        UPDATE local_attempts
+                        SET status = 'failed',
+                            finished_at = ?,
+                            error_code = 'storage_refused',
+                            message = ?,
+                            acked = 0
+                        WHERE attempt_id = ?
+                        """,
+                        (finished_iso, msg, aid),
+                    )
+                self.write_heartbeat_file()
+                return {
+                    "started": True,
+                    "attempt_id": aid,
+                    "status": "failed",
+                    "error_code": "storage_refused",
+                    "error": msg,
                 }
             except Exception:
                 finished_iso = format_utc(self._clock())
-                err_code = "publication_uncertain" if generation_id else "capture_failed"
+                with self._connect() as conn:
+                    row_now = conn.execute(
+                        "SELECT capture_id FROM local_attempts WHERE attempt_id = ?", (aid,)
+                    ).fetchone()
+                    has_intent = bool(row_now and row_now["capture_id"])
+                err_code = (
+                    "publication_uncertain" if (generation_id or has_intent) else "capture_failed"
+                )
                 msg = (
                     "Backup upload requires reconciliation before retrying."
-                    if generation_id
+                    if err_code == "publication_uncertain"
                     else "Backup capture or verification failed on this worker."
                 )
                 with self._connect(write=True) as conn:
@@ -847,8 +886,206 @@ class LocalWorker:
                     "started": True,
                     "attempt_id": aid,
                     "status": "failed",
+                    "error_code": err_code,
                     "error": msg,
                 }
+
+    def _record_intent(self, attempt_id: str, generation_id: str, digest: str) -> None:
+        with self._connect(write=True) as conn:
+            conn.execute(
+                """
+                UPDATE local_attempts
+                SET capture_id = ?, manifest_digest = ?, repository_id = ?, acked = 0
+                WHERE attempt_id = ?
+                """,
+                (generation_id, digest, self.store.repository_id, attempt_id),
+            )
+
+    def _finalize_pending(self, pending_id: str, snapshot_id: str | None) -> None:
+        with self._connect(write=True) as conn:
+            if snapshot_id is not None:
+                conn.execute(
+                    "UPDATE local_attempts SET reconciled = 1, snapshot_id = ? WHERE attempt_id = ?",
+                    (snapshot_id, pending_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE local_attempts SET reconciled = 1 WHERE attempt_id = ?",
+                    (pending_id,),
+                )
+
+    def _execute_billing_backup(
+        self,
+        local_profile: LocalBillingProfile,
+        *,
+        aid: str,
+        pending_row: sqlite3.Row | None,
+        stable_tag: str,
+        lease_fd: int,
+        record_generation: Callable[[str, str], None],
+    ) -> tuple[str, str, str, datetime, int, str, str]:
+        plan = lab_plan(local_profile.app_key)
+        recovered: tuple[str, Manifest] | None = None
+        if pending_row is not None and pending_row["status"] != "verified":
+            recovered = self._reconcile_pending(pending_row, local_profile.app_key)
+            self._finalize_pending(
+                str(pending_row["attempt_id"]), recovered[0] if recovered else None
+            )
+
+        if recovered is not None:
+            snapshot_id, manifest = recovered
+            message = "Reconciled and verified prior backup snapshot."
+        else:
+            capture_uuid = uuid4()
+            with capture(
+                plan,
+                self.scratch_dir,
+                self.scratch_marker,
+                capture_uuid,
+                local_profile.app_key,
+                IMAGES,
+                "local",
+                local_profile.source.drain,
+                local_profile.source.dump,
+                local_profile.source.files,
+                local_profile.source.check,
+            ) as (stage_root, manifest):
+                record_generation(str(manifest.capture_id), manifest.digest)
+                self.store.check_identity()
+                snapshot_id = self.store.commit(
+                    stage_root,
+                    lease_fd=lease_fd,
+                    tags=(stable_tag,),
+                )
+                read = lambda name, limit: self.store.read(snapshot_id, name, limit)
+                if inspect_snapshot(plan, read) != manifest:
+                    raise ValueError("Readback manifest mismatch")
+                verify_members(manifest, read)
+            message = "Verified by worker readback."
+
+        bytes_total = sum(m.size_bytes for m in manifest.members)
+        source_version = f"billing-v1:{IMAGES[0][:12]}"
+        return (
+            snapshot_id,
+            manifest.digest,
+            str(manifest.capture_id),
+            manifest.cut_time,
+            bytes_total,
+            source_version,
+            message,
+        )
+
+    def _execute_export_backup(
+        self,
+        local_profile: LocalExportProfile,
+        *,
+        aid: str,
+        pending_row: sqlite3.Row | None,
+        stable_tag: str,
+        lease_fd: int,
+        record_generation: Callable[[str, str], None],
+    ) -> tuple[str, str, str, datetime, int, str, str]:
+        recovered: tuple[str, Export] | None = None
+        if pending_row is not None and pending_row["status"] != "verified":
+            recovered = self._reconcile_pending_export(pending_row, local_profile.source)
+            self._finalize_pending(
+                str(pending_row["attempt_id"]), recovered[0] if recovered else None
+            )
+
+        if recovered is not None:
+            snapshot_id, export_manifest = recovered
+            message = "Reconciled and verified prior backup snapshot."
+        else:
+            if local_profile.check() is not True:
+                raise RuntimeError("Source health check failed")
+            capture_uuid = uuid4()
+            if (local_profile.barrier_dir is None) != (
+                local_profile.source.method == "online_dump"
+            ):
+                raise ValueError("Source writer barrier configuration mismatch")
+            barrier_ctx = (
+                writer_barrier(
+                    local_profile.barrier_dir,
+                    pause_seconds=local_profile.barrier_pause_seconds,
+                    ready_seconds=local_profile.barrier_ready_seconds,
+                )
+                if local_profile.barrier_dir is not None
+                else nullcontext()
+            )
+            with barrier_ctx:
+                cut = datetime.now(timezone.utc)
+                data = local_profile.export_bytes()
+            header = Export.header(local_profile.source, capture_uuid, cut, data)
+            export_manifest = Export.decode(header, local_profile.source)
+            export_manifest.verify(data)
+            with staging(
+                self.scratch_dir,
+                scratch_id=self.scratch_marker,
+                capture_id=capture_uuid,
+                source_id=local_profile.source.source_id,
+                quota_bytes=MAX_BYTES + 2 * HEADER_LIMIT,
+                deadline=time.monotonic() + 300,
+            ) as stage:
+                result = write_backup_bytes(
+                    stage,
+                    MEMBER,
+                    data,
+                    cut_time=export_manifest.cut_time,
+                    consistency_method=export_manifest.consistency,
+                )
+                if result.sidecar != export_manifest.sidecar():
+                    raise ValueError("Export sidecar mismatch")
+                validate_backup_artifact(stage.root, result.sidecar)
+                stage.write_manifest(header)
+                stage.check()
+                record_generation(str(capture_uuid), export_manifest.digest)
+                self.store.check_identity()
+                snapshot_id = self.store.commit(
+                    stage.root,
+                    lease_fd=lease_fd,
+                    tags=(stable_tag,),
+                )
+                stage.check()
+            # Verify full encrypted readback from repository before reporting success.
+            read_export(
+                self.store,  # type: ignore[arg-type]
+                local_profile.source,
+                snapshot_id,
+                export_manifest.digest,
+            )
+            message = "Verified by worker readback."
+
+        source_version = f"{local_profile.source.service}:{local_profile.source.version}"
+        return (
+            snapshot_id,
+            export_manifest.digest,
+            str(export_manifest.capture_id),
+            export_manifest.cut_time,
+            export_manifest.size_bytes,
+            source_version,
+            message,
+        )
+
+    def _reconcile_pending_export(
+        self, pending_row: sqlite3.Row, source: ExportSource
+    ) -> tuple[str, Export] | None:
+        if pending_row["repository_id"] != self.store.repository_id:
+            raise ValueError("Repository changed")
+        cap_id = pending_row["capture_id"]
+        digest = pending_row["manifest_digest"]
+        if cap_id and (self.scratch_dir / str(UUID(cap_id))).exists():
+            cleanup_abandoned(
+                self.scratch_dir, scratch_id=self.scratch_marker, capture_id=UUID(cap_id)
+            )
+        if not cap_id or not digest:
+            return None
+        found = find_capture(self.store, cap_id, digest)  # type: ignore[arg-type]
+        if not found:
+            return None
+        sid, raw = found
+        export_manifest = Export.decode(raw, source)
+        read_export(self.store, source, sid, export_manifest.digest)  # type: ignore[arg-type]
+        return sid, export_manifest
 
     def _reconcile_pending(
         self, pending_row: sqlite3.Row, app_key: bytes

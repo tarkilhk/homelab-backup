@@ -14,6 +14,7 @@ import tempfile
 import time
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 PINNED_RESTIC_VERSION = "0.16.4"
 PINNED_RESTIC_SHA256 = "9b3220dcd4b60ed28e65f4c82641a4411835f4edb8071646aa06b931f3ff092e"
@@ -39,6 +40,10 @@ class StoreError(RuntimeError):
 
 class RepositoryKeyRejected(StoreError):
     """The pinned reader found no key matching the supplied credential."""
+
+
+class StorageRefusedError(StoreError):
+    """The remote append-only storage refused or could not accept the request."""
 
 
 class InvalidMember(StoreError):
@@ -83,8 +88,11 @@ def _validate_password_file(password_file: Path) -> Path:
     return resolved
 
 
-def _scrubbed_env() -> dict[str, str]:
-    return {"LC_ALL": "C", "TMPDIR": tempfile.gettempdir()}
+def _scrubbed_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {"LC_ALL": "C", "TMPDIR": tempfile.gettempdir()}
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -105,6 +113,7 @@ def _run_subprocess(
     max_stderr_bytes: int = _MAX_STDERR_BYTES,
     cwd: Path | None = None,
     lease_fd: int | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
     deadline = time.monotonic() + timeout_seconds
     try:
@@ -114,7 +123,7 @@ def _run_subprocess(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=str(cwd) if cwd is not None else None,
-            env=_scrubbed_env(),
+            env=_scrubbed_env(extra_env),
             start_new_session=True,
             # A surviving publisher keeps the job locked even if its owner is killed.
             pass_fds=() if lease_fd is None else (lease_fd,),
@@ -215,15 +224,92 @@ def _local(path: Path) -> Path:
     return path.resolve()
 
 
-class Store:
-    """Only local pilot operations. No prune, forget or remote credentials."""
+def _validate_rest_url(url: str) -> tuple[str, str]:
+    """Validate an HTTPS restic REST URL without embedded credentials."""
+    if not isinstance(url, str) or not url.startswith("rest:https://"):
+        raise StoreError("Remote repository must use rest:https://")
+    inner = url.removeprefix("rest:")
+    parsed = urlsplit(inner)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise StoreError("Invalid HTTPS rest repository URL")
+    return parsed.netloc, parsed.path or "/"
 
-    def __init__(self, path: Path, password_file: Path, repository_id: str, binary: Path) -> None:
+
+def _read_rest_credentials(credentials_file: Path) -> tuple[str, str]:
+    resolved = credentials_file.resolve()
+    if not resolved.is_file():
+        raise StoreError("Storage credentials file is missing")
+    try:
+        raw = resolved.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise StoreError("Storage credentials file could not be read") from exc
+    user, sep, password = raw.partition(":")
+    if not sep or not user or not password or any(ch in user for ch in " \r\n@"):
+        raise StoreError("Invalid storage credentials format")
+    return user, password
+
+
+def _validate_cacert(cacert: Path) -> Path:
+    resolved = cacert.resolve()
+    if not resolved.is_file():
+        raise StoreError("Trusted CA certificate file is missing")
+    return resolved
+
+
+class Store:
+    """Append-only and read-only restic adapter (local path or verified HTTPS REST)."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        password_file: Path,
+        repository_id: str,
+        binary: Path,
+        *,
+        cacert: Path | None = None,
+        credentials_file: Path | None = None,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
         self._binary = _verify_binary(binary)
         self._password_file = _validate_password_file(password_file)
-        self._path = _local(path)
+        self._timeout_seconds = timeout_seconds
+        self._cacert: Path | None = None
+        self._credentials_file: Path | None = None
+        if isinstance(path, str) and path.startswith("rest:"):
+            self._rest_netloc, self._rest_path = _validate_rest_url(path)
+            self._path: Path | None = None
+            if cacert is None:
+                raise StoreError("HTTPS REST repository requires a trusted CA bundle")
+            self._cacert = _validate_cacert(cacert)
+            if credentials_file is not None:
+                _read_rest_credentials(credentials_file)
+                self._credentials_file = credentials_file.resolve()
+        else:
+            if not isinstance(path, Path):
+                raise StoreError("Local repository path must be a Path")
+            self._path = _local(path)
+            self._rest_netloc = ""
+            self._rest_path = ""
         self.repository_id = _validate_hex64(repository_id, "repository_id")
         self.check_identity()
+
+    def _repo_env(self) -> dict[str, str]:
+        if self._path is not None:
+            return {"RESTIC_REPOSITORY": f"local:{self._path}"}
+        if self._credentials_file is not None:
+            user, password = _read_rest_credentials(self._credentials_file)
+            auth = f"{quote(user, safe='')}:{quote(password, safe='')}@"
+        else:
+            auth = ""
+        # Pass repository URL (and any Basic auth) via scrubbed env, never CLI argv.
+        return {"RESTIC_REPOSITORY": f"rest:https://{auth}{self._rest_netloc}{self._rest_path}"}
 
     def _run(
         self,
@@ -240,22 +326,48 @@ class Store:
             cmd.append("-q")
         if no_lock:
             cmd.append("--no-lock")
-        cmd.extend(["-r", f"local:{self._path}"])
+        if self._cacert is not None:
+            cmd.extend(["--cacert", str(self._cacert)])
         cmd.extend(["-p", str(self._password_file)])
         cmd.extend(args)
 
-        rc, stdout, stderr = _run_subprocess(
-            cmd,
-            timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
-            max_stdout_bytes=(
-                DEFAULT_MAX_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
-            ),
-            cwd=cwd,
-            lease_fd=lease_fd,
-        )
+        try:
+            rc, stdout, stderr = _run_subprocess(
+                cmd,
+                timeout_seconds=self._timeout_seconds,
+                max_stdout_bytes=(
+                    DEFAULT_MAX_OUTPUT_BYTES if max_stdout_bytes is None else max_stdout_bytes
+                ),
+                cwd=cwd,
+                lease_fd=lease_fd,
+                extra_env=self._repo_env(),
+            )
+        except StoreError as exc:
+            if self._path is None and "timed out" in str(exc):
+                raise StorageRefusedError(
+                    f"restic {args[0]} timed out against remote storage"
+                ) from exc
+            raise
         if rc != 0:
+            err_lower = stderr.strip().lower()
             if stderr.strip() == b"Fatal: wrong password or no key found":
                 raise RepositoryKeyRejected("Repository key rejected")
+            if self._path is None and any(
+                marker in err_lower
+                for marker in (
+                    b"401",
+                    b"403",
+                    b"413",
+                    b"503",
+                    b"507",
+                    b"forbidden",
+                    b"unauthorized",
+                    b"connection refused",
+                    b"server response unexpected",
+                    b"i/o timeout",
+                )
+            ):
+                raise StorageRefusedError(f"restic {args[0]} refused by remote storage")
             raise StoreError(f"restic {args[0]} failed (exit {rc})")
         return stdout
 
@@ -282,28 +394,56 @@ class Store:
         ]
 
     @classmethod
-    def initialize(cls, path: Path, password_file: Path, binary: Path) -> Store:
-        repo = _local(path)
-        repo.mkdir(mode=0o700)
+    def initialize(
+        cls,
+        path: Path | str,
+        password_file: Path,
+        binary: Path,
+        *,
+        cacert: Path | None = None,
+        credentials_file: Path | None = None,
+    ) -> Store:
+        verified_bin = _verify_binary(binary)
+        validated_pw = _validate_password_file(password_file)
+        cmd = [str(verified_bin), "--no-cache", "-q"]
+        extra_env: dict[str, str]
+        if isinstance(path, str) and path.startswith("rest:"):
+            netloc, repo_path = _validate_rest_url(path)
+            if cacert is None:
+                raise StoreError("HTTPS REST repository requires a trusted CA bundle")
+            ca_path = _validate_cacert(cacert)
+            cmd.extend(["--cacert", str(ca_path)])
+            if credentials_file is not None:
+                user, password = _read_rest_credentials(credentials_file)
+                auth = f"{quote(user, safe='')}:{quote(password, safe='')}@"
+            else:
+                auth = ""
+            extra_env = {"RESTIC_REPOSITORY": f"rest:https://{auth}{netloc}{repo_path}"}
+        else:
+            if not isinstance(path, Path):
+                raise StoreError("Local repository path must be a Path")
+            repo = _local(path)
+            repo.mkdir(mode=0o700)
+            extra_env = {"RESTIC_REPOSITORY": f"local:{repo}"}
+
+        cmd.extend(["-p", str(validated_pw), "init", "--json"])
         rc, stdout, _ = _run_subprocess(
-            [
-                str(_verify_binary(binary)),
-                "--no-cache",
-                "-q",
-                "-r",
-                f"local:{repo}",
-                "-p",
-                str(_validate_password_file(password_file)),
-                "init",
-                "--json",
-            ],
+            cmd,
             timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
             max_stdout_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+            extra_env=extra_env,
         )
         if rc:
             raise StoreError("restic initialization failed")
         repo_id = json.loads(stdout)["id"]
-        return cls(repo, password_file, repo_id, binary)
+        return cls(
+            path,
+            password_file,
+            repo_id,
+            binary,
+            cacert=cacert,
+            credentials_file=credentials_file,
+        )
 
     def commit(self, root: Path, *, lease_fd: int, tags: tuple[str, ...] = ()) -> str:
         if not isinstance(root, Path):
