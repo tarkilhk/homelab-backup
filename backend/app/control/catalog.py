@@ -41,6 +41,38 @@ MANUAL_BACKUP_TTL = timedelta(minutes=15)
 MANUAL_PROBE_TTL = timedelta(minutes=2)
 RETENTION_NOTE = "Retention managed by homelab-infra"
 
+_SAFE_ERROR_MESSAGES: dict[str, str] = {
+    "worker_restarted": "Interrupted by worker restart.",
+    "probe_failed": "Could not verify source or storage access on this worker.",
+    "publication_uncertain": "Backup upload requires reconciliation before retrying.",
+    "capture_failed": "Backup capture or verification failed on this worker.",
+    "storage_refused": "Storage refused the last upload. Check storage access, then retry.",
+    "request_expired": "Worker did not pick up the request before it expired.",
+}
+
+
+def _safe_attempt_message(kind: str, status: str, error_code: str | None) -> str:
+    if status == "verified":
+        return (
+            "Connection and storage checks passed."
+            if kind == "probe"
+            else "Verified by worker readback."
+        )
+    if status == "running":
+        return (
+            "Checking source and storage access."
+            if kind == "probe"
+            else "Capturing and verifying backup."
+        )
+    if error_code and error_code in _SAFE_ERROR_MESSAGES:
+        return _SAFE_ERROR_MESSAGES[error_code]
+    return (
+        "Connection test failed on this worker."
+        if kind == "probe"
+        else "Backup failed on this worker. Check worker logs and storage access."
+    )
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS catalog_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -334,18 +366,37 @@ class ServerCatalog:
                 if sid not in owned_service_ids:
                     raise CatalogConflict("Worker reported a service it does not own")
                 aid = str(report.attempt_id)
+                safe_msg = _safe_attempt_message(report.kind, report.status, report.error_code)
+                is_terminal = report.status in {"verified", "failed"}
                 existing = conn.execute(
-                    "SELECT attempt_id, service_id, worker_id, status FROM attempts WHERE attempt_id = ?",
+                    """
+                    SELECT attempt_id, service_id, worker_id, kind, status,
+                           repository_id, snapshot_id, manifest_digest
+                    FROM attempts WHERE attempt_id = ?
+                    """,
                     (aid,),
                 ).fetchone()
                 if existing is not None:
                     if (
                         str(existing["service_id"]) != sid
                         or str(existing["worker_id"]) != worker_id
+                        or str(existing["kind"]) != report.kind
                     ):
                         raise CatalogConflict("Attempt ownership conflict")
-                    # Preserve terminal verified/failed state if an older running update arrives late.
-                    if existing["status"] in {"verified", "failed"} and report.status == "running":
+                    if existing["status"] in {"verified", "failed"}:
+                        if report.status == "running":
+                            # Late running report after terminal completion: ignore and never ACK running.
+                            continue
+                        if existing["status"] != report.status or (
+                            existing["status"] == "verified"
+                            and report.kind == "backup"
+                            and (
+                                existing["repository_id"] != report.repository_id
+                                or existing["snapshot_id"] != report.snapshot_id
+                                or existing["manifest_digest"] != report.manifest_digest
+                            )
+                        ):
+                            raise CatalogConflict("Conflicting terminal attempt report")
                         acked.append(aid)
                         continue
                     conn.execute(
@@ -379,7 +430,7 @@ class ServerCatalog:
                             str(report.capture_id) if report.capture_id else None,
                             report.bytes_total,
                             report.error_code,
-                            report.message,
+                            safe_msg,
                             aid,
                         ),
                     )
@@ -412,10 +463,12 @@ class ServerCatalog:
                             str(report.capture_id) if report.capture_id else None,
                             report.bytes_total,
                             report.error_code,
-                            report.message,
+                            safe_msg,
                         ),
                     )
-                acked.append(aid)
+                # Only acknowledge terminal reports so a delayed running ACK can never drop final state.
+                if is_terminal:
+                    acked.append(aid)
 
             directives = [
                 WorkerScheduleDirective(
@@ -992,6 +1045,13 @@ class ServerCatalog:
                 None,
             )
         if not row["enabled"]:
+            if int(row["desired_revision"]) > int(row["applied_revision"]):
+                return (
+                    "disabled",
+                    "Pause pending — backups may continue",
+                    f"Waiting for {worker_name} to acknowledge pausing this schedule.",
+                    None,
+                )
             return (
                 "disabled",
                 "Schedule paused",

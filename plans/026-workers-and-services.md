@@ -1,7 +1,8 @@
 # 026 · Local workers and a service-first console
 
-**Proposed.** Planning only. [Plan 025](025-homelab-backup.md) records isolated
-results. This changes the direction for the next build. It changes no running
+**Milestone 1 complete (isolated).** [Plan 025](025-homelab-backup.md) records
+isolated results. This builds Milestone 1 on a separate branch
+(`feat/026-workers-services`) against disposable state. It changes no running
 job, permission, network route or data. Keep both installations and Proxmox.
 
 **Default to the simplest option that meets the recovery need.** Homelab
@@ -264,3 +265,91 @@ Never move an unmapped workflow. No live handover is part of this plan.
 **Review disposition.** Neon supported local workers and NAS-owned
 retention with revisions. The subsequent operator decision adopts native
 restic retention and keeps verification independent of expiry.
+
+## Milestone 1 results (Invoice Ninja · isolated)
+
+Implemented on branch `feat/026-workers-services` without altering existing
+plugins, legacy routes, or existing backend/frontend unit coverage.
+
+### What was built
+
+- **Central server catalog & API** (`backend/app/control/{access,catalog,cli,schemas,server}.py`):
+  - Three-record SQLite catalog (`workers`, `services`, `attempts` plus
+    `catalog_meta` holding the immutable `catalog_id` and monotonic `revision`),
+    strict `PRAGMA foreign_keys=ON`, and immutable attempt-owner trigger.
+  - Strict credential isolation in `ControlAccessMiddleware`: browser sessions
+    (proxy token, actor, role, expiry, exact Origin, CSRF; viewer read-only),
+    exact `POST /api/v1/worker/sync` per-worker bearer token from
+    `HB_WORKER_TOKENS_FILE`, and separate `/metrics` bearer token.
+  - No backup timers, source reads, repository keys, retention engine, or
+    restore endpoints on the server.
+  - Trusted local CLI receipt importer (`python -m app.control.cli import-receipt`)
+    requiring exact `service_id`, `source_id`, `repository_id`, `snapshot_id`,
+    and `manifest_digest` match before recording `restore_tested_at`.
+- **Autonomous local worker** (`backend/app/control/worker.py`, `backend/app/primary/restic.py`):
+  - Local SQLite state (`worker_state.db`) persisting `catalog_id`,
+    `applied_revision`, `local_schedules`, and `local_attempts` outbox.
+  - APScheduler loads persisted schedules locally and runs due Invoice Ninja
+    captures and atomic Prometheus textfile heartbeats (`worker_heartbeat.prom`)
+    even when the central server is stopped and the worker is restarted.
+  - Commits to pinned `restic 0.16.4` with the stable `service=<service_id>`
+    snapshot tag, verifies readback (`inspect_snapshot` + `verify_members`),
+    and leaves schedules/tags untouched when UI labels change.
+  - Detects empty, replaced, or rolled-back/divergent equal-revision catalogs
+    and keeps local schedules running without mutation.
+- **Service-first UI** (`frontend/src/console/{api,console.css,ConsoleShell,ServicesPage,ServiceDetailPage,ConsoleApp}.tsx`):
+  - **Services** home: work and overdue services first, host status, scope,
+    last verified copy, restore-tested copy (preserving older tested copies when
+    newer backups arrive), next run in `Asia/Singapore`, missing expected host
+    and unscheduled profile alerts, label/status filtering, and one-click backup.
+  - **Service detail**: scope, exclusions, recovery prerequisites,
+    `Retention managed by homelab-infra`, next 3 runs in `Asia/Singapore`,
+    inline schedule + labels editor with worker sync acknowledgement indicator,
+    live connection test and manual backup tracking, and recovery points/activity.
+
+### Astra review disposition
+
+Astra (`gpt-6.3-astra`) reviewed commit `d1ba7cf` and found real, verifiable
+bugs that were all fixed and covered by regression tests in
+`backend/tests/test_control_m1.py`:
+
+- **Fixed (P0):** Reconciliation now marks the pending attempt `reconciled = 1`
+  so subsequent captures always take fresh snapshots instead of reusing the
+  reconciled snapshot.
+- **Fixed (P1):** Server ACKs only terminal (`verified`/`failed`) attempt
+  reports; verified backup reports require complete snapshot/digest metadata;
+  conflicting terminal replays are rejected (`409`); skipped schedule
+  directives no longer advance `applied_revision`; divergent equal-revision
+  directives from a rolled-back catalog flag `catalog_mismatch`; duplicate
+  request deliveries are guarded via `INSERT OR IGNORE` `rowcount`; outbox
+  reports are batched at 200 per sync; worker enforces verified `https://` by
+  default (with explicit `allow_insecure_loopback` for local fixtures only).
+- **Fixed (P2):** Worker error messages are mapped from fixed `error_code`
+  values so arbitrary paths cannot leak to the UI; pending disables display
+  `Pause pending — backups may continue` until acknowledged; outage test
+  exercises real APScheduler startup and due firing from `worker_state.db`.
+- **Scoped judgement (P1 fixture receipt):** Kept disposable fixtures fast by
+  exercising real pinned `restic` offline `restore()` extraction and content
+  verification in `milestone1_lab.py` and `test_control_m1.py` rather than
+  booting a full Docker Invoice Ninja restart inside routine UI/unit tests.
+
+### Verification evidence
+
+- Backend static & focused integration gates:
+  - `cd backend && .venv/bin/black --check app/control app/primary/restic.py tests/test_control_m1.py tests/milestone1_lab.py` -> 10 files clean
+  - `cd backend && .venv/bin/isort --check app/control app/primary/restic.py tests/test_control_m1.py tests/milestone1_lab.py` -> clean
+  - `cd backend && .venv/bin/mypy app` -> `Success: no issues found in 128 source files`
+  - `cd backend && HB_RESTIC_BINARY=/tmp/hb-tools/usr/bin/restic .venv/bin/pytest -q tests/test_control_m1.py tests/test_primary.py tests/test_access.py tests/test_api/test_profile_privacy.py tests/integration/test_primary_restic.py` -> **52 passed** (0 skipped)
+- Frontend unit, lint, build, and browser gates:
+  - `cd frontend && npm test -- --run` -> **91 passed** (13 files: 87 existing + 4 new Milestone 1 console tests)
+  - `cd frontend && npm run lint` -> clean (0 errors, 0 warnings)
+  - `cd frontend && npm run build` -> clean (`dist/assets/index-*.js` 415.73 kB / 126.53 kB gzip, no bundle-size warning)
+  - `cd frontend && HB_RESTIC_BINARY=/tmp/hb-tools/usr/bin/restic npx playwright test --config=playwright.m1.config.ts` -> **2 passed** (desktop 1440×960 light + phone 390×844 dark, 0 console/page/HTTP errors, <=1px horizontal overflow, screenshots visually verified)
+
+### Limits of Milestone 1 evidence
+
+- Uses disposable SQLite catalogs, synthetic Invoice Ninja fixture data, and a
+  local pinned `restic 0.16.4` repository.
+- Multi-host Docker + NAS workers, HTTPS `rest-server` append-only storage,
+  quotas, and native restic retention/pruning are deferred to Milestone 2.
+- No live services, schedules, or Proxmox jobs were modified.

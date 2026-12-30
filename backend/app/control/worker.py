@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Protocol
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -78,9 +79,24 @@ CREATE TABLE IF NOT EXISTS local_attempts (
     bytes_total INTEGER,
     error_code TEXT,
     message TEXT,
-    acked INTEGER NOT NULL DEFAULT 0
+    acked INTEGER NOT NULL DEFAULT 0,
+    reconciled INTEGER NOT NULL DEFAULT 0
 );
 """
+
+
+def _validate_server_url(server_url: str, *, allow_insecure_loopback: bool) -> str:
+    cleaned = server_url.rstrip("/")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme == "https" and parsed.hostname:
+        return cleaned
+    if (
+        allow_insecure_loopback
+        and parsed.scheme == "http"
+        and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+    ):
+        return cleaned
+    raise ValueError("Worker server_url must use verified HTTPS")
 
 
 class SnapshotStore(Protocol):
@@ -116,6 +132,8 @@ class LocalWorker:
         server_url: str,
         token: str,
         http_client: httpx.Client | None = None,
+        ca_bundle: Path | None = None,
+        allow_insecure_loopback: bool = False,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self.worker_id = worker_id
@@ -123,9 +141,12 @@ class LocalWorker:
         self.scratch_dir = scratch_dir
         self.scratch_marker = scratch_marker
         self.store = store
-        self.server_url = server_url.rstrip("/")
+        self.server_url = _validate_server_url(
+            server_url, allow_insecure_loopback=allow_insecure_loopback
+        )
         self._token = token
         self._http_client = http_client
+        self._ca_bundle = ca_bundle
         self._clock = clock
         self._profiles_by_id = {p.profile.profile_id: p for p in profiles}
         self._profiles_by_service = {str(p.profile.service_id): p for p in profiles}
@@ -377,7 +398,8 @@ class LocalWorker:
                     url, json=payload.model_dump(mode="json"), headers=headers
                 )
             else:
-                with httpx.Client(timeout=15.0) as client:
+                verify: bool | str = str(self._ca_bundle) if self._ca_bundle else True
+                with httpx.Client(timeout=15.0, verify=verify) as client:
                     response = client.post(
                         url, json=payload.model_dump(mode="json"), headers=headers
                     )
@@ -398,7 +420,7 @@ class LocalWorker:
     def _collect_unacked_reports(self) -> list[AttemptReport]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM local_attempts WHERE acked = 0 ORDER BY started_at ASC"
+                "SELECT * FROM local_attempts WHERE acked = 0 ORDER BY started_at ASC LIMIT 200"
             ).fetchall()
         reports: list[AttemptReport] = []
         for r in rows:
@@ -450,17 +472,10 @@ class LocalWorker:
                 conn.execute("UPDATE worker_meta SET catalog_mismatch = 1 WHERE id = 1")
                 return []
 
-            new_applied_rev = max(applied_rev, resp.revision)
-            conn.execute(
-                """
-                UPDATE worker_meta
-                SET catalog_id = ?, applied_revision = ?, catalog_mismatch = 0
-                WHERE id = 1
-                """,
-                (resp.catalog_id, new_applied_rev),
-            )
-
-            # Apply explicit schedule directives atomically. Missing entries NEVER delete local schedules.
+            # Validate all directives before applying any so a divergent equal-revision
+            # rolled-back catalog leaves local_schedules completely untouched.
+            all_applied = True
+            applicable: list[tuple[str, str, str | None, bool, int]] = []
             for directive in resp.schedules:
                 sid = str(directive.service_id)
                 local_profile = self._profiles_by_service.get(sid)
@@ -468,13 +483,36 @@ class LocalWorker:
                     local_profile is None
                     or local_profile.profile.profile_id != directive.profile_id
                 ):
-                    # Reject unknown or mismatched profile bindings.
+                    all_applied = False
                     continue
                 existing = conn.execute(
-                    "SELECT revision FROM local_schedules WHERE service_id = ?", (sid,)
+                    "SELECT profile_id, schedule_cron, enabled, revision FROM local_schedules WHERE service_id = ?",
+                    (sid,),
                 ).fetchone()
-                if existing is not None and directive.revision < int(existing["revision"]):
-                    continue
+                if existing is not None:
+                    existing_rev = int(existing["revision"])
+                    if directive.revision < existing_rev:
+                        conn.execute("UPDATE worker_meta SET catalog_mismatch = 1 WHERE id = 1")
+                        return []
+                    if directive.revision == existing_rev and (
+                        str(existing["profile_id"]) != directive.profile_id
+                        or existing["schedule_cron"] != directive.schedule_cron
+                        or bool(existing["enabled"]) != directive.enabled
+                    ):
+                        # Equal revision with divergent schedule proves a rolled-back catalog.
+                        conn.execute("UPDATE worker_meta SET catalog_mismatch = 1 WHERE id = 1")
+                        return []
+                applicable.append(
+                    (
+                        sid,
+                        directive.profile_id,
+                        directive.schedule_cron,
+                        directive.enabled,
+                        directive.revision,
+                    )
+                )
+
+            for sid, profile_id, schedule_cron, enabled, revision in applicable:
                 conn.execute(
                     """
                     INSERT INTO local_schedules (
@@ -489,17 +527,27 @@ class LocalWorker:
                     """,
                     (
                         sid,
-                        directive.profile_id,
-                        directive.schedule_cron,
-                        1 if directive.enabled else 0,
-                        directive.revision,
+                        profile_id,
+                        schedule_cron,
+                        1 if enabled else 0,
+                        revision,
                         now_iso,
                     ),
                 )
 
+            new_applied_rev = max(applied_rev, resp.revision) if all_applied else applied_rev
+            conn.execute(
+                """
+                UPDATE worker_meta
+                SET catalog_id = ?, applied_revision = ?, catalog_mismatch = 0
+                WHERE id = 1
+                """,
+                (resp.catalog_id, new_applied_rev),
+            )
+
             for aid in resp.acked_attempt_ids:
                 conn.execute(
-                    "UPDATE local_attempts SET acked = 1 WHERE attempt_id = ? AND status != 'running'",
+                    "UPDATE local_attempts SET acked = 1 WHERE attempt_id = ? AND status IN ('verified', 'failed')",
                     (aid,),
                 )
 
@@ -547,7 +595,7 @@ class LocalWorker:
         started_iso = format_utc(self._clock())
         assert started_iso is not None
         with self._connect(write=True) as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO local_attempts (
                     attempt_id, service_id, kind, trigger, status, started_at, message, acked
@@ -555,6 +603,8 @@ class LocalWorker:
                 """,
                 (aid, service_id, started_iso),
             )
+            if cur.rowcount == 0:
+                return {"attempt_id": aid, "status": "duplicate"}
         try:
             self.store.check_identity()
             if local_profile.source.check() is not True:
@@ -635,17 +685,7 @@ class LocalWorker:
 
             # Persist the attempt occurrence BEFORE touching source or storage.
             with self._connect(write=True) as conn:
-                pending_row = conn.execute(
-                    """
-                    SELECT * FROM local_attempts
-                    WHERE service_id = ? AND kind = 'backup'
-                      AND capture_id IS NOT NULL AND snapshot_id IS NULL
-                    ORDER BY started_at DESC
-                    LIMIT 1
-                    """,
-                    (service_id,),
-                ).fetchone()
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO local_attempts (
                         attempt_id, service_id, kind, trigger, status, started_at, message, acked
@@ -653,6 +693,21 @@ class LocalWorker:
                     """,
                     (aid, service_id, trigger, started_iso),
                 )
+                if cur.rowcount == 0:
+                    return {"started": False, "attempt_id": aid, "status": "duplicate"}
+                pending_row = conn.execute(
+                    """
+                    SELECT * FROM local_attempts
+                    WHERE service_id = ? AND kind = 'backup'
+                      AND attempt_id != ?
+                      AND capture_id IS NOT NULL
+                      AND snapshot_id IS NULL
+                      AND reconciled = 0
+                    ORDER BY started_at DESC
+                    LIMIT 1
+                    """,
+                    (service_id, aid),
+                ).fetchone()
 
             plan = lab_plan(local_profile.app_key)
             stable_tag = f"service={service_id}"
@@ -663,6 +718,17 @@ class LocalWorker:
                 recovered: tuple[str, Manifest] | None = None
                 if pending_row is not None and pending_row["status"] != "verified":
                     recovered = self._reconcile_pending(pending_row, local_profile.app_key)
+                    with self._connect(write=True) as conn:
+                        if recovered is not None:
+                            conn.execute(
+                                "UPDATE local_attempts SET reconciled = 1, snapshot_id = ? WHERE attempt_id = ?",
+                                (recovered[0], pending_row["attempt_id"]),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE local_attempts SET reconciled = 1 WHERE attempt_id = ?",
+                                (pending_row["attempt_id"],),
+                            )
 
                 if recovered is not None:
                     snapshot_id, manifest = recovered

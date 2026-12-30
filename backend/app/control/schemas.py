@@ -9,7 +9,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from apscheduler.triggers.cron import CronTrigger  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 DISPLAY_TIMEZONE = "Asia/Singapore"
 _TZ = ZoneInfo(DISPLAY_TIMEZONE)
@@ -169,6 +169,20 @@ class AttemptReport(StrictModel):
         if v is not None and v.tzinfo is None:
             raise ValueError("Timestamp must include timezone")
         return v
+
+    @model_validator(mode="after")
+    def require_verified_backup_evidence(self) -> AttemptReport:
+        if self.kind == "backup" and self.status == "verified":
+            if (
+                self.cut_time is None
+                or self.verified_at is None
+                or self.repository_id is None
+                or self.snapshot_id is None
+                or self.manifest_digest is None
+                or self.bytes_total is None
+            ):
+                raise ValueError("Verified backup report requires complete snapshot evidence")
+        return self
 
 
 class WorkerSyncRequest(StrictModel):

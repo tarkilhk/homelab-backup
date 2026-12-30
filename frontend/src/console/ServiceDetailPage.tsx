@@ -617,7 +617,11 @@ export default function ServiceDetailPage() {
           ) : (
             <div className="space-y-1">
               <p className="text-base font-semibold hb-muted">
-                {service.enabled ? 'Not scheduled' : 'Schedule paused'}
+                {service.enabled
+                  ? 'Not scheduled'
+                  : service.sync_pending
+                    ? 'Pause pending — backups may continue'
+                    : 'Schedule paused'}
               </p>
               {service.schedule_cron && (
                 <p className="text-xs hb-muted">

@@ -621,7 +621,11 @@ export default function ServicesPage() {
                                 </div>
                               ) : (
                                 <span className="hb-muted">
-                                  {service.enabled ? 'Not scheduled' : 'Paused'}
+                                  {service.enabled
+                                    ? 'Not scheduled'
+                                    : service.sync_pending
+                                      ? 'Pause pending — backups may continue'
+                                      : 'Paused'}
                                 </span>
                               )}
                             </td>

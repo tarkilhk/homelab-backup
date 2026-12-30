@@ -19,6 +19,7 @@ from app.control.cli import import_receipt_file
 from app.control.schemas import ReportedProfile, ServiceCreateRequest, utc_now
 from app.control.server import create_server_app, get_catalog
 from app.control.worker import LocalBillingProfile, LocalWorker
+from app.primary.reader import restore
 from app.primary.restic import Store
 
 
@@ -83,6 +84,7 @@ def serve(root: Path) -> None:
         profiles=[profile],
         server_url="http://127.0.0.1:18766",
         token=worker_token,
+        allow_insecure_loopback=True,
     )
 
     # Inject verified browser proxy headers on non-worker routes to mirror nginx auth_request.
@@ -118,6 +120,18 @@ def serve(root: Path) -> None:
     initial = worker.run_backup(str(BILLING_SERVICE_ID), trigger="scheduled")
     assert initial["status"] == "verified", initial
     assert worker.sync_once() is not None
+
+    # Extract and verify the initial snapshot offline before recording the fixture drill receipt.
+    # Note: this loopback browser fixture exercises offline extraction without a Docker container restart.
+    extracted = root / "verified_restore"
+    restore(
+        store,  # type: ignore[arg-type]
+        str(initial["snapshot_id"]),
+        str(initial["manifest_digest"]),
+        profile.app_key,
+        extracted,
+    )
+    assert (extracted / "assets/private/invoice-2026-001.pdf").read_bytes() == b"PDF-MILESTONE-1"
 
     receipt_path = root / "initial_receipt.json"
     receipt_path.write_text(

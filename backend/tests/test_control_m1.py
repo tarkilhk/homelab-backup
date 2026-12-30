@@ -639,3 +639,339 @@ def test_real_pinned_restic_tags_label_invariance_and_receipt_import(
     assert store.snapshot_tags(snap2) == [f"service={sid}"]
     assert svc2["last_restore_tested_attempt"]["snapshot_id"] == snap1
     assert svc2["latest_verified_is_restore_tested"] is False
+
+
+def test_astra_review_regressions(tmp_path: Path, env_setup: dict):
+    """Verify every P0/P1/P2 finding fixed from Astra's Milestone 1 review."""
+    clock = MutableClock()
+    db_path = tmp_path / "server.db"
+    app = create_server_app(db_path, clock=clock)
+    client = TestClient(app)
+    op = _browser_headers(env_setup["proxy_token"], role="operator")
+    worker_token = env_setup["worker_tokens"]["docker"]
+    store = MemoryStore()
+    profile = _billing_profile(tmp_path / "src")
+    marker = uuid4()
+
+    # 1. Worker rejects plaintext non-loopback HTTP URLs.
+    with pytest.raises(ValueError, match="HTTPS"):
+        LocalWorker(
+            worker_id="docker",
+            state_dir=tmp_path / "bad_w",
+            scratch_dir=tmp_path / "bad_sc",
+            scratch_marker=uuid4(),
+            store=store,
+            profiles=[profile],
+            server_url="http://backup.internal:8080",
+            token=worker_token,
+        )
+
+    worker = LocalWorker(
+        worker_id="docker",
+        state_dir=tmp_path / "worker_state",
+        scratch_dir=tmp_path / "scratch",
+        scratch_marker=marker,
+        store=store,
+        profiles=[profile],
+        server_url="https://control.test",
+        token=worker_token,
+        http_client=_asgi_client(app),
+        clock=clock,
+    )
+    assert worker.sync_once() is not None
+    sid = client.post(
+        "/api/v1/services",
+        json={
+            "worker_id": "docker",
+            "profile_id": "invoiceninja_billing",
+            "schedule_cron": "0 2 * * *",
+        },
+        headers=op,
+    ).json()["service_id"]
+    assert worker.sync_once() is not None
+    assert worker.sync_once() is not None
+
+    # 2. P0: Reconciliation after lost commit reply reconciles ONCE; next capture writes fresh snapshot!
+    store.failure = "after"
+    r1 = worker.run_backup(sid, trigger="scheduled")
+    assert r1["status"] == "failed"
+    assert profile.source.count == 1
+    store.failure = None
+
+    r2 = worker.run_backup(sid, trigger="scheduled")
+    assert r2["status"] == "verified"
+    assert profile.source.count == 1  # Reconciled the published snapshot without recutting.
+    snap_reconciled = r2["snapshot_id"]
+
+    (profile.source.private / "invoice-002.pdf").write_bytes(b"FRESH-DATA-AFTER-RECONCILE")
+    clock.advance(seconds=10)
+    r3 = worker.run_backup(sid, trigger="scheduled")
+    assert r3["status"] == "verified"
+    assert profile.source.count == 2  # Captured fresh data!
+    assert r3["snapshot_id"] != snap_reconciled
+
+    # 3. Duplicate delivery of same attempt_id never runs capture or probe twice!
+    dup_id = str(uuid4())
+    first_b = worker.run_backup(sid, trigger="manual", attempt_id=dup_id)
+    assert first_b["status"] == "verified"
+    count_after_first = profile.source.count
+    dup_b = worker.run_backup(sid, trigger="manual", attempt_id=dup_id)
+    assert dup_b["status"] == "duplicate"
+    assert profile.source.count == count_after_first
+
+    dup_probe_id = str(uuid4())
+    assert worker.run_probe(sid, attempt_id=dup_probe_id)["status"] == "verified"
+    assert worker.run_probe(sid, attempt_id=dup_probe_id)["status"] == "duplicate"
+
+    assert worker.sync_once() is not None
+
+    # 4. Running report is NOT ACKed by server; verified report missing evidence is rejected (422);
+    #    conflicting terminal replay is rejected (409); arbitrary paths in message are sanitized!
+    running_id = str(uuid4())
+    sync_running = client.post(
+        "/api/v1/worker/sync",
+        headers={"Authorization": f"Bearer {worker_token}"},
+        json={
+            "catalog_id": get_catalog(app).catalog_id(),
+            "applied_revision": 1,
+            "applied_service_ids": [sid],
+            "heartbeat_at": clock().isoformat(),
+            "profiles": [profile.profile.model_dump(mode="json")],
+            "results": [
+                {
+                    "attempt_id": running_id,
+                    "service_id": sid,
+                    "kind": "backup",
+                    "trigger": "manual",
+                    "status": "running",
+                    "started_at": clock().isoformat(),
+                    "message": "/etc/secret/path leaked",
+                }
+            ],
+        },
+    )
+    assert sync_running.status_code == 200
+    assert running_id not in sync_running.json()["acked_attempt_ids"]
+
+    # Verified backup missing snapshot evidence -> 422
+    bad_verified = client.post(
+        "/api/v1/worker/sync",
+        headers={"Authorization": f"Bearer {worker_token}"},
+        json={
+            "catalog_id": get_catalog(app).catalog_id(),
+            "applied_revision": 1,
+            "applied_service_ids": [sid],
+            "heartbeat_at": clock().isoformat(),
+            "profiles": [profile.profile.model_dump(mode="json")],
+            "results": [
+                {
+                    "attempt_id": running_id,
+                    "service_id": sid,
+                    "kind": "backup",
+                    "trigger": "manual",
+                    "status": "verified",
+                    "started_at": clock().isoformat(),
+                }
+            ],
+        },
+    )
+    assert bad_verified.status_code == 422
+
+    # Worker failure with arbitrary filesystem path in message -> sanitized in Services/Detail!
+    fail_id = str(uuid4())
+    sync_fail = client.post(
+        "/api/v1/worker/sync",
+        headers={"Authorization": f"Bearer {worker_token}"},
+        json={
+            "catalog_id": get_catalog(app).catalog_id(),
+            "applied_revision": 1,
+            "applied_service_ids": [sid],
+            "heartbeat_at": clock().isoformat(),
+            "profiles": [profile.profile.model_dump(mode="json")],
+            "results": [
+                {
+                    "attempt_id": fail_id,
+                    "service_id": sid,
+                    "kind": "backup",
+                    "trigger": "manual",
+                    "status": "failed",
+                    "started_at": clock().isoformat(),
+                    "finished_at": clock().isoformat(),
+                    "error_code": "storage_refused",
+                    "message": "secret /var/lib/private/key.pem refused",
+                }
+            ],
+        },
+    )
+    assert sync_fail.status_code == 200
+    assert fail_id in sync_fail.json()["acked_attempt_ids"]
+    detail_after_fail = client.get(f"/api/v1/services/{sid}", headers=op).json()
+    assert "/var/lib/private/key.pem" not in json.dumps(detail_after_fail)
+    assert "Storage refused the last upload." in detail_after_fail["service"]["status_detail"]
+
+    # Conflicting terminal replay against a verified backup cannot migrate restore proof -> 409!
+    conflict_replay = client.post(
+        "/api/v1/worker/sync",
+        headers={"Authorization": f"Bearer {worker_token}"},
+        json={
+            "catalog_id": get_catalog(app).catalog_id(),
+            "applied_revision": 1,
+            "applied_service_ids": [sid],
+            "heartbeat_at": clock().isoformat(),
+            "profiles": [profile.profile.model_dump(mode="json")],
+            "results": [
+                {
+                    "attempt_id": str(r3["attempt_id"]),
+                    "service_id": sid,
+                    "kind": "backup",
+                    "trigger": "scheduled",
+                    "status": "verified",
+                    "started_at": clock().isoformat(),
+                    "cut_time": clock().isoformat(),
+                    "finished_at": clock().isoformat(),
+                    "verified_at": clock().isoformat(),
+                    "repository_id": store.repository_id,
+                    "snapshot_id": "f" * 64,  # conflicting snapshot!
+                    "manifest_digest": "e" * 64,
+                    "bytes_total": 123,
+                }
+            ],
+        },
+    )
+    assert conflict_replay.status_code == 409
+
+    # 5. Skipped directive (profile absent on worker) does NOT advance applied_revision,
+    #    and pending disable reports "Pause pending — backups may continue"!
+    # Run one fresh verified backup first so latest_attempt is healthy rather than the simulated failure.
+    clock.advance(seconds=10)
+    assert worker.run_backup(sid, trigger="scheduled")["status"] == "verified"
+    assert worker.sync_once() is not None
+
+    patch_pause = client.patch(f"/api/v1/services/{sid}", json={"enabled": False}, headers=op)
+    assert patch_pause.status_code == 200
+    assert patch_pause.json()["sync_pending"] is True
+    assert patch_pause.json()["status_label"] == "Pause pending — backups may continue"
+
+    worker_without_profile = LocalWorker(
+        worker_id="docker",
+        state_dir=tmp_path / "worker_state",
+        scratch_dir=tmp_path / "scratch",
+        scratch_marker=marker,
+        store=store,
+        profiles=[],  # Profile temporarily absent!
+        server_url="https://control.test",
+        token=worker_token,
+        http_client=_asgi_client(app),
+        clock=clock,
+    )
+    assert worker_without_profile.sync_once() is not None
+    # applied_revision MUST NOT have advanced to revision 2; local schedule stays enabled=True!
+    assert worker_without_profile.catalog_state()[1] == 1
+    assert worker_without_profile.local_schedules()[sid]["enabled"] is True
+
+    # 6. Rolled-back catalog with divergent directive at equal revision -> catalog_mismatch!
+    assert worker.sync_once() is not None  # Now applies revision 2 (enabled=False).
+    assert worker.catalog_state()[1] == 2
+    assert worker.local_schedules()[sid]["enabled"] is False
+    from app.control.schemas import WorkerScheduleDirective, WorkerSyncResponse
+
+    divergent_resp = WorkerSyncResponse(
+        catalog_id=get_catalog(app).catalog_id(),
+        catalog_status="ok",
+        revision=2,
+        server_time=clock().isoformat(),
+        schedules=[
+            WorkerScheduleDirective(
+                service_id=UUID(sid),
+                profile_id="invoiceninja_billing",
+                schedule_cron="0 5 * * *",  # Divergent schedule at SAME revision 2!
+                enabled=True,
+                revision=2,
+            )
+        ],
+        requests=[],
+        acked_attempt_ids=[],
+    )
+    worker._apply_sync_response(divergent_resp)
+    assert worker.catalog_state()[2] is True  # catalog_mismatch flagged!
+    assert worker.local_schedules()[sid]["enabled"] is False  # Local schedule preserved!
+
+    # 7. Outbox > 200 results sends bounded 200-item batches without failing validation!
+    with worker._connect(write=True) as conn:
+        for i in range(205):
+            conn.execute(
+                """
+                INSERT INTO local_attempts (
+                    attempt_id, service_id, kind, trigger, status, started_at, finished_at, acked
+                ) VALUES (?, ?, 'probe', 'manual', 'failed', ?, ?, 0)
+                """,
+                (str(uuid4()), sid, clock().isoformat(), clock().isoformat()),
+            )
+    assert len(worker._collect_unacked_reports()) == 200
+
+
+def test_real_apscheduler_runs_due_backup_while_server_offline(tmp_path: Path, env_setup: dict):
+    """Verify APScheduler loads persisted local_schedules after restart and executes on due fire."""
+    app = create_server_app(tmp_path / "server.db")
+    client = TestClient(app)
+    op = _browser_headers(env_setup["proxy_token"], role="operator")
+    worker_token = env_setup["worker_tokens"]["docker"]
+    store = MemoryStore()
+    profile = _billing_profile(tmp_path / "src")
+    marker = uuid4()
+    state_dir = tmp_path / "worker_state"
+    scratch_dir = tmp_path / "scratch"
+
+    worker = LocalWorker(
+        worker_id="docker",
+        state_dir=state_dir,
+        scratch_dir=scratch_dir,
+        scratch_marker=marker,
+        store=store,
+        profiles=[profile],
+        server_url="https://control.test",
+        token=worker_token,
+        http_client=_asgi_client(app),
+    )
+    assert worker.sync_once() is not None
+    sid = client.post(
+        "/api/v1/services",
+        json={
+            "worker_id": "docker",
+            "profile_id": "invoiceninja_billing",
+            "schedule_cron": "* * * * *",
+            "enabled": True,
+        },
+        headers=op,
+    ).json()["service_id"]
+    assert worker.sync_once() is not None
+
+    # Stop server & restart a fresh worker instance from disk state only.
+    def offline_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("server offline")
+
+    restarted = LocalWorker(
+        worker_id="docker",
+        state_dir=state_dir,
+        scratch_dir=scratch_dir,
+        scratch_marker=marker,
+        store=store,
+        profiles=[profile],
+        server_url="https://control.test",
+        token=worker_token,
+        http_client=httpx.Client(transport=httpx.MockTransport(offline_handler)),
+    )
+    scheduler = restarted.start_scheduler(sync_interval_seconds=60.0)
+    try:
+        job = scheduler.get_job(f"svc:{sid}")
+        assert job is not None
+        # Trigger the APScheduler job immediately (simulating crossing its due minute) while offline.
+        job.modify(next_run_time=datetime.now(timezone.utc))
+        deadline = time.monotonic() + 10.0
+        while not store.points and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert len(store.points) == 1
+        snap_id = next(iter(store.points))
+        assert store.tags_by_snapshot[snap_id] == (f"service={sid}",)
+    finally:
+        restarted.stop_scheduler()
