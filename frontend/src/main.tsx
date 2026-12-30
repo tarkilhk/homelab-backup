@@ -8,12 +8,12 @@ import './index.css'
 import { initThemeFromStorage } from './lib/theme'
 import { ConfirmProvider } from './components/ConfirmProvider'
 import { SessionBoundary } from './components/SessionBoundary'
-import { getRoutes } from './routes'
+import { getConsoleRoutes } from './console/ConsoleApp'
 import { getErrorMessage } from './lib/errors'
 
 initThemeFromStorage()
 
-const router = createBrowserRouter(getRoutes())
+const router = createBrowserRouter(getConsoleRoutes())
 
 const queryClient = new QueryClient({
   queryCache: new QueryCache({

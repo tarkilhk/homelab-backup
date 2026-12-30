@@ -32,6 +32,9 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
 ]
 
+[project.scripts]
+homelab-backup = "app.control.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["app*"]
 exclude = ["tests*", "migrations*"]

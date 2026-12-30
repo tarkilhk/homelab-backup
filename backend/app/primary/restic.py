@@ -24,6 +24,13 @@ _MAX_STDERR_BYTES = 65_536
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _REMOTE_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}$")
+
+
+def _validate_tag(tag: str) -> str:
+    if not isinstance(tag, str) or not _TAG_RE.fullmatch(tag):
+        raise StoreError("Invalid restic snapshot tag")
+    return tag
 
 
 class StoreError(RuntimeError):
@@ -298,13 +305,17 @@ class Store:
         repo_id = json.loads(stdout)["id"]
         return cls(repo, password_file, repo_id, binary)
 
-    def commit(self, root: Path, *, lease_fd: int) -> str:
+    def commit(self, root: Path, *, lease_fd: int, tags: tuple[str, ...] = ()) -> str:
         if not isinstance(root, Path):
             raise StoreError("commit root must be a Path")
         resolved_root = root.resolve()
         if not resolved_root.is_dir():
             raise StoreError("commit root directory does not exist")
-        raw = self._run(["backup", "--json", "--", "."], cwd=resolved_root, lease_fd=lease_fd)
+        args: list[str] = ["backup", "--json"]
+        for tag in tags:
+            args.extend(["--tag", _validate_tag(tag)])
+        args.extend(["--", "."])
+        raw = self._run(args, cwd=resolved_root, lease_fd=lease_fd)
         snapshot_id: str | None = None
         for line in raw.decode("utf-8", errors="replace").splitlines():
             line = line.strip()
@@ -321,6 +332,22 @@ class Store:
         if snapshot_id is None or not _HEX64_RE.fullmatch(snapshot_id):
             raise StoreError("restic backup did not emit a valid snapshot_id")
         return snapshot_id
+
+    def snapshot_tags(self, snapshot_id: str) -> list[str]:
+        snap = _validate_hex64(snapshot_id, "snapshot_id")
+        raw = self._run(["snapshots", "--json", "--", snap], no_lock=True)
+        try:
+            items = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise StoreError("Invalid restic snapshots JSON output") from exc
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise StoreError("Unexpected snapshot metadata")
+        tags = items[0].get("tags")
+        if tags is None:
+            return []
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise StoreError("Invalid snapshot tags")
+        return list(tags)
 
     def read(self, snapshot_id: str, member: str, limit: int) -> bytes:
         snap = _validate_hex64(snapshot_id, "snapshot_id")

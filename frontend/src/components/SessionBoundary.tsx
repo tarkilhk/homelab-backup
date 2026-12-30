@@ -2,16 +2,24 @@ import { useLayoutEffect, useSyncExternalStore, type PropsWithChildren } from 'r
 import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { sessionSignal } from '../api/client'
+import { consoleSessionSignal } from '../console/api'
 import { Button } from './ui/button'
 
 function subscribe(onExpiry: () => void) {
   sessionSignal.addEventListener('abort', onExpiry)
-  return () => sessionSignal.removeEventListener('abort', onExpiry)
+  consoleSessionSignal.addEventListener('abort', onExpiry)
+  return () => {
+    sessionSignal.removeEventListener('abort', onExpiry)
+    consoleSessionSignal.removeEventListener('abort', onExpiry)
+  }
 }
 
 export function SessionBoundary({ children }: PropsWithChildren) {
   const client = useQueryClient()
-  const expired = useSyncExternalStore(subscribe, () => sessionSignal.aborted)
+  const expired = useSyncExternalStore(
+    subscribe,
+    () => sessionSignal.aborted || consoleSessionSignal.aborted,
+  )
 
   useLayoutEffect(() => {
     if (expired) {
