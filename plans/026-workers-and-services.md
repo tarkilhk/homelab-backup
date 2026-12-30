@@ -453,10 +453,21 @@ Zero P0 findings. Fixed all verifiable P1/P2 defects with regression tests in
 - Constrained service display names to safe characters (no path/control chars)
   and switched the default control DB filename to `homelab_backup_control.db`
   with refusal on unrelated existing SQLite schemas.
-- **Honest scope note (P1 #4):** Synthetic JSON payloads in `test_control_m3_work.py`
-  prove worker/storage/barrier/outage/extraction plumbing, not live container
-  restarts; full container-level application recovery drills remain required
-  before any production handover.
+- **Container-restart application proof (closing Astra #3 P1 #4):** Restored and ported [restore_lab.py](../backend/tests/restore_lab.py), [test_billing_drill.py](../backend/tests/integration/test_billing_drill.py), and [test_work_drill.py](../backend/tests/integration/test_work_drill.py) onto Plan 026's `LocalWorker` + `ServerCatalog` + verified HTTPS append-only `AppendOnlyRestServer` + stable `service=<uuid>` snapshot tags + `homelab-backup import-receipt`. Executed all **8 work services (9 full isolated container restores & restarts)** on fresh disconnected rootless Docker daemons (`POST_DRILL_CONTAINERS=0`, `POST_DRILL_VOLUMES=0`, `POST_DRILL_NETWORKS=0`):
+
+| Service | Worker host | Source cut UTC | Snapshot prefix | Payload / size | Capture (s) | Recovery / restart (s) | Verified assertions |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| Invoice Ninja (rev 1) | `docker` | `2026-12-30T05:11:40Z` | `443532d152f8` | 489,886 | 18.56 (4.85s pause) | 55.70 (restarted) | Real APScheduler, offline `--network none` `hb-reader-lab:026`, totals/docs/logo survive restart, missing doc rejected, `import-receipt` |
+| Invoice Ninja (rev 2) | `docker` | `2026-12-30T05:12:00Z` | `6b730248f73d` | 489,886 | 16.56 (4.86s pause) | 49.97 (restarted) | Wrong repo password & wrong app key rejected, swapped rev-1 doc & missing doc rejected, survives restart, `import-receipt` |
+| Cal.com | `dmz` | `2026-12-30T05:22:04Z` | `f6c69b8d4d52` | 591,550 | 62.84 | 74.65 | Online PG dump, bookings/events & encrypted credential after restart, `import-receipt` |
+| Docker Gitea | `docker` | `2026-12-30T05:24:26Z` | `ecb7d8cc55e1` | 2,437,120 | 38.87 | 26.95 | `writer_barrier`, private issue/clone/LFS/release/hook/keys/registry after restart, `import-receipt` |
+| NAS Gitea | `nas` | `2026-12-30T05:25:35Z` | `14ccc18aebda` | 2,437,632 | 40.03 | 31.42 | `writer_barrier`, independent repo + offline Git bundle page + packages, `import-receipt` |
+| Standard Notes | `docker` | `2026-12-30T05:31:37Z` | `daf00b051dd4` | 61,440 | 62.83 | 36.85 | `writer_barrier`, Protocol 004 client (`5acfff17...`) decrypts note & linked file, `import-receipt` |
+| Paperless-ngx | `docker` | `2026-12-30T05:33:21Z` | `7b71433a6438` | 8,077 | 52.34 | 59.30 | `writer_barrier`, full-text body search & original file SHA-256 after restart, `import-receipt` |
+| Monica | `docker` | `2026-12-30T05:35:16Z` | `57f526e738a4` | 32,440 | 85.20 | 33.12 | `writer_barrier`, owner/contact/activity/date/attachment after restart, `import-receipt` |
+| Speakr | `dmz` | `2026-12-30T05:37:18Z` | `2d30499643be` | 2,191,360 | 26.36 | 27.95 | `writer_barrier`, authenticated API transcript, WAV SHA-256 & pending chunk, `import-receipt` |
+
+- **Remaining live pre-handover gates:** Real NAS `restic/rest-server` + OpenBao credentials + native NAS `forget`/`prune` + external Prometheus scrape (handed off to `homelab-infra`), live production-volume Invoice Ninja pilot before retiring any existing schedule, and the DMZ key-exposure decision.
 
 ### Final verification evidence (all milestones)
 
