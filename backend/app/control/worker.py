@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import os
+import shutil
 import sqlite3
 import ssl
 import threading
@@ -251,6 +252,16 @@ class LocalWorker:
                 os.write(fd, str(self.scratch_marker).encode("ascii"))
             finally:
                 os.close(fd)
+        # Reclaim any crashed streaming temp files/directories left under scratch_dir.
+        for entry in self.scratch_dir.iterdir():
+            if entry.name.startswith((".stream-", ".mysql-", ".pg-", ".sqlite-")):
+                try:
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
         with self._connect(write=True) as conn:
             conn.executescript(_WORKER_SCHEMA_SQL)
             conn.execute("BEGIN IMMEDIATE")
@@ -1186,7 +1197,7 @@ class LocalWorker:
                         capture_id=capture_uuid,
                         source_id=local_profile.source.source_id,
                         quota_bytes=EXPORT_MAX_BYTES + 2 * HEADER_LIMIT + RECOVERY_MANUAL_LIMIT,
-                        deadline=time.monotonic() + 600,
+                        deadline=time.monotonic() + 1800,
                     ) as stage:
                         result = write_backup_file(
                             stage,
