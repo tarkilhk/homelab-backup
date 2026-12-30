@@ -4,11 +4,11 @@
 results. This changes the direction for the next build. It changes no running
 job, permission, network route or data. Keep both installations and Proxmox.
 
-**Product test.** Open Cal.com, see what is protected, change the schedule,
-start a backup, follow it and find the last tested copy, all on one page.
-With the Docker VM off, DMZ and NAS must still make verifiable backups when
-their sources and storage are reachable. If either test fails, the design
-has missed the point.
+**Product test.** Open Invoice Ninja, see what is protected, change the
+schedule, start a backup, follow it and find the last tested copy on one
+page. Stop the server and restart the worker. The next backup must still
+run. Later, turn off the Docker VM and prove the NAS worker continues
+independently. The DMZ has a separate access decision below.
 
 ## What changed
 
@@ -39,7 +39,7 @@ An absent worker, missing proof, unknown current availability and a failed
 attempt each need different explanations. Drop plugin totals and global
 success percentages from the first screen.
 
-**Example detail, illustrative data**
+**Example detail, illustrative data for the later DMZ case**
 
 > **Cal.com · DMZ** — backup overdue by 12 minutes
 >
@@ -52,41 +52,37 @@ success percentages from the first screen.
 >
 > **Back up now** · Edit schedule · View recovery points
 
-Offer the approved service instances from host configuration. Choosing
-Cal.com already identifies the host, recipe and approved profile. Preview
-the next three times in the selected timezone and show when the host has
-applied the change. A viewer can inspect but cannot edit or start a backup.
-Raw cron, IDs, digests and sanitised diagnostics belong in details. No raw
-configuration, passwords or paths in the browser.
+**Three records in the server catalog.** A worker identifies a host. A
+service binds one recoverable instance to its approved source and worker.
+Each service has one schedule, enabled state, work or other tier, retention
+choice and optional filter labels. An attempt belongs directly to a service
+and records its original source, version, timing, result and snapshot.
+Manual requests start as queued attempts. No hidden tags or job records.
+Billing's DB and files form one service. The two Giteas are separate.
 
-- **Activity** is the same history across services, with filters and direct
-  links. Keep failed, partial and archived history. Search from the service
-  page first. Show the actual attempt after a manual request.
-- **Settings** contains host health, storage status, defaults, maintenance
-  and retention preview. Put per-service overrides, holds and recovery
-  instructions with the service. Keep readback and application proof
-  distinct. No web restore or encrypted expiry.
-- Replace organisational groups and tags with optional labels for filtering
-  and explicit bulk actions. A bulk schedule edit previews the named list
-  and writes the individual schedules. Adding a label later starts nothing.
-  No automatic inheritance. Flag any current dependency on dynamic groups,
-  multiple calendars or distinct retention rules before considering handover.
+Choose from approved profiles reported by expected hosts. Show hosts that
+never reported, profiles without schedules and previously known services
+that disappeared. Keep the last known inventory when a host goes offline.
+Unknown inventory stays unknown. No second expected-target list. Show the
+next three times in Asia/Singapore and exchange timestamps in UTC. Keep IDs,
+cron and sanitised diagnostics in details. No secrets or paths in the UI.
 
-**Actual model change.** One service record per recoverable instance, e.g.
-Gitea on Docker and Gitea on NAS have distinct stable identities. Bind each
-to one approved physical source and host. Give it a direct schedule, timezone,
-enabled state, priority, retention choice and optional labels. A composite
-capture such as billing covers its DB and files together. Attempts belong
-directly to the service and retain their original source, version, timing
-and outcome. Link proof to the exact immutable snapshot. No hidden target,
-tag or job creation, membership expansion or second table of user-facing
-jobs. Host ownership comes from trusted configuration, never a browser path.
+### Where existing controls go
 
-Build with a fresh disposable catalog and replace the old navigation,
-dispatch and tests together. No aliases, parallel APIs, import shims or
-automatic conversion. Original catalogs and media remain untouched.
-Inventory each old schedule, ownership, history and recovery path before
-any future cutover. An unmapped workflow stays on its existing installation.
+| [Current pages](../frontend/src/routes.tsx) | Destination and behaviour |
+| --- | --- |
+| Dashboard, Targets, Jobs | **Services** and service detail. Choose an approved instance, test connectivity on its worker, edit or disable its schedule, back up now and follow that attempt. Show exclusions and recovery instructions. |
+| Groups, Tags | Retire both editors. Optional labels filter Services only. No bulk editor or automatic inheritance. Account for dynamic membership, shared schedules, multiple calendars and policy differences before handover. |
+| Runs | **Activity** and the same history filtered on service detail. Preserve links to failed, partial and archived attempts within the new catalog. |
+| Options, Maintenance Jobs | **Settings** for theme, defaults, worker and storage health, maintenance status and policy preview. Keep service overrides on detail. Retire file scans, scheduled file cleanup and Run Cleanup for encrypted storage. |
+
+An operator can mark a snapshot held on service detail. Preview uses
+recorded snapshots, holds and proof. It cannot establish current availability,
+enforce an external prune or delete anything. Only a successful isolated
+drill can supply restore proof. Import its receipt through a trusted local
+command matching service, source, repository, snapshot and manifest digest.
+Reject mismatches. A worker readback or browser click cannot create proof.
+The web app cannot restore.
 
 ## One image, two modes
 
@@ -101,29 +97,43 @@ any future cutover. An unmapped workflow stays on its existing installation.
   No general Docker socket. A real writer pause requires bounded local
   resumption even when the worker dies. The lab lock alone cannot do that.
 
-**One outbound HTTPS exchange** per worker at a short interval carries
-heartbeat, applied schedule revision and outstanding results. The reply
-contains that host's desired schedules and any pending manual requests or
-connection tests. Use one revocable credential per host and verified TLS.
-The server scopes reads and reports to that host. Workers refuse unknown
-profiles, wrong owners and arbitrary commands. Authentication material
-stays outside UI and logs. No inbound worker ports or separate queue.
+### One outbound exchange
 
-Keep the last applied schedules and unacknowledged attempts in a small
-local SQLite file. Apply newer revisions atomically. The server shows
-**pending** until acknowledged. Lost contact leaves the prior schedule
-running, even after restart. A requested disable is not a confirmed stop.
-Never reassign by heartbeat timeout. Stop and fence the old owner before
-changing assignment. Reject manual requests on a known offline worker.
-Expire undelivered requests, deduplicate by request ID and report uncertain
-outcomes honestly. Keep one local execution per service, collapse duplicate
-scheduled occurrences and reconcile an interrupted write before another
-capture. Retry reports without repeating capture. The UI becoming unavailable
-cannot block a writer resuming.
+Workers periodically call `POST /api/v1/worker/sync` over verified HTTPS.
+Only this exact method and path use a revocable bearer token per host.
+Bind identity to the token. Isolate this handler at ingress and in the
+backend from [browser sessions](../docs/ACCESS.md) and metrics credentials.
+Keep browser origin, role and CSRF checks unchanged. No inbound worker port.
+
+- Send heartbeat, safe profile identifiers, applied revision and outstanding
+  results. Return only this host's schedules, pending backup or probe
+  requests with ID and expiry, and acknowledgements. Reject wrong owners,
+  unknown profiles and arbitrary commands. Keep tokens out of logs.
+- Use a local SQLite file for applied schedules and attempts awaiting
+  acknowledgement. Persist the catalog identity and revision with the
+  schedules. Apply newer changes atomically. A missing entry never cancels
+  work. Only an explicit disable for that service from the bound catalog
+  stops its schedule. On an empty, replaced or rolled-back catalog, keep
+  running, flag the mismatch and reject changes. Restore the original
+  catalog or reconcile the worker's applied schedules before rebinding it.
+- Show edits as **pending** until acknowledged. An offline disable can
+  leave backups running. Never reassign on timeout. Fence the former
+  owner before changing assignment. Reject manual requests to offline
+  workers. Expire undelivered requests and deduplicate retries by ID.
+  Serialise each service's captures. Persist the occurrence before starting,
+  reconcile uncertain writes and retry lost reports without another capture.
+
+Reuse the [local textfile pattern](../backend/app/primary/barrier.py) for
+worker heartbeat, verified source time and writer alarms. Test missing and
+stale data with an evaluator outside Docker. A local file alone cannot
+deliver an alert. Independent scraping and delivery are unproven. Retain
+failure email on the server once per reported failure. It can be delayed
+while the server is down.
 
 ## Backup bytes go directly to storage
 
-A Docker outage must leave the data path usable. Use one NAS destination,
+A Docker VM outage must leave the data path usable. Test with that VM's
+DNS, proxy and secret services unavailable too. Use one NAS destination,
 with an isolated repository and key per worker. The current [store](../backend/app/primary/restic.py)
 only accepts local paths. Try an existing storage endpoint if it enforces
 private access and append-only writes. No such endpoint is established
@@ -135,16 +145,20 @@ Count it explicitly in the footprint. Keep prune credentials with the
 operator. [Append-only limitations](https://restic.readthedocs.io/en/stable/060_forget.html#security-considerations-in-append-only-mode)
 still apply. Secondary copies stay outside this app.
 
-**DMZ tradeoff.** A worker that verifies with restic can read and decrypt
-its own history. This changes 025's assumption of no repository key there.
-It must have no access to other histories or NAS administration. Two narrow
-outbound paths would be needed, to the server for control and to storage
-for backup. Neither route is established. Do not reuse the logging tunnel.
-If DMZ key exposure or either route is unacceptable, leave DMZ rollout
-blocked and revisit only that path. Do not silently grant access or add
-another transfer mechanism. Keep independent offline keys and snapshot
-references. On storage failure resume writers, fail visibly and retry on
-the next scheduled opportunity. No indefinite spool or false success.
+In milestone 2 add only the restic HTTPS backend required for this trial.
+Use a trusted CA and separate storage credentials per host. Include the NAS
+worker through the same restricted endpoint so it cannot bypass policy via
+a writable directory. Keep offline keys and snapshot references separately.
+On storage failure resume writers, fail visibly and retry at the next
+scheduled opportunity. No indefinite spool or false success.
+
+**DMZ decision deferred.** A compromised worker with its own restic key
+could read historical DMZ data including deleted bookings and recordings,
+and fill its quota. This reverses 025's no-key assumption. Use synthetic
+data only. A real DMZ worker needs an explicit decision on that exposure
+and narrow outbound routes to the server and storage. Neither route is
+established. Keep the logging tunnel separate. Proceed with Docker and NAS
+independently. No second upload mechanism in this plan.
 
 ## Delivery order and evidence
 
@@ -152,21 +166,21 @@ Use isolated fixtures throughout. Follow [the repo verification ladder](../AGENT
 record results here and pause at each milestone. Keep exact drills scoped
 to the affected path. No live changes in this plan.
 
-1. **One complete service.** Start with Invoice Ninja. Change the model,
-   server, Docker worker and service screen together. Exercise a real
-   schedule and one-click backup through the local worker, including a
-   source probe, pause, history, receipt and restart-tested recovery.
-   Desktop and phone must finish without visiting an entity-management
-   page. Change a label and prove the schedule stays put. Reject a viewer
-   edit and a second owner. Kill the server, restart the worker, observe
-   a scheduled backup and report it once on reconnect.
-2. **Prove host independence.** Use the same image with separate state and
-   credentials on three simulated hosts. Prove storage access and denied
-   overwrite, delete and cross-host reads before trusting the new path.
-   Stop Docker through a due time. NAS and DMZ must capture and verify
-   independently. Test an offline disable, lost ACK, duplicate click,
-   storage outage and wrong host report. Verify stale alerts outside the
-   failed process. Confirm offline recovery without the server catalog.
+1. **Invoice Ninja only.** Use a fresh disposable catalog, one server, one
+   worker and local restic. Build Services and detail only. On desktop and
+   phone test the connection, change a schedule, follow a manual backup to
+   verified readback and match a drill receipt. Changing a label must leave
+   the schedule intact. Deny viewer edits, probes and captures. Reject wrong
+   credentials, a second owner and unknown profiles. Stop the server and
+   restart the worker. Verify the scheduled capture and local heartbeat.
+   Connect an empty replacement catalog and prove the schedule survives.
+   Reconnect the original, lose an acknowledgement and count one result.
+2. **Docker and NAS.** Use the same image with separate state and credentials.
+   Prove readback, quotas and denied overwrite, deletion and cross-host
+   reads on disposable storage. Stop the Docker VM through a due time. NAS must
+   capture and verify independently. Test pending disable, duplicate click,
+   storage outage, stale alerts and recovery without the server catalog.
+   No DMZ access decision is needed for this milestone.
 3. **Prove the work coverage and simplify the rest.** Port the two Gitea
    instances, Vaultwarden, Cal.com and Speakr first, then Standard Notes,
    Paperless and Monica. Exercise capture through the real worker and
@@ -174,6 +188,20 @@ to the affected path. No live changes in this plan.
    Repeat the [application assertions](025-work.md), protect historical
    Vaultwarden and Audiobookshelf evidence and reconcile all [21 plugins
    and operator controls](025-audit.md) before retiring replaced paths.
-   Test bulk changes, retention preview, archived history and maintenance
-   on desktop and phone. List any unsupported case explicitly. No job
-   moves as a result of an isolated success.
+   Test the DMZ role in isolation through a Docker outage. Finish Activity
+   and Settings, including retention preview, archived history, email and
+   maintenance status. Verify desktop and phone.
+
+**Replacement sequence.** Develop on a separate branch against disposable
+state. Leave plugin modules and existing coverage intact during the first
+two milestones. Run only the new application in its fixture. In milestone 3
+map each old control and test to its replacement or an explicit gap before
+removing old routes, tag dispatch and SSH code together. Ship one interface.
+No compatibility routes, catalog import or automatic conversion. Preserve
+original catalogs, schedules, histories and media on their own installations.
+Never move an unmapped workflow. No live handover is part of this plan.
+
+**Review disposition.** Neon supported the direction with revisions to
+`6aaaed3`. This draft narrows the first milestone, separates the DMZ
+decision, specifies recovery after server loss and accounts for the old
+controls. Bulk scheduling and per-service timezones are out of scope.
