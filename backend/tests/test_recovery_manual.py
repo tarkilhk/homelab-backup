@@ -269,6 +269,7 @@ def test_all_four_capture_primitives_execute_recovery_manual_instructions(
             assert kwargs["env"]["MYSQL_PWD"] == db_secret
             return subprocess.CompletedProcess(cmd, 0, stdout=b"1\n", stderr=b"")
         if prog == "mysqldump":
+            assert "--column-statistics=0" in cmd
             assert kwargs["env"]["MYSQL_PWD"] == db_secret
             kwargs["stdout"].write(
                 b"-- MySQL dump\nCREATE TABLE invoices (id INT);\nINSERT INTO invoices VALUES (101);\n"
@@ -555,3 +556,91 @@ def test_worker_rejects_corrupted_recovery_manual_readback(
     )
     res = worker.run_backup(str(svc_id), trigger="manual")
     assert res["status"] == "failed"
+
+
+def test_readonly_wal_sqlite_and_stale_scratch_cleanup(tmp_path: Path) -> None:
+    """SQLite WAL databases on read-only bind mounts still probe and back up cleanly."""
+    import tarfile
+
+    ro_dir = tmp_path / "ro_gitea"
+    ro_dir.mkdir()
+    db_file = ro_dir / "gitea.db"
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("CREATE TABLE repos (id INTEGER PRIMARY KEY, name TEXT);")
+        conn.execute("INSERT INTO repos (name) VALUES ('homelab-infra');")
+        conn.commit()
+    finally:
+        conn.close()
+    # Remove -shm if present and make the directory + files read-only (simulating Docker :ro bind).
+    shm_file = Path(f"{db_file}-shm")
+    if shm_file.exists():
+        shm_file.unlink()
+    for p in ro_dir.iterdir():
+        os.chmod(p, 0o444)
+    os.chmod(ro_dir, 0o555)
+
+    try:
+        profiles_json = tmp_path / "profiles.json"
+        profiles_json.write_text(
+            json.dumps(
+                [
+                    {
+                        "profile_id": "gitea_ro",
+                        "service_id": str(uuid4()),
+                        "source_id": str(uuid4()),
+                        "plugin_name": "gitea",
+                        "display_name": "Gitea RO",
+                        "version": "28.5.0",
+                        "scope_summary": "Gitea SQLite on :ro mount",
+                        "sqlite": {
+                            "path": str(db_file),
+                            "host_path": "/docker-apps/gitea/gitea.db",
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        loaded = load_worker_profiles(profiles_json, worker_id="docker")
+        prof = loaded[0]
+        assert isinstance(prof, LocalExportProfile)
+        assert prof.check() is True
+        assert prof.export_to_file is not None
+        out_tar = tmp_path / "gitea_ro.tar.gz"
+        prof.export_to_file(out_tar)
+        extract_dir = tmp_path / "extracted"
+        extract_dir.mkdir()
+        with tarfile.open(out_tar, "r:gz") as tar:
+            tar.extractall(extract_dir, filter="data")
+        with sqlite3.connect(str(extract_dir / "database.sqlite")) as restored:
+            assert restored.execute("PRAGMA integrity_check;").fetchone() == ("ok",)
+            assert restored.execute("SELECT name FROM repos;").fetchall() == [("homelab-infra",)]
+    finally:
+        os.chmod(ro_dir, 0o755)
+        for p in ro_dir.iterdir():
+            os.chmod(p, 0o644)
+
+    # Verify stale streaming temp files/dirs in scratch_dir are reclaimed on worker init.
+    from tests.test_control_m1 import MemoryStore
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    stale_file = scratch / ".stream-deadbeef.tmp"
+    stale_file.write_bytes(b"abandoned")
+    stale_dir = scratch / ".sqlite-abandoned"
+    stale_dir.mkdir()
+    (stale_dir / "leftover").write_bytes(b"x")
+    LocalWorker(
+        worker_id="docker",
+        state_dir=tmp_path / "wstate",
+        scratch_dir=scratch,
+        scratch_marker=uuid4(),
+        store=MemoryStore(),
+        profiles=[],
+        server_url=PUBLIC_ORIGIN,
+        token="tok",
+    )
+    assert not stale_file.exists()
+    assert not stale_dir.exists()

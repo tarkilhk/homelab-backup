@@ -174,6 +174,7 @@ def _export_mysql_and_dirs_to_file(
     cmd = [
         "mysqldump",
         "--protocol=tcp",
+        "--column-statistics=0",
         "--single-transaction",
         "--routines",
         "--triggers",
@@ -290,6 +291,41 @@ def _export_postgres_and_dirs_to_file(
 # ---------------------------------------------------------------------------
 # 3. SQLite online backup (+ optional directories)
 # ---------------------------------------------------------------------------
+def _sqlite_stat_triplet(db_path: Path) -> tuple[tuple[int, int] | None, ...]:
+    stats: list[tuple[int, int] | None] = []
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ):
+        try:
+            st = candidate.stat()
+            stats.append((st.st_size, st.st_mtime_ns))
+        except FileNotFoundError:
+            stats.append(None)
+    return tuple(stats)
+
+
+def _copy_readonly_wal_sqlite(db_path: Path, work_dir: Path) -> Path:
+    """Copy a SQLite DB + optional WAL/SHM into a writable temp dir with stability check."""
+    staged = work_dir / "ro_copy.sqlite"
+    for _ in range(3):
+        before = _sqlite_stat_triplet(db_path)
+        shutil.copyfile(db_path, staged)
+        for suffix in ("-wal", "-shm"):
+            side = Path(f"{db_path}{suffix}")
+            dest_side = Path(f"{staged}{suffix}")
+            if side.is_file():
+                shutil.copyfile(side, dest_side)
+            elif dest_side.exists():
+                dest_side.unlink()
+        after = _sqlite_stat_triplet(db_path)
+        if before == after:
+            return staged
+        time.sleep(0.2)
+    raise RuntimeError("SQLite files changed continuously during read-only WAL copy")
+
+
 def _check_sqlite_and_dirs(
     sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...]
 ) -> bool:
@@ -303,6 +339,16 @@ def _check_sqlite_and_dirs(
         with sqlite3.connect(uri, uri=True, timeout=5.0) as conn:
             row = conn.execute("PRAGMA quick_check;").fetchone()
             return bool(row and row[0] == "ok")
+    except sqlite3.OperationalError:
+        # Read-only bind mounts with active WAL cannot create/mmap -shm in place; check via temp copy.
+        try:
+            with tempfile.TemporaryDirectory(prefix=".hb-sqlite-check-") as tmp:
+                staged = _copy_readonly_wal_sqlite(db_path, Path(tmp))
+                with sqlite3.connect(str(staged), timeout=5.0) as conn:
+                    row = conn.execute("PRAGMA quick_check;").fetchone()
+                    return bool(row and row[0] == "ok")
+        except (OSError, RuntimeError, sqlite3.Error):
+            return False
     except sqlite3.Error:
         return False
 
@@ -315,17 +361,36 @@ def _export_sqlite_and_dirs_to_file(
         raise RuntimeError("SQLite database file missing")
     uri = f"file:{quote(str(db_path))}?mode=ro"
     with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".sqlite-") as work:
-        snap_path = Path(work) / "database.sqlite"
-        src = sqlite3.connect(uri, uri=True, timeout=30.0)
-        dst = sqlite3.connect(str(snap_path))
+        work_path = Path(work)
+        snap_path = work_path / "database.sqlite"
         try:
-            src.backup(dst)
-            row = dst.execute("PRAGMA integrity_check;").fetchone()
-            if not row or row[0] != "ok":
-                raise RuntimeError("SQLite snapshot failed integrity_check")
-        finally:
-            dst.close()
-            src.close()
+            src = sqlite3.connect(uri, uri=True, timeout=30.0)
+            try:
+                dst = sqlite3.connect(str(snap_path))
+                try:
+                    src.backup(dst)
+                    row = dst.execute("PRAGMA integrity_check;").fetchone()
+                    if not row or row[0] != "ok":
+                        raise RuntimeError("SQLite snapshot failed integrity_check")
+                finally:
+                    dst.close()
+            finally:
+                src.close()
+        except sqlite3.OperationalError:
+            # Read-only bind mount with WAL: copy DB + WAL + SHM stably into scratch, then backup().
+            if snap_path.exists():
+                snap_path.unlink()
+            staged = _copy_readonly_wal_sqlite(db_path, work_path)
+            src2 = sqlite3.connect(str(staged), timeout=30.0)
+            dst2 = sqlite3.connect(str(snap_path))
+            try:
+                src2.backup(dst2)
+                row = dst2.execute("PRAGMA integrity_check;").fetchone()
+                if not row or row[0] != "ok":
+                    raise RuntimeError("SQLite snapshot failed integrity_check")
+            finally:
+                dst2.close()
+                src2.close()
         with tarfile.open(dest_file, mode="w:gz") as tar:
             tar.add(snap_path, arcname="database.sqlite", recursive=False)
             _add_directories_to_tar(tar, directories)
@@ -604,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
             cacert=args.cacert,
             credentials_file=args.storage_credentials_file,
             verify_on_init=False,
+            timeout_seconds=600.0,
         )
         worker = LocalWorker(
             worker_id=args.worker_id,
