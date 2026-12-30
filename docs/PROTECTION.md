@@ -1,22 +1,17 @@
 # Backup protection facts
 
-Homelab Backup reports concrete facts for every configured target. It does not
-collapse them into a generic health score. The Dashboard and Prometheus endpoint
-both use `GET /api/v1/protection/targets` as their source of truth.
+The Dashboard and private monitoring endpoint share a protection summary for
+each active target. An independent list of expected target slugs lets the
+monitor notice a missing target even if the scheduler has forgotten it.
 
 ## What counts as a validated backup
 
-A successful target attempt counts as the latest validated backup only when the
-execution ledger contains all of the evidence produced by artifact validation:
-
-- status is `success`;
-- the artifact path is present;
-- artifact size is greater than zero; and
-- a complete SHA-256 digest is present.
-
-This evidence is recorded only after the scheduler validates the artifact and
-its required sidecar. A success-shaped row without that evidence does not hide a
-protection gap.
+A successful row must have a completion time, path, positive size and digest.
+It also needs a fresh, complete repository observation matching the configured
+store and the recorded file and sidecar. Expired copies and pending deletion
+intents cannot count. Full and read-only stores can still have readable points.
+Report write capability separately. Reading a copy does not prove that an
+application can restore it or that a second store exists.
 
 Retries remain visible as individual target attempts. Latest outcome and
 consecutive-failure calculations use the final attempt for each parent run, so a
@@ -25,16 +20,44 @@ than one current failure.
 
 ## Gap reasons
 
-Each target has either no gap or exactly one of these reasons:
+| Gap | Meaning |
+| --- | --- |
+| `not_scheduled` | No active schedule covers the target |
+| `evidence_unavailable` | Observation missing, failed, incomplete or stale |
+| `never_succeeded` | No currently verified successful point |
+| `scheduled_backup_missing` | A covered schedule was due after the last verified success |
 
-- `not_scheduled`: no enabled job currently covers the target through its tag.
-- `never_succeeded`: the target is covered, but has no validated successful backup.
-- `scheduled_backup_missing`: at least one covered schedule was due after the
-  latest validated backup and no qualifying backup has completed. An in-progress
-  covering run suppresses this reason until all of its retries and targets finish.
+An active covering run suppresses a missed schedule only for a bounded
+interval. `HB_STALE_RUN_SECONDS` defaults to six hours. Check the failed
+attempts as well as the latest readable artifact.
 
-There is no configurable freshness threshold. Freshness is derived from the
-target's actual enabled cron schedules.
+## Observer and alerting
+
+The backend runs one bounded subprocess per observation. The delay between
+scans defaults to 60 seconds, the timeout to 30 seconds, and evidence expires
+after 300 seconds. Set `HB_OBSERVER_INTERVAL_SECONDS`,
+`HB_OBSERVER_TIMEOUT_SECONDS` and `HB_OBSERVATION_MAX_AGE_SECONDS` to fit
+measured full digest verification time and monitoring cadence. Large stores
+may exceed the budget. A timeout means unknown protection. Treat missing
+data as an incident until a complete scan finishes. API readiness depends on
+SQLite. A storage failure must leave the console available for diagnosis.
+
+Supply `HB_EXPECTED_TARGETS_FILE` on the controller as a read-only JSON
+array of expected slugs, independently maintained from target discovery.
+Configure a separate monitor to alert on the following conditions.
+
+- Scrape unavailable, heartbeat absent, heartbeat older than the evidence
+  budget, or `homelab_backup_observer_scan_fresh` or
+  `homelab_backup_observer_scan_complete` equal to zero.
+- `homelab_backup_repository_identity_ok` or
+  `homelab_backup_repository_writable` equal to zero. Investigate the mount,
+  ID and free space before enabling writes. Alert on low
+  `homelab_backup_repository_free_bytes` ahead of the configured write floor.
+- Missing or invalid expectations, `homelab_backup_expected_target_stale`
+  equal to one, positive `homelab_backup_stale_running_runs` or positive
+  `homelab_backup_maintenance_last_run_failed_items`.
+
+The repository ships the metrics. No external notification route is assumed.
 
 ## Durable dispatch outcomes
 

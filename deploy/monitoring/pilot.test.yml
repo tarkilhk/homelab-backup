@@ -1,0 +1,117 @@
+rule_files: [pilot.rules.yml]
+evaluation_interval: 5m
+tests:
+  - name: UI keeps serving the last heartbeat until scheduling resumes
+    interval: 1m
+    input_series:
+      - series: &up 'up{job="homelab_backup",instance="docker"}'
+        values: '1x20'
+      - series: &heartbeat 'homelab_backup_scheduler_heartbeat_timestamp_seconds{job="homelab_backup",instance="docker"}'
+        values: '0+60x5 300x9 960+60x4'
+      - series: &cut 'homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="docker"}'
+        values: '0+60x5 300x14'
+    alert_rule_test:
+      - alertname: HomelabBackupSchedulerMissing
+        eval_time: 10m
+        exp_alerts: []
+      - alertname: HomelabBackupSchedulerMissing
+        eval_time: 15m
+        exp_alerts: &docker
+          - exp_labels:
+              job: homelab_backup
+              instance: docker
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupBillingOverdue
+        eval_time: 15m
+        exp_alerts: []
+      - alertname: HomelabBackupSchedulerMissing
+        eval_time: 20m
+        exp_alerts: []
+
+  - name: Verification stops but scheduling continues
+    interval: 1m
+    input_series:
+      - series: *up
+        values: '1x40'
+      - series: *heartbeat
+        values: '0+60x40'
+      - series: *cut
+        values: '0+60x5 300x29 2100x4'
+    alert_rule_test:
+      - alertname: HomelabBackupBillingOverdue
+        eval_time: 30m
+        exp_alerts: []
+      - alertname: HomelabBackupBillingOverdue
+        eval_time: 35m
+        exp_alerts: *docker
+      - alertname: HomelabBackupSchedulerMissing
+        eval_time: 35m
+        exp_alerts: []
+      - alertname: HomelabBackupBillingOverdue
+        eval_time: 40m
+        exp_alerts: []
+
+  - name: New catalog has no evidence
+    interval: 1m
+    input_series:
+      - series: *up
+        values: '1x5'
+      - series: *heartbeat
+        values: '0x5'
+      - series: *cut
+        values: '0x5'
+    alert_rule_test: &both
+      - alertname: HomelabBackupSchedulerMissing
+        eval_time: 5m
+        exp_alerts: *docker
+      - alertname: HomelabBackupBillingOverdue
+        eval_time: 5m
+        exp_alerts: *docker
+
+  - name: Scrape still succeeds but gauges have disappeared
+    interval: 1m
+    input_series:
+      - series: *up
+        values: '1x5'
+      - series: *heartbeat
+        values: '0+60x3 stale'
+      - series: *cut
+        values: '0+60x3 stale'
+    alert_rule_test: *both
+
+  - name: Entire Docker host vanishes while NAS still reports
+    interval: 1m
+    input_series:
+      - series: 'up{job="homelab_backup",instance="tarkilnas"}'
+        values: '1x5'
+      - series: 'homelab_backup_scheduler_heartbeat_timestamp_seconds{job="homelab_backup",instance="tarkilnas"}'
+        values: '0+60x5'
+      - series: 'homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="tarkilnas"}'
+        values: '0+60x5'
+    alert_rule_test: *both
+
+  - name: Source recovery deadline expires during central host loss and clears on verified recovery
+    interval: 1m
+    input_series:
+      - series: 'homelab_backup_resume_deadline_seconds{instance="dmz",service="speakr"}'
+        values: '305x10 stale'
+      - series: 'homelab_backup_resume_deadline_seconds{instance="nas",service="vaultwarden"}'
+        values: '305x4 stale'
+    alert_rule_test:
+      - alertname: HomelabBackupWriterResumeUnconfirmed
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: HomelabBackupWriterResumeUnconfirmed
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels:
+              instance: dmz
+              service: speakr
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupWriterResumeUnconfirmed
+        eval_time: 15m
+        exp_alerts: []

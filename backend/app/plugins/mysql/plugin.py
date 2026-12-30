@@ -124,8 +124,6 @@ class MySQLPlugin(BackupPlugin):
         if target.mode != "source":
             raise ValueError("MySQL backup requires a source target")
         identity = await probe_mysql(target)
-        meta = context.metadata or {}
-        target_slug = meta.get("target_slug") or str(context.target_id)
 
         # Run mysqldump directly (installed in container) instead of via Docker
         # Use MYSQL_PWD environment variable for password (same pattern as PostgreSQL)
@@ -155,12 +153,9 @@ class MySQLPlugin(BackupPlugin):
         ]
 
         self._logger.info(
-            "mysql_backup_start | job_id=%s target_id=%s target_slug=%s host=%s artifact=%s",
+            "mysql_backup_start | job_id=%s target_id=%s",
             context.job_id,
             context.target_id,
-            target_slug,
-            host,
-            "<pending>",
         )
 
         with create_backup_artifact(
@@ -226,12 +221,11 @@ class MySQLPlugin(BackupPlugin):
                     )
                     error_file.seek(0)
                     stderr_data = error_file.read(MAX_ERROR_BYTES + 1)
-            except OSError as exc:
+            except OSError:
                 self._logger.error(
-                    "mysqldump_exec_error | job_id=%s target_id=%s error=%s",
+                    "mysqldump_exec_error | job_id=%s target_id=%s",
                     context.job_id,
                     context.target_id,
-                    exc,
                 )
                 raise
             if returncode != 0:
@@ -275,13 +269,10 @@ class MySQLPlugin(BackupPlugin):
             raise FileNotFoundError(f"Artifact not found: {artifact_path}")
 
         self._logger.info(
-            "mysql_restore_start | job_id=%s source=%s dest=%s host=%s database=%s artifact=%s",
+            "mysql_restore_start | job_id=%s source=%s dest=%s",
             context.job_id,
             context.source_target_id,
             context.destination_target_id,
-            host,
-            database,
-            artifact_path,
         )
 
         # Run mysql directly (same pattern as PostgreSQL with psql)
@@ -377,13 +368,12 @@ class MySQLPlugin(BackupPlugin):
                 )
                 error_file.seek(0)
                 stderr_data = error_file.read(MAX_ERROR_BYTES + 1)
-        except OSError as exc:
+        except OSError:
             self._logger.error(
-                "mysql_restore_exec_error | job_id=%s source=%s dest=%s error=%s",
+                "mysql_restore_exec_error | job_id=%s source=%s dest=%s",
                 context.job_id,
                 context.source_target_id,
                 context.destination_target_id,
-                exc,
             )
             raise
 

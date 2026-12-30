@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "homelab-backup"
-version = "0.4.4"
+version = "0.5.0"
 description = "Homelab backup system with plugin architecture"
 authors = [
     {name = "Homelab Backup Team", email = "team@homelab-backup.com"}
@@ -31,6 +31,9 @@ dependencies = [
 classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
 ]
+
+[project.scripts]
+homelab-backup = "app.control.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["app*"]

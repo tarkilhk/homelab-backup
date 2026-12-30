@@ -5,6 +5,41 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- **Autonomous per-host workers and central service-first control plane (Plan 026):**
+  - Single backend image supporting `homelab-backup server`, `homelab-backup worker`, and
+    `homelab-backup import-receipt` CLI modes.
+  - Central SQLite catalog (`homelab_backup_control.db`, distinct from legacy catalogs)
+    storing **Workers**, **Services**, and **Attempts** only, with zero source access,
+    zero repository encryption keys, and zero retention/deletion privileges.
+  - Outbound-only HTTPS worker synchronization (`POST /api/v1/worker/sync`) isolated
+    from browser sessions (`404` on browser ingress) and metrics credentials.
+  - Autonomous local worker scheduling (APScheduler + `worker_state.db`) that continues
+    capturing and writing atomic Prometheus textfile heartbeats (`worker_heartbeat.prom`)
+    even during central server outages.
+  - Verified HTTPS append-only `restic 0.16.4` storage client (`--no-cache`, `--cacert`,
+    credentials in scrubbed env only, stable `service=<uuid>` snapshot tags for native
+    `homelab-infra` `restic forget`/`prune`).
+  - External Prometheus worker alerting rules (`deploy/monitoring/workers.rules.yml`)
+    validated with `promtool`.
+  - Redesigned three-screen service-first web console (**Services**, **Activity**,
+    **Settings**) with direct per-service schedules, probes, manual backups, archiving,
+    and deduplicated redacted failure email notifications.
+  - Isolated container-restart drills verifying all 8 work services (Invoice Ninja,
+    Cal.com, Docker Gitea, NAS Gitea, Standard Notes, Paperless-ngx, Monica, Speakr)
+    end-to-end through `LocalWorker`, verified HTTPS append-only storage, offline
+    extraction, and `homelab-backup import-receipt`.
+
+### Changed
+
+- Retired legacy tag-dispatch Jobs/Groups/Tags/Targets/Runs/Maintenance screens and
+  routes, SSH pull execution (`app/primary/pull.py`), and in-app retention cleanup
+  scheduling (now owned by native `restic 0.16.4` on the NAS via `homelab-infra`).
+  All 21 backup plugin modules remain preserved under `backend/app/plugins/`.
+
 ## [0.4.4] - 2026-12-15
 
 ### Fixed
@@ -205,7 +240,9 @@ All notable changes to Homelab Backup are recorded here. This project follows
 - Repaired Pi-hole v6 authentication and current database, Servarr, Jellyfin,
   Invoice Ninja, Vaultwarden, and WordPress backup behavior.
 
-[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.4...v0.5.0
+[0.4.4]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.0...v0.4.4
 [0.4.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.1...v0.3.2

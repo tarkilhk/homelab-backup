@@ -12,6 +12,7 @@ import importlib
 import inspect
 import logging
 import os
+import re
 from types import ModuleType
 from typing import Dict, Iterable, List, Optional, Type
 
@@ -69,9 +70,9 @@ def _discover_plugins() -> Dict[str, Type[BackupPlugin]]:
         try:
             pkg = importlib.import_module(module_base)
             candidates.extend(list(_iter_subclasses_in_module(pkg)))
-        except Exception as exc:
+        except Exception:
             # Elevate to error so operational issues surface clearly in logs
-            logger.error("Plugin import failed for %s: %s", module_base, exc, exc_info=True)
+            logger.error("Plugin import failed for %s", module_base)
             continue
 
         # If not found on package level, try conventional `.plugin` module
@@ -79,10 +80,8 @@ def _discover_plugins() -> Dict[str, Type[BackupPlugin]]:
             try:
                 mod = importlib.import_module(f"{module_base}.plugin")
                 candidates.extend(list(_iter_subclasses_in_module(mod)))
-            except Exception as exc:
-                logger.error(
-                    "Plugin import failed for %s.plugin: %s", module_base, exc, exc_info=True
-                )
+            except Exception:
+                logger.error("Plugin import failed for %s.plugin", module_base)
                 continue
 
         if not candidates:
@@ -155,6 +154,8 @@ def list_plugins() -> List[dict]:
 
 def get_plugin_schema_path(key: str) -> Optional[str]:
     """Return absolute schema.json path for the plugin if present."""
+    if not re.fullmatch(r"[a-z0-9_]+", key) or key not in _REGISTRY:
+        return None
     base_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
     schema_path = os.path.join(base_dir, "plugins", key, "schema.json")
     return schema_path if os.path.exists(schema_path) else None

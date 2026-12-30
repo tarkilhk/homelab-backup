@@ -34,6 +34,6 @@
       "minLength": 1,
       "pattern": "^\\S+$"
     },
-    "password": { "type": "string", "title": "Password", "minLength": 1 }
+    "password": { "writeOnly": true, "type": "string", "title": "Password", "minLength": 1 }
   }
 }

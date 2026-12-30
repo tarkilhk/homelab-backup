@@ -7,6 +7,8 @@ This repository is agent-ready. Use this document as your entry point for rules,
 - Contributing workflow: `CONTRIBUTING.md`
 - Backend readme: `backend/README.md`
 - Frontend readme: `frontend/README.md`
+- Approved profiles and authenticated request path in `docs/ACCESS.md`
+- SQLite upgrades and isolated drills in `docs/RECOVERY.md`
 
 If you are asked to add a new backup plugin, follow `ADDING_PLUGINS.md` exactly. It defines the authoritative interfaces, discovery contract, schema expectations, and required tests.
 
@@ -20,8 +22,24 @@ If you are asked to add a new backup plugin, follow `ADDING_PLUGINS.md` exactly.
   atomically under `/backups/<target_slug>/<YYYY-MM-DD>/` and write its sidecar.
   Return `{ "artifact_path": "..." }` only after the helper completes.
 - Every new backup capability must include a restore workflow and declare an
-  accurate `restore_capability`. Prove restores only against an isolated local
-  destination; production restores are forbidden.
+  accurate `restore_capability`. Use `backend/tests/restore_lab.py` with an
+  in-memory catalog and a disposable fixture-bound destination. Keep restore
+  dispatch outside the application package. Production restores are forbidden.
+
+- The [isolated billing pilot](docs/OFFLINE-KIT.md) uses the release's
+  private staging version of `write_backup_bytes` in `app.primary.artifacts`.
+  Only a verified encrypted snapshot earns success. Keep Docker access
+  and application restore in disposable tests. Use the [local verification
+  skill](.agents/skills/verify-homelab-backup/SKILL.md).
+
+### Mandatory design rule — no overengineering
+
+Choose the simplest design that meets the recovery and operator requirements.
+Before adding a service, worker, protocol or abstraction, identify the concrete
+workload, the failure it prevents and why existing tools cannot handle it.
+Before removing a capability, account for the affected services, operator
+workflows and recovery evidence. A smaller codebase alone is insufficient.
+See [Plan 025](plans/025-homelab-backup.md) for the proposed direction.
 
 ### Verification economy
 
@@ -49,21 +67,28 @@ duplicate implementation or verification across agents.
 - Plugin contract and discovery are defined under `backend/app/core/plugins/` and `backend/app/plugins/`.
 - Tests live in `backend/tests/` and use `pytest`/`pytest-asyncio`. Prefer `httpx.MockTransport` for HTTP-based plugins.
 
+- Database upgrades use the versioned transaction in `backend/app/core/db.py`.
+  Test upgrades on disposable databases and preserve all historical ownership.
+- Use the `approved_profile` and `proxy_headers` pytest fixtures for local
+  source and session inputs. Keep authentication enabled in route tests.
+
 ### Plugin connectivity failures
 
-`test()` returns `True` only after complete success and raises a specific,
-user-facing exception for every failure. The canonical exception mapping,
-redaction rules, and test examples live in `ADDING_PLUGINS.md`; keep them in one
-place so the API and target form receive useful errors without documentation
-drift.
+`test()` returns `True` only after complete success and raises a specific
+exception on failure. `backend/app/core/profiles.py` resolves the approved
+source and maps failures to safe public messages. See `ADDING_PLUGINS.md`
+for the exception mapping and probe test examples. No web task may require
+an unrestricted Docker socket or arbitrary host commands.
 
 ### Frontend specifics (high level)
-- The Targets UI renders plugin config forms from each plugin's `schema.json`.
-- Keep schemas flat and simple; use titles, defaults as hints, and required fields where appropriate.
+- Targets selects an approved `profile_id`. Keep credentials and arbitrary
+  configuration out of frontend payloads, logs, responses and fixtures.
+- Plugin schemas validate server-owned configuration. Mark secret fields
+  `writeOnly` and omit credential defaults and examples.
 
 ### Typical tasks and where to look
 - Add a new backup plugin: See `ADDING_PLUGINS.md` (includes scaffolding, schema, tests, and artifact conventions).
-- Update plugin schema/UI: Update the plugin's `schema.json` and validate rendering in `frontend/src/pages/Targets.tsx`.
+- For schema and probe changes, exercise the [profile tests](plans/024-v2/features/probes.md) and preserve the safe response contract.
 - Extend backend APIs: Follow patterns in `backend/app/api/` and ensure tests cover new routes.
 - Maintenance jobs: Scheduled maintenance tasks (e.g., retention cleanup) are tracked separately from backup jobs. See `backend/app/models/maintenance.py`, `backend/app/services/maintenance.py`, and `backend/app/api/maintenance.py`. Maintenance jobs use deterministic `key` identifiers (never hardcode numeric IDs).
 

@@ -88,7 +88,7 @@ class PostgreSQLPlugin(BackupPlugin):
                     await publish_postgresql_artifact(artifact, self, context)
                 artifact_bytes = artifact.final_path.stat().st_size
         except TimeoutError as exc:
-            _LOG.exception(
+            _LOG.error(
                 "postgresql_backup_failed | job_id=%s target_id=%s duration_ms=%d",
                 context.job_id,
                 context.target_id,
@@ -98,7 +98,7 @@ class PostgreSQLPlugin(BackupPlugin):
                 f"PostgreSQL backup timed out after {BACKUP_TIMEOUT_SECONDS:g} seconds"
             ) from exc
         except BaseException:
-            _LOG.exception(
+            _LOG.error(
                 "postgresql_backup_failed | job_id=%s target_id=%s duration_ms=%d",
                 context.job_id,
                 context.target_id,
@@ -152,7 +152,7 @@ class PostgreSQLPlugin(BackupPlugin):
                 )
                 artifact_bytes = int((context.metadata or {})["artifact_bytes"])
         except TimeoutError as exc:
-            _LOG.exception(
+            _LOG.error(
                 "postgresql_restore_failed | job_id=%s source=%s dest=%s duration_ms=%d",
                 context.job_id,
                 context.source_target_id,
@@ -163,7 +163,7 @@ class PostgreSQLPlugin(BackupPlugin):
                 f"PostgreSQL restore timed out after {RESTORE_TIMEOUT_SECONDS:g} seconds"
             ) from exc
         except BaseException:
-            _LOG.exception(
+            _LOG.error(
                 "postgresql_restore_failed | job_id=%s source=%s dest=%s duration_ms=%d",
                 context.job_id,
                 context.source_target_id,

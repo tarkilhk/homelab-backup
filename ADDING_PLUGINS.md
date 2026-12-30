@@ -7,9 +7,10 @@ source of truth:
 - `backend/app/core/plugins/base.py` — contexts and plugin interface
 - `backend/app/core/plugins/artifacts.py` — artifact publication and validation
 - `backend/app/core/plugins/loader.py` — discovery
-- `backend/app/services/restores.py` — restore orchestration and result contract
+- `backend/app/core/profiles.py` — approved source resolution and safe diagnostics
+- `backend/tests/restore_lab.py` — isolated test orchestration and result contract
 - `backend/app/api/plugins.py` — discovery, schema, and connectivity API
-- `frontend/src/pages/Targets.tsx` — schema-driven target form
+- `frontend/src/pages/Targets.tsx` — approved source selector
 
 Do not copy an old plugin merely because it is similar. Confirm that it still
 follows this contract first.
@@ -94,52 +95,72 @@ from .plugin import ExamplePlugin
 __all__ = ["ExamplePlugin"]
 ```
 
-The folder name is the stable plugin key. A schema stays flat because the
-Targets UI renders simple properties:
+The folder name is the stable plugin key. Provide a flat schema for
+server-side source validation. Give secret fields a `writeOnly` annotation.
+The schema is visible to authenticated readers.
 
 ```json
 {
   "type": "object",
+  "additionalProperties": false,
   "required": ["base_url", "api_key"],
   "properties": {
     "base_url": {
       "type": "string",
       "format": "uri",
-      "title": "Base URL",
-      "default": "http://service.local"
+      "title": "Base URL"
     },
     "api_key": {
       "type": "string",
-      "title": "API Key"
+      "title": "API Key",
+      "writeOnly": true,
+      "minLength": 1
     }
   }
 }
 ```
 
-Defaults are hints, not persisted values. Never place a credential in a
-default. Validate required values as the documented type; avoid coercing absent
-values into strings such as `"None"`.
+Use defaults only as hints for non-sensitive options. Omit credentials
+from defaults, examples and descriptions. Validate values without
+coercing absent fields into strings. Where modes are supported, only
+`source` can be bound through the application.
 
 ## 4. Implement configuration and connectivity
 
-`validate_config()` performs deterministic shape validation. `test()` exercises
-the smallest real, non-destructive path that proves the configured mechanism is
-usable. It follows this result contract:
+`validate_config()` checks the required types and values. An operator
+can select an ID from `GET /api/v1/plugins/profiles`. The list contains
+only IDs and plugin names. Infrastructure owns endpoints, paths, credentials
+and executables in [the source file](docs/ACCESS.md#source-profiles).
+Test the following contract through the authenticated API fixture.
 
-- success: return `True`;
-- invalid input: raise `ValueError`;
-- missing local resource: raise `FileNotFoundError`;
-- network failure: raise `ConnectionError`;
-- vendor, driver, command, authentication, or response failure: raise
-  `RuntimeError` with a concise user-facing message.
+| Request | JSON body |
+| --- | --- |
+| `POST /api/v1/targets/` | `{"name":"Example","profile_id":"example"}` |
+| `PUT /api/v1/targets/{id}` | A name, an approved profile ID, or both |
+| `POST /api/v1/plugins/{key}/test` | `{"profile_id":"example"}` |
+| `POST /api/v1/targets/{id}/test` | No body or query parameters |
 
-The API exposes exception text to the target form, so redact URLs and messages
-that may contain passwords, tokens, cookies, signatures, or query credentials.
+The server resolves the profile at use time. Reject unknown IDs, schema
+mismatches, unbound targets and probe overrides before plugin I/O. A plugin
+that needs privileged execution must be excluded from the web scheduler.
+See [the current exclusions](docs/ACCESS.md#host-privileges-unavailable-in-the-web-scheduler).
 
-HTTP clients default to `follow_redirects=False`. If the vendor requires a
-redirect, validate its destination origin before resending any secret-bearing
-header. Give every request, poll loop, subprocess, and Docker operation a
-deadline and ensure timed-out or cancelled child work has stopped.
+`test()` performs a minimal, non-destructive check and returns `True` only
+after complete success. Raise a specific exception on failure. The public
+probe result uses a fixed message for each class.
+
+| Exception | Operator message |
+| --- | --- |
+| `ValueError` or `FileNotFoundError` | Check the approved source configuration |
+| `PermissionError` | Source access denied |
+| `TimeoutError` | Connection timed out |
+| `ConnectionError` | Cannot connect to the approved source |
+| `RuntimeError` or any other failure | Connection test failed |
+
+Never include configuration, URLs containing credentials, tokens, cookies
+or raw response bodies in logs or diagnostics. Keep HTTP redirects disabled
+and reject attempts to redirect probes outside the approved source. Bound
+each request, poll loop and subprocess. Ensure cancelled child work stops.
 
 ## 5. Publish the artifact transactionally
 
@@ -202,8 +223,11 @@ Choose the honest capability:
 - `partial`: the plugin performs the strongest safe workflow, but a documented
   vendor limitation prevents complete proof.
 
-Restore implementations receive a staged, hash-verified artifact from
-`RestoreService`. They still validate the vendor payload before changing the
+Only the test lab dispatches restores. The fixture supplies an in-memory
+SQLite catalog, an absolute artifact root and a single fixed disposable
+destination to `RestoreService`. Keep production credentials, mounts and
+networks out of the lab. Plugins receive a staged, hash-verified artifact
+and still validate the vendor payload before changing the
 destination. A destructive restore must:
 
 1. reject unsafe paths, links, archive members, and incompatible artifacts;
@@ -215,9 +239,8 @@ destination. A destructive restore must:
 7. return `{"status": "success"}`, `{"status": "partial"}`, or
    `{"status": "failed"}` with a secret-safe message.
 
-Backups and restores for the same target are centrally serialized. Do not add a
-second plugin-local locking scheme unless the vendor has a cross-target shared
-resource and the need is demonstrated by a concurrency test.
+The lab uses target operation locks. Keep destination identity independent
+of archive metadata. Test substitution attempts before accessing the file.
 
 ## 7. Cover the contract with tests
 
@@ -259,14 +282,13 @@ npm run build
 
 ## 8. Verify discovery and perform drills
 
-With a local backend running, verify the public API:
+Use mocked transports and synthetic credentials to verify both profile
+routes, permission denials and diagnostics. From `backend/` run the
+[probe checks](plans/024-v2/features/probes.md) and the lab contract.
 
-```bash
-curl -fsS http://localhost:8080/api/v1/plugins/
-curl -fsS http://localhost:8080/api/v1/plugins/<plugin_key>/schema
-curl -fsS -X POST http://localhost:8080/api/v1/plugins/<plugin_key>/test \
-  -H 'content-type: application/json' \
-  --data '{"base_url":"http://service.local","api_key":"example"}'
+```sh
+.venv/bin/pytest -q tests/test_plugin_schema_privacy.py tests/test_api/test_profile_privacy.py
+.venv/bin/pytest -q tests/test_api/test_restores_api.py tests/test_services/test_restores_service.py
 ```
 
 Run two consecutive local drills against fresh isolated destinations. For each

@@ -1,0 +1,41 @@
+# External Prometheus alert rules for autonomous per-host workers (Plan 026).
+# Evaluate outside Docker so loss of the Docker VM still alerts reliably.
+groups:
+  - name: homelab-backup-worker-alerts
+    interval: 5m
+    rules:
+      - alert: HomelabBackupWorkerHeartbeatStale
+        expr: |
+          homelab_backup_worker_heartbeat_timestamp_seconds <= 0
+          or (time() - homelab_backup_worker_heartbeat_timestamp_seconds) > 5 * 60
+        labels: &worker_routing
+          severity: warning
+          team: homelab
+          scope: backups
+
+      - alert: HomelabBackupDockerWorkerAbsent
+        expr: |
+          absent(homelab_backup_worker_heartbeat_timestamp_seconds{worker="docker"})
+        labels: *worker_routing
+
+      - alert: HomelabBackupNasWorkerAbsent
+        expr: |
+          absent(homelab_backup_worker_heartbeat_timestamp_seconds{worker="nas"})
+        labels: *worker_routing
+
+      # Evaluates each enabled service against its own scheduled interval + verification grace,
+      # and alerts when an enabled service has never produced a verified cut (timestamp == 0).
+      - alert: HomelabBackupServiceVerifiedCutOverdue
+        expr: |
+          homelab_backup_service_verified_cut_timestamp_seconds <= 0
+          or (time() - homelab_backup_service_verified_cut_timestamp_seconds)
+             > on(worker, service_id) homelab_backup_service_expected_interval_seconds
+        labels: *worker_routing
+
+      - alert: HomelabBackupWorkerCatalogMismatch
+        expr: homelab_backup_worker_catalog_mismatch == 1
+        labels: *worker_routing
+
+      - alert: HomelabBackupWriterResumeUnconfirmed
+        expr: time() > homelab_backup_resume_deadline_seconds
+        labels: *worker_routing

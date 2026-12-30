@@ -38,3 +38,17 @@ def test_plugin_compatibility_map_does_not_report_pre_release_state() -> None:
     assert "Jellyfin and WordPress cannot be configured there yet" not in compatibility
     assert "Current program scope excludes WordPress" in compatibility
     assert "production restore" in compatibility.lower()
+
+
+def test_guides_use_the_authenticated_profile_and_lab_contract() -> None:
+    guide = (REPOSITORY_ROOT / "ADDING_PLUGINS.md").read_text()
+    access = (REPOSITORY_ROOT / "docs/ACCESS.md").read_text()
+    recovery = (REPOSITORY_ROOT / "docs/RECOVERY.md").read_text()
+    assert "/api/v1/plugins/profiles" in guide
+    assert '{"profile_id":' in guide
+    assert "backend/tests/restore_lab.py" in guide and "restore_lab.py" in recovery
+    assert "HB_SESSION_URL" in access and "auth_request" in access
+    assert "HB_PROFILES_FILE" in access
+    assert "plugin_drill.py" not in recovery
+    assert "Restore page" not in recovery
+    assert "http://localhost:8080" not in guide

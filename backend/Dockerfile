@@ -1,3 +1,17 @@
+FROM python@sha256:bb3a5d38989ec658710f06b08bc23cb78d079eb852405e42b124fdf430281454 AS tools
+ADD --checksum=sha256:e7086cc037f42ce18fbfd8e27197a492755e335e5e89fc22b75d0b1bbe81bd43 \
+    https://archive.ubuntu.com/ubuntu/pool/universe/r/restic/restic_0.16.4-2ubuntu0.24.04.3_amd64.deb /tmp/restic.deb
+RUN dpkg-deb -x /tmp/restic.deb /tools && echo '9b3220dcd4b60ed28e65f4c82641a4411835f4edb8071646aa06b931f3ff092e  /tools/usr/bin/restic' | sha256sum -c -
+
+FROM python@sha256:bb3a5d38989ec658710f06b08bc23cb78d079eb852405e42b124fdf430281454 AS reader
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+COPY --from=tools /tools/usr/bin/restic /usr/local/bin/restic
+RUN pip install --no-cache-dir pydantic==2.11.10
+COPY app/primary/ app/primary/
+USER 65534
+ENTRYPOINT ["python", "-m", "app.primary.reader"]
+
 FROM mysql@sha256:3e5649c69e6d75cf88fc6f8f39f877453faa4e5167b5e648007e45f54bb17f6b AS mysql-client
 FROM postgres@sha256:714b08dd70c05160db032e4321033ac4e5b6328935b2d03ed419c3a898aa8219 AS postgres16-client
 FROM postgres@sha256:b939b3851e2cccb017dc4497af63b15e34efa57fba036548773c53b2f16a8871 AS postgres-client
@@ -50,6 +64,8 @@ RUN ln -s /usr/bin/mariadb-check /usr/local/bin/mysqlcheck \
     && ln -s /usr/local/lib/libpq.so.5.18 /usr/local/lib/libpq.so.5 \
     && ldconfig
 
+COPY --from=tools /tools/usr/bin/restic /usr/local/bin/restic
+
 # Copy dependency files
 COPY pyproject.toml ./
 
@@ -62,7 +78,8 @@ COPY app/ ./app/
 COPY migrations/ ./migrations/
 
 # Create non-root user
-RUN useradd --create-home --shell /bin/bash app && chown -R app:app /app
+RUN useradd --create-home --shell /bin/bash app && chown -R app:app /app \
+    && chmod -R a+rX /app/app
 USER app
 
 # Expose port

@@ -4,9 +4,8 @@ import { createBrowserRouter, RouterProvider } from 'react-router-dom'
 import { QueryClient, QueryClientProvider, QueryCache, MutationCache } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import './index.css'
-// Routes are centralized in src/routes.tsx
 import { initThemeFromStorage } from './lib/theme'
-import { ConfirmProvider } from './components/ConfirmProvider'
+import { SessionBoundary } from './components/SessionBoundary'
 import { getRoutes } from './routes'
 import { getErrorMessage } from './lib/errors'
 
@@ -38,9 +37,9 @@ const queryClient = new QueryClient({
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <ConfirmProvider>
+      <SessionBoundary>
         <RouterProvider router={router} />
-      </ConfirmProvider>
+      </SessionBoundary>
     </QueryClientProvider>
   </StrictMode>,
 )

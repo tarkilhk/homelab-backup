@@ -1,41 +1,33 @@
-/* Design tokens as CSS variables; dark by default via data-theme attr */
 @layer base {
   :root {
-    --bg: 0 0% 100%;
+    color-scheme: light;
+    --bg: 216 33% 97%;
     --card: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --border: 214.3 31.8% 91.4%;
-    --ring: 215 20% 65%;
-    /* Accent default teal (shared token); runtime sets per-theme defaults via ACCENT_HSL */
-    --accent: 174 60% 45%;
+    --foreground: 213 44% 18%;
+    --muted: 213 35% 94%;
+    --muted-foreground: 214 18% 39%;
+    --border: 214 27% 86%;
+    --accent: 217 91% 60%;
     --accent-foreground: 0 0% 100%;
-    --accent-soft: 174 60% 45% / 0.12;
-    /* Card surface mixes background (70%) with accent (30%) */
-    --card-surface: color-mix(in oklab, hsl(var(--bg)) 70%, hsl(var(--accent)) 30%);
-    /* Adaptive alphas for overlays and glows (light theme defaults) */
-    --card-overlay-alpha: 0.16;
-    --card-glow-1: 0.12;
-    --card-glow-2: 0.08;
+    --accent-soft: hsl(var(--accent) / .12);
+    --action: color-mix(in srgb, hsl(var(--accent)) 62%, #102139);
+    --ring: var(--accent);
+    --card-surface: hsl(var(--card));
+    --good: #08735f;
+    --warn: #a5480e;
+    --danger: #b62e39;
   }
-
   [data-theme="dark"] {
-    --bg: 224 71% 4%;
-    /* Make cards stand out more from the app background */
-    --card: 224 71% 10%;
-    --foreground: 213 31% 91%;
-    --muted: 223 47% 11%;
-    --muted-foreground: 215.4 16.3% 65.9%;
-    --border: 216 34% 17%;
-    --ring: 216 34% 24%;
-    /* Keep same mixing rule so it responds to accent changes */
-    --card-surface: color-mix(in oklab, hsl(var(--bg)) 70%, hsl(var(--accent)) 30%);
-    /* In dark theme, clamp toward background by reducing overlay/glow alphas to avoid too-bright cards */
-    --card-overlay-alpha: 0.10; /* was 0.16 for light */
-    --card-glow-1: 0.10;       /* top-left glow */
-    --card-glow-2: 0.06;       /* bottom-right glow */
+    color-scheme: dark;
+    --bg: 212 44% 10%;
+    --card: 212 35% 15%;
+    --foreground: 210 38% 94%;
+    --muted: 213 28% 21%;
+    --muted-foreground: 212 24% 72%;
+    --border: 214 22% 28%;
+    --action: color-mix(in srgb, hsl(var(--accent)) 46%, white);
+    --good: #61dbc4;
+    --warn: #ffc17d;
+    --danger: #ff9898;
   }
 }
-
-

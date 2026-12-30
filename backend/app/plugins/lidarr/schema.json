@@ -11,6 +11,7 @@
       "pattern": "^https?://[^/?#]+$"
     },
     "api_key": {
+      "writeOnly": true,
       "type": "string",
       "title": "API Key",
       "minLength": 1

@@ -1,0 +1,101 @@
+rule_files: [workers.rules.yml]
+evaluation_interval: 5m
+tests:
+  - name: Docker VM disappears while NAS worker keeps backing up independently on hourly cadence
+    interval: 1m
+    input_series:
+      - series: 'homelab_backup_worker_heartbeat_timestamp_seconds{worker="nas"}'
+        values: '0+60x45'
+      - series: 'homelab_backup_service_verified_cut_timestamp_seconds{worker="nas",service_id="svc-nas-gitea"}'
+        values: '0x1 60x44'
+      - series: 'homelab_backup_service_expected_interval_seconds{worker="nas",service_id="svc-nas-gitea"}'
+        values: '4200x45'
+      - series: 'homelab_backup_worker_catalog_mismatch{worker="nas"}'
+        values: '0x45'
+    alert_rule_test:
+      - alertname: HomelabBackupDockerWorkerAbsent
+        eval_time: 10m
+        exp_alerts:
+          - exp_labels:
+              worker: docker
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupNasWorkerAbsent
+        eval_time: 10m
+        exp_alerts: []
+      # Healthy hourly service must NOT alert at 30 minutes (interval + grace = 70m).
+      - alertname: HomelabBackupServiceVerifiedCutOverdue
+        eval_time: 30m
+        exp_alerts: []
+
+  - name: Never-verified service alerts immediately and stale/overdue services alert and recover
+    interval: 1m
+    input_series:
+      - series: 'homelab_backup_worker_heartbeat_timestamp_seconds{worker="docker"}'
+        values: '0+60x5 300x9 960+60x30'
+      - series: 'homelab_backup_worker_heartbeat_timestamp_seconds{worker="nas"}'
+        values: '0+60x45'
+      - series: 'homelab_backup_service_verified_cut_timestamp_seconds{worker="nas",service_id="svc-never"}'
+        values: '0x45'
+      - series: 'homelab_backup_service_expected_interval_seconds{worker="nas",service_id="svc-never"}'
+        values: '4200x45'
+      - series: 'homelab_backup_service_verified_cut_timestamp_seconds{worker="nas",service_id="svc-nas-vault"}'
+        values: '0+60x5 300x29 2100x10'
+      - series: 'homelab_backup_service_expected_interval_seconds{worker="nas",service_id="svc-nas-vault"}'
+        values: '1500x45'
+      - series: 'homelab_backup_worker_catalog_mismatch{worker="nas"}'
+        values: '0x10 1x5 0x30'
+    alert_rule_test:
+      - alertname: HomelabBackupWorkerHeartbeatStale
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels:
+              worker: docker
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupWorkerHeartbeatStale
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: HomelabBackupWorkerCatalogMismatch
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels:
+              worker: nas
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupServiceVerifiedCutOverdue
+        eval_time: 30m
+        exp_alerts:
+          - exp_labels:
+              worker: nas
+              service_id: svc-never
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupServiceVerifiedCutOverdue
+        eval_time: 35m
+        exp_alerts:
+          - exp_labels:
+              worker: nas
+              service_id: svc-never
+              team: homelab
+              scope: backups
+              severity: warning
+          - exp_labels:
+              worker: nas
+              service_id: svc-nas-vault
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupServiceVerifiedCutOverdue
+        eval_time: 40m
+        exp_alerts:
+          - exp_labels:
+              worker: nas
+              service_id: svc-never
+              team: homelab
+              scope: backups
+              severity: warning

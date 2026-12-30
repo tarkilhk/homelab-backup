@@ -134,7 +134,7 @@ class GiteaPlugin(BackupPlugin):
             )
             raise
         except Exception:
-            _LOGGER.exception(
+            _LOGGER.error(
                 "gitea_backup_failed | job_id=%s duration_seconds=%.3f",
                 context.job_id,
                 time.monotonic() - started_at,
@@ -244,7 +244,7 @@ class GiteaPlugin(BackupPlugin):
             )
             raise
         except Exception:
-            _LOGGER.exception(
+            _LOGGER.error(
                 "gitea_restore_failed | job_id=%s duration_seconds=%.3f",
                 context.job_id,
                 time.monotonic() - started_at,

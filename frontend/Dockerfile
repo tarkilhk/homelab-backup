@@ -15,8 +15,9 @@ RUN npm run build
 # 2) Runtime stage
 FROM nginx:1.27-alpine AS runner
 
-# Copy Nginx config template and entrypoint for envsubst
+# Copy Nginx config templates and entrypoint for envsubst
 COPY nginx.conf /etc/nginx/conf.d/default.conf.template
+COPY nginx.lan.conf /etc/nginx/conf.d/lan.conf.template
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
 

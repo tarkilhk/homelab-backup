@@ -1,0 +1,28 @@
+# Isolated PromQL proof for homelab-infra@5e19c473's backup scrape and alert
+# cadence. Evaluate outside Docker to detect host loss. No live provisioning.
+groups:
+  - name: homelab-backup-alerts
+    interval: 5m
+    rules:
+      - alert: HomelabBackupSchedulerMissing
+        expr: |
+          absent(homelab_backup_scheduler_heartbeat_timestamp_seconds{job="homelab_backup",instance="docker"})
+          or homelab_backup_scheduler_heartbeat_timestamp_seconds{job="homelab_backup",instance="docker"} <= 0
+          or time() - homelab_backup_scheduler_heartbeat_timestamp_seconds{job="homelab_backup",instance="docker"} > 5 * 60
+        labels: &routing
+          severity: warning
+          team: homelab
+          scope: backups
+
+      # Age the source cut, allowing 15 minutes between cuts and 10 to verify.
+      - alert: HomelabBackupBillingOverdue
+        expr: |
+          absent(homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="docker"})
+          or homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="docker"} <= 0
+          or time() - homelab_backup_billing_verified_cut_timestamp_seconds{job="homelab_backup",instance="docker"} > 25 * 60
+        labels: *routing
+
+      # A source-local textfile outlives loss of the initiating SSH client.
+      - alert: HomelabBackupWriterResumeUnconfirmed
+        expr: time() > homelab_backup_resume_deadline_seconds
+        labels: *routing

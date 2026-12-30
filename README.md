@@ -7,108 +7,61 @@ Pluggable backup orchestrator for homelab services. Define targets (Pi-hole, dat
 - Pluggable architecture: add new backup plugins easily
 - React/Vite frontend for managing targets, jobs, and runs
 - Maintenance job scheduling and execution history tracking
-- Retention cleanup with configurable policies
+- Verified retention with a preview, two-generation minimum and deletion journal
 - Dashboard protection summary and matching target-level Prometheus metrics
 
-## Deployment (Docker Compose)
+## Deployment with Docker Compose
 
-Prerequisites:
-- Docker and Docker Compose
-- A host directory for backup artifacts (e.g., `/mnt/nas/backups`)
+The [Compose stack](deploy/docker-compose.yml) expects one authenticated
+HTTPS origin, a separate login and session verification service, and a
+private network for the API. See [application access](docs/ACCESS.md) for
+the required identity headers, CSRF cookies, source file format, monitoring
+token and plugin privilege limits. The stack alone cannot issue a session.
 
-Compose and configuration files:
-- Compose file: [deploy/docker-compose.yml](deploy/docker-compose.yml)
-- Env sample: [deploy/.env.sample](deploy/.env.sample)
-- Environment file: `deploy/.env` (see sample below)
+1. Prepare persistent local SQLite storage and a mounted backup store.
+   Both host directories must exist and be writable by the backend user.
+   Verify the intended repository is mounted. Back up the SQLite database
+   consistently before an upgrade. Read the
+   [migration limits](docs/RECOVERY.md#sqlite-application-database).
+2. Populate `deploy/.env` from [the sample](deploy/.env.sample). Set
+   `HB_PUBLIC_ORIGIN`, `HB_SESSION_URL`, `HB_REPOSITORY_ID`,
+   `HB_STORAGE_DIR` and `HB_DATABASE_DIR`. Provide paths for the read-only files. Keep their contents outside Git and the environment
+   file. Use dedicated service credentials in the source profiles.
+   Provision a regular `.hb-repository-id` file **on the intended mounted
+   storage** matching `HB_REPOSITORY_ID`. Keep a separate JSON array of
+   expected slugs at `HB_EXPECTED_TARGETS_PATH`, such as `["billing-lab"]`.
+   Never initialize an empty backup path to clear a missing-mount alarm.
+3. Connect the TLS ingress to the frontend on `127.0.0.1:8081`. Keep backend
+   port 8080 private to the bridge. Use the authenticated origin for the
+   UI and `/api/docs`. Private monitoring uses the backend's `/metrics` with
+   a separate bearer token.
+4. Use matching backend and frontend images for the same revision. The
+   sample references mutable tags. Pin the intended images before deployment.
+   From the repository root, validate the Compose inputs without printing
+   rendered configuration.
 
-### Images on Docker Hub
-- Repository: [`tarkilhk/homelab-backup`](https://hub.docker.com/r/tarkilhk/homelab-backup)
-- Tags used by CI:
-  - Backend: `backend-latest`, `backend-vX.Y.Z`, `backend-sha-<shortsha>`
-  - Frontend: `frontend-latest`, `frontend-vX.Y.Z`, `frontend-sha-<shortsha>`
-
-Use Docker Compose to manage images and containers; it will pull tags as needed.
-
-The compose file references these tags. You can pin a specific tag by editing `deploy/docker-compose.yml` and changing the `image` tags.
-
-1) Create `deploy/.env` with your settings (or copy the sample first):
-
-```env
-TZ=Etc/UTC
-
-# Backend options
-LOG_LEVEL=INFO
-LOG_SQL_ECHO=0
-
-# Optional: SMTP notifications
-SMTP_HOST=
-SMTP_PORT=587
-SMTP_USER=
-SMTP_PASS=
-SMTP_FROM=
-SMTP_TO=
-SMTP_STARTTLS=true
-
-# Frontend → Backend connection
-# The frontend proxies `/api/*` to this origin. For Compose, the default works.
-# Examples: http://backend:8080 (Compose service), http://192.168.1.50:8080, https://api.example.com
-BACKEND_ORIGIN=http://backend:8080
+```sh
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml config --quiet
 ```
 
-Reminder: Within Docker Compose, services talk to each other via the service name and the container port. Set `BACKEND_ORIGIN` to `http://backend:8080` (service name + internal port), not to the host-mapped port (e.g., `http://backend:8086`). Using the host port from inside containers will lead to 502 errors from the frontend.
-
-Note: The compose file maps the SQLite database directory with a host bind mount. Update the left-hand side of the mapping to a persistent path on your host if needed (defaults to the repository's `db/` folder).
-
-2) Start the stack (Compose pulls images automatically):
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d
-```
-
-Optionally, to build locally instead of pulling prebuilt images:
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d --build
-```
-
-3) Access the services:
-- UI: `http://localhost:8081`
-- API docs (Swagger): `http://localhost:8080/api/docs`
-- Health: `http://localhost:8080/health` and `http://localhost:8080/ready`
-- Metrics: `http://localhost:8080/metrics`
-
-Note: Always use Docker Compose to run this stack. The frontend relies on the compose network to reach the backend at `http://backend:8080` (see `frontend/nginx.conf`). Running containers individually with `docker run` will require recreating the same network and service names.
-
-To stop:
-
-```bash
-docker compose -f deploy/docker-compose.yml down
-```
-
-## Configuration
-
-Environment variables consumed by the compose stack/backend:
-- `TZ`: container timezone
-- `LOG_LEVEL`: backend log level (DEBUG/INFO/WARNING/ERROR)
-
-Volumes and persistence:
-- Backups are written under `/backups/<target-slug>/<YYYY-MM-DD>/...` inside the backend container. Bind mount your host directory to `/backups` in your compose file, for example:
-
-```yaml
-services:
-  backend:
-    volumes:
-      - /mnt/nas/backups:/backups
-      - ./db:/app/db
-```
-- The SQLite database is stored under `/app/db` inside the backend container. Mount any host directory you prefer to this path in the compose file.
+A valid Compose file does not establish that the session verifier, storage
+mount or service credentials are working. The backend stores its catalog
+under `/app/db` and publishes artifacts under
+`/backups/<target-slug>/<YYYY-MM-DD>/`. The web process must never receive
+the Docker socket. **Gitea, Vaultwarden and WordPress captures are disabled**
+in this process. Keep independent protection in place for these services.
 
 ## Basic usage
-1. Open the UI at `http://<your-server-name>:8081` and create a Target.
-2. Choose a plugin and fill the configuration form.
-3. Create a Job referencing the Target and set a schedule.
-4. Run the Job manually or wait for the scheduler.
-5. Verify artifacts in your host backup directory.
+
+1. An infrastructure administrator adds an approved source to the profile
+   file. An operator opens **Targets → Add Target** and selects its ID.
+2. Use **Test connection** to check connectivity. Save the target. Rebind
+   existing **Unbound** targets explicitly. Embedded credentials cannot
+   authorize a capture.
+3. Create a job for a tag attached to the target. Check the schedule and
+   inspect the resulting run, artifact and matching recovery sidecar.
+4. Prove recovery using an isolated local drill with synthetic data.
+   Production restores are forbidden.
 
 The Dashboard shows schedule coverage, latest attempt, latest validated backup and
 artifact age, next run, consecutive failures, and any current protection gap for
@@ -120,27 +73,35 @@ for the exact semantics and metric names.
 
 Backup success means that a plugin produced a unique, non-empty artifact and that
 Homelab Backup atomically published both the artifact and its required
-`<artifact>.meta.json` recovery sidecar. Restore candidates without valid sidecar
-metadata are not exposed in the UI. When database history is available, restore
-also verifies the recorded artifact size and SHA-256 digest before invoking a
-destination plugin.
+`<artifact>.meta.json` recovery sidecar. A successful run alone cannot prove
+application recovery. Replicate the artifact tree, its sidecars and the
+separate recovery prerequisites. Never assume another failure domain is
+covered by a second file on the same storage.
 
-Retention cleanup must be previewed and explicitly confirmed. A filesystem
-deletion failure preserves the database record so the failure remains visible.
+**Expiry is conservative.** Options previews the same rules used by the
+scheduler. Manual apply requires a single-use preview valid for five minutes
+in the current server process. A changed decision requires a new preview.
+Every covering schedule must be current and have a valid policy. Keep the
+two newest distinct generations, the most recent restore-proven point,
+explicit holds and anything required by any covering policy. Missing
+ownership or generation evidence, active readers, failed or overdue
+captures and file or sidecar inconsistencies block removal. A blocked
+store can fill up. Investigate the reason and provision capacity.
+Do not weaken the recovery floor to clear an alert.
 
-Restore support is plugin-specific. Cal.com, PostgreSQL, WordPress, Jellyfin,
-Pi-hole, Vaultwarden, and the Servarr plugins have automatic workflows with
-plugin-specific readiness checks. MySQL and the create-only Homelab Backup and
-SFTPGo database restores are partial. Invoice Ninja is partial because its API
-only queues an import and version 5.13.31 does not reliably restore embedded
-document bytes into a fresh private destination. See
-[docs/RECOVERY.md](docs/RECOVERY.md) for prerequisites,
-the exact capability matrix, isolated drill versions, and safety limits.
+Archiving a target or job preserves history and prevents new execution.
+Archived target names and slugs stay reserved. A failed removal leaves
+a durable intent. The next cleanup reconciles the old intent separately
+before a later decision can authorize further expiry. Run one backend
+process per SQLite database and repository. The scheduler, operation
+locks and preview receipts share that process.
 
-The application has no built-in user authentication. Keep the API and UI on a
-trusted network or place them behind an authenticated reverse proxy. A Docker
-socket grants host-level control; mount it only when a configured plugin requires
-it and protect access to the backend accordingly.
+The production API and UI have no restore action. The
+[test-only lab](backend/tests/restore_lab.py) exercises plugin-specific
+workflows with an in-memory catalog and a disposable destination. Read
+[the recovery guide](docs/RECOVERY.md) for version constraints and gaps.
+For example, Invoice Ninja 5.13.31 can recover invoice records while missing
+document bytes. An API export alone provides partial recovery evidence.
 
 SQLite files and backup artifacts are runtime data and must never be committed.
 CI scans the checked-out tree for secrets, and repository tests reject tracked
@@ -154,7 +115,7 @@ The system supports adding new plugins to back up different services. See `ADDIN
 - `backend/`: FastAPI app, APScheduler, SQLite via SQLAlchemy
 - `frontend/`: React + Vite UI
 - `deploy/`: `docker-compose.yml` for local/NAS deployment
-- `db/`: local database folders (mapped in compose)
+- `docs/`: access controls, protection semantics and recovery prerequisites
 
 ## Versions and releases
 

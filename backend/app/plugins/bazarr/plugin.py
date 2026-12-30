@@ -1420,7 +1420,7 @@ class BazarrPlugin(BackupPlugin):
             backup_root=BACKUP_BASE_PATH,
         ) as artifact:
             validation_root, validation_fd, validation_identity = (
-                _create_private_validation_directory(artifact.temporary_path.parent)
+                _create_private_validation_directory(Path(tempfile.gettempdir()))
             )
             process: BaseProcess | None = None
             try:

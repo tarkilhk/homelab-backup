@@ -1,8 +1,16 @@
 # Recovery guide
 
-Homelab Backup is only trustworthy after both backup and restore paths have been
-tested for the services you depend on. Treat this guide as the minimum recovery
-contract, not as a substitute for periodic restore drills.
+**Production restores are forbidden.** The production UI and API have no
+restore action. Only the [test lab](../backend/tests/restore_lab.py)
+dispatches restore workflows. Use disposable destinations and synthetic
+input. Keep live credentials, production networks, production mounts and
+host access out of the lab.
+
+Plugin capability labels below describe the adapter and its isolated
+evidence. They do not establish deployed coverage. The web scheduler
+cannot run Gitea, Vaultwarden or WordPress captures. Check the
+[privilege inventory](ACCESS.md#host-privileges-unavailable-in-the-web-scheduler)
+before interpreting a historical drill.
 
 See [PLUGIN_COMPATIBILITY.md](PLUGIN_COMPATIBILITY.md) for the exact homelab image
 mapping, isolated drill evidence, and current deployment prerequisites.
@@ -49,44 +57,70 @@ files, partial files, and artifacts with missing or inconsistent sidecars.
 | Sonarr | Automatic | Uploads a validated control-plane archive matching the sidecar’s exact application, package and SQLite migration (legacy fallback: 4.0.19.2979-ls320) only to an authorized fresh local destination, then proves restored content through two distinct restart cycles. Episodes and download data remain external. |
 | Vaultwarden | Automatic | Restores a validated official Vaultwarden default-`/data` component artifact only to a fresh labeled and allowlisted local container matching the artifact's exact version, digest, revision, and migration, proves SQLite/files and exact Docker health, and rolls back before restart on failure. |
 
-The backend rejects automated restore requests for manual-only plugins. Copying an
-artifact into another directory is not reported as a successful restore.
-
 ## Recovery drill
 
-1. Choose a recent artifact from the Restore page and verify its target, plugin,
-   timestamp, size, and sidecar source.
-2. Restore into an isolated destination target. Never use the production target
-   for the first drill.
-3. Confirm the restore run completed and inspect its target-run message.
-4. Validate the service at the application layer: authenticate, read representative
-   records, and verify attachments or media where applicable.
-5. Record the tested artifact, plugin version, elapsed time, and any manual steps.
-6. Repeat after plugin, database-engine, or application upgrades.
+1. Start from a synthetic source and expected records, attachments and
+   totals stored independently of the backup. Capture a fresh generation.
+   Verify the target, plugin, creation time, size and digest independently.
+   Keep the original artifact and sidecar together.
+2. Build a disposable in-memory SQLite catalog with one fresh destination
+   fixture and an absolute artifact root. Pass those to `RestoreService`
+   from `backend/tests/restore_lab.py`. The lab rejects a persistent catalog
+   and checks the bound destination ID and configuration before dispatch.
+   The destination must be isolated by the fixture itself. No session role,
+   HTTP flag or environment variable grants production restore authority.
+3. Use the service-specific fixture for artifact staging and import.
+   Check the recorded terminal status, authenticate to the disposable
+   application and compare records and file bytes. Test restart readiness
+   when applicable. Discard failed destinations.
+4. Repeat with a second capture and an independently fresh destination.
+   Include a negative case, such as a changed artifact or a substituted
+   destination. Record exact versions, checks, elapsed time and unresolved
+   dependencies. Repeat after relevant upgrades.
 
-For a database-backed artifact that still has run history, Homelab Backup rejects
-the restore if the path, plugin, target slug, byte count, or SHA-256 digest differs
-from the recorded backup. A sidecar-only disaster recovery restore can establish
-origin and plugin compatibility, but it cannot compare against a lost database
-record; verify those artifacts independently before using them.
+A hash identifies the tested bytes. A sidecar recovered alongside an artifact
+cannot independently establish authenticity. Compare against separate
+trusted evidence before relying on a recovery point. A recovered database
+catalog also cannot establish that its files are still present.
 
-## Retention
+From `backend/` exercise the production denial and isolated lab boundary
+using synthetic data.
 
-The UI previews global cleanup using the saved policy and displays the keep/delete
-counts before confirmation. Unsaved policy edits disable the cleanup button. The
-backend separately requires `confirmed=true`, so a direct request cannot bypass
-the explicit gate accidentally.
+```sh
+.venv/bin/pytest -q tests/test_api/test_restores_api.py tests/test_services/test_restores_service.py
+```
 
-If artifact deletion fails, the target-run and parent-run records remain in the
-database and the maintenance result reports failed paths. Investigate those paths
-before retrying cleanup.
+## Retention and archival
+
+A target or job archive preserves historical ownership. Expiry of artifact
+bytes is distinct from deleting history. Treat pending deletion intents as
+unresolved and check both data and sidecar before retrying a failed cleanup.
+See [current retention availability](../README.md#backup-safety-and-recovery)
+before planning storage capacity.
 
 ## SQLite application database
 
-The application database lives at `/app/db/homelab_backup.db` and must be stored on
-a persistent volume. Startup migrations preserve existing data and include a real
-SQLite table rebuild for historical installations where `runs.job_id` was still
-`NOT NULL`. Back up the database volume before upgrading the application.
+Persist `/app/db/homelab_backup.db` on a local volume. Before upgrading,
+take a consistent SQLite online backup or a cold copy with all writers
+stopped. Retain it outside the deployment volume. Copying the main file
+of a running WAL database can miss committed transactions.
+
+[Startup](../backend/app/core/db.py) initializes an empty database or
+upgrades the complete, unversioned schema from migrations 001–005. The
+version 6 upgrade takes a SQLite writer lock with `BEGIN IMMEDIATE`, checks
+foreign keys, adds archival and expiry fields and rebuilds the two history
+tables with restrictive foreign keys. It preserves IDs and ownership,
+including existing restore runs with no job. Once validation succeeds,
+the same transaction stamps `PRAGMA user_version=6`. The application
+rechecks history protections on subsequent starts. Pooled connections
+enforce foreign keys and a two-second SQLite busy timeout.
+
+An orphan, unsupported version, unexpected table or column, or interrupted
+upgrade must leave the original database intact. Keep the application
+stopped on migration failure, retain the original and diagnose a disposable
+copy. Do not replay historical SQL files, edit the version stamp or remove
+unmatched history. From `backend/` run the isolated upgrade checks with
+`.venv/bin/pytest -q tests/test_core/test_database.py`.
 
 Database files, copied databases, and generated artifacts are ignored by Git and
 must not be committed. The current-tree secret scan does not erase earlier Git
@@ -101,7 +135,10 @@ The resulting ZIP contains exactly `manifest.json` and
 `homelab_backup.db`; the manifest binds the artifact to the exact application
 version, SQLite payload size and SHA-256, normalized schema, required tables,
 and non-secret row counts. The ZIP is deliberately mode `0600` because target
-configuration rows can contain credentials in cleartext.
+and historical rows may still contain sensitive data. New targets store
+approved profile references. Back up the external profiles and authentication
+inputs separately under restricted access. Never give these credentials to
+the test lab.
 
 The artifact is database-only. It includes targets/configuration, groups/tags,
 jobs/schedules and retention policies, settings, maintenance state, run history,
@@ -118,15 +155,15 @@ Restore is intentionally create-only and offline:
    `.homelab-backup-restore-destination` containing exactly
    `homelab-backup-isolated-restore-v1` followed by one newline. Leave the
    directory otherwise empty.
-4. Configure a separate restore target whose `database_path` is that
-   directory's `homelab_backup.db`. The plugin rejects existing database,
+4. Set the lab fixture's `database_path` to that directory's
+   `homelab_backup.db`. The plugin rejects existing database,
    WAL/SHM, symlink, overlapping-artifact, and live-path destinations.
 5. Restore the artifact. A `partial` result means the database was created,
    hashed, schema/integrity/foreign-key/count checked, and set to mode `0600`.
 6. Mount a copy of that directory at `/app/db` in an isolated backend using the
    exact recorded image. Do not attach production networks, mounts, or the
-   Docker socket. Confirm `/ready` and representative API-visible records before
-   planning a real recovery cutover.
+   Docker socket. Use only synthetic profiles and a test session. Confirm
+   `/ready` and representative API-visible records.
 
 Never place the restore sentinel in a production database directory and never
 restore over `/app/db/homelab_backup.db`. Cross-version and in-place restores
@@ -157,7 +194,7 @@ Restore is create-only and offline:
 3. Add `.sftpgo-restore-destination` containing exactly
    `sftpgo-v2.7.5-isolated-restore-v1` followed by one newline. Leave the
    directory otherwise empty.
-4. Configure the destination target's `database_path` as that directory's
+4. Set the lab fixture's `database_path` to that directory's
    `sftpgo.db`. Existing DB/WAL/SHM files, symlinks, and overlapping paths are
    rejected.
 5. Restore the artifact. `partial` means the mode-`0600` database was created
@@ -287,11 +324,9 @@ Backup.
   paths, alternate storage layouts, and `health_url` fallbacks are rejected.
   File Sends are currently unused and were zero in the baseline drill; their
   client-level recovery must be revalidated before relying on that feature.
-- Production release `v0.4.0` runs the approved stop-based Vaultwarden backup
-  daily at 04:00 Asia/Singapore. Target/job `1` and backup Run/TargetRun
-  `264`/`263` are the rollout evidence; the artifact was discovered from its
-  sidecar after Vaultwarden returned healthy. This does not authorize a
-  production restore.
+- The `v0.4.0` Vaultwarden rollout is historical evidence only. The current
+  application excludes this source. Never mount the Docker socket in the web
+  process to re-enable it.
 - MySQL restore is intentionally partial: use a new, empty, isolated database.
   A failed non-transactional import may leave objects behind and must not be
   retried until that destination is reset. The legacy adapter has not passed
@@ -311,7 +346,7 @@ Backup.
   from `template0`, carry the Cal.com-specific sentinel, and contain no user
   objects or competing connections. The plugin restores the database in one
   transaction and reports `partial`; boot the exact app separately with the
-  original encryption/deployment configuration and verify external integrations.
+  matching synthetic encryption settings and isolated integration substitutes.
 - WordPress restore rejects roots, symlinks, paths overlapping `/backups`, and
   artifacts stored below the destination. Files and database are rolled back when
   any restore or validation step fails.
@@ -328,7 +363,7 @@ Backup.
   terminal proof. See `plans/021-jellyfin-current-contract.md` before changing
   its native-backup directory or credential.
 
-## Locally verified component versions
+## Historical isolated drill evidence
 
 The following isolated drills were run with synthetic data and no published ports:
 
@@ -382,17 +417,8 @@ dedicated denied-write role, the DMZ database-only network path, targets/jobs,
 and a separately approved backup-only run. Production restore is forbidden.
 Re-run drills after any component-version upgrade.
 
-Use `backend/scripts/plugin_drill.py` to repeat that contract. Provide source and
-destination plugin configurations as JSON files mounted from outside the
-repository; never commit them. The destination must be an isolated disposable
-service. The script independently recomputes artifact sizes and SHA-256 digests,
-validates both sidecars, and requires the declared restore outcome. For example:
-
-```bash
-cd backend
-.venv/bin/python scripts/plugin_drill.py postgresql \
-  --component-version 16 \
-  --target-slug postgresql-drill \
-  --source-config /run/secrets/postgresql-source.json \
-  --destination-config /run/secrets/postgresql-destination.json
-```
+Each [service-specific drill](../backend/tests/integration/) declares its
+own test-only environment and isolation requirements. Use its fixture to
+provision the exact synthetic service, fresh destinations, expected markers
+and throwaway credentials. The focused lab tests above exercise dispatch
+controls only. A skipped exact-image test provides no new recovery evidence.

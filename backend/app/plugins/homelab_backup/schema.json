@@ -1,5 +1,6 @@
 {
   "type": "object",
+  "additionalProperties": false,
   "required": ["database_path"],
   "properties": {
     "database_path": {

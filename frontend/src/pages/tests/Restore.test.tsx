@@ -1,435 +1,49 @@
-import React, { type ReactNode } from 'react'
-import { describe, it, expect, beforeAll, afterEach, afterAll } from 'vitest'
-import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+import { render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import RestorePage from '../Restore'
-import { MemoryRouter } from 'react-router-dom'
-import { http, HttpResponse } from 'msw'
-import { server } from '../../mocks/server'
+import { matchRoutes, MemoryRouter } from 'react-router-dom'
+import { consoleApi } from '../../console/api'
+import ConsoleShell from '../../console/ConsoleShell'
+import { getRoutes } from '../../routes'
 
-// Silence React import unused warning - needed for JSX
-void React
-
-// Set up MSW server lifecycle for this test file
-beforeAll(() => server.listen({ onUnhandledRequest: 'bypass' }))
-afterEach(() => {
-  cleanup()
-  server.resetHandlers()
-})
-afterAll(() => server.close())
-
-function wrapper(children: ReactNode) {
-  const qc = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-      mutations: { retry: false },
-    },
-  })
-  return (
-    <QueryClientProvider client={qc}>
-      <MemoryRouter>
-        {children}
-      </MemoryRouter>
-    </QueryClientProvider>
-  )
-}
-
-describe('RestorePage', () => {
-  it('renders loading state', async () => {
-    render(wrapper(<RestorePage />))
-    await screen.findByText('Loading backups...')
+describe('Production restore restrictions and unified navigation', () => {
+  it('routes a direct restore URL to the catch-all page', () => {
+    expect(matchRoutes(getRoutes(), '/restore')?.at(-1)?.route.path).toBe('*')
   })
 
-  it('renders backups list with sidecar and inferred metadata', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
+  it('offers Services, Activity, and Settings without a restore link or legacy editors', () => {
+    vi.spyOn(consoleApi, 'listServices').mockResolvedValue({
+      server_time: '2026-06-01T00:00:00Z',
+      display_timezone: 'Asia/Singapore',
+      services: [],
+      unscheduled_profiles: [],
+      missing_workers: [],
+      workers: [],
     })
-    
-    await screen.findAllByText('Restore')
-    
-    // Check that backup paths appear (may appear multiple times in table)
-    const piholePaths = screen.getAllByText('/backups/pihole/2025-01-15/pihole-backup-20250115T120000.zip')
-    expect(piholePaths.length).toBeGreaterThan(0)
-    
-    const postgresqlPaths = screen.getAllByText('/backups/postgresql/2025-01-16/postgresql-dump-20250116T130000.sql')
-    expect(postgresqlPaths.length).toBeGreaterThan(0)
-    
-    const unknownPaths = screen.getAllByText('/backups/unknown/2025-01-17/unknown-backup-20250117T140000.tar.gz')
-    expect(unknownPaths.length).toBeGreaterThan(0)
-    
-    // Check metadata source indicators
-    const sidecarIndicators = screen.getAllByText('Sidecar')
-    expect(sidecarIndicators.length).toBeGreaterThan(0)
-    
-    const inferredIndicators = screen.getAllByText('Inferred')
-    expect(inferredIndicators.length).toBeGreaterThan(0)
-  })
+    vi.spyOn(consoleApi, 'getSession').mockResolvedValue({ actor: 'alice', role: 'operator' })
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
-  it('displays file sizes correctly', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Check that file sizes are displayed (formatBytes function formats them)
-    // 1024000 bytes = 1000 KB = 1 MB (rounded)
-    const size1MB = screen.getAllByText((content, element) => {
-      return element?.textContent?.includes('MB') || false
-    })
-    expect(size1MB.length).toBeGreaterThan(0)
-    
-    // 512000 bytes = 500 KB
-    const size500KB = screen.getAllByText((content, element) => {
-      return element?.textContent?.includes('KB') || false
-    })
-    expect(size500KB.length).toBeGreaterThan(0)
-  })
-
-  it('shows empty state when no backups found', async () => {
-    server.use(
-      http.get('/api/v1/backups/from-disk', () => {
-        return HttpResponse.json([])
-      })
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ConsoleShell>
+            <div>body</div>
+          </ConsoleShell>
+        </MemoryRouter>
+      </QueryClientProvider>,
     )
-    
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    await screen.findByText('No backups found.')
+
+    expect(screen.getAllByRole('link', { name: 'Services' })[0]).toHaveAttribute('href', '/')
+    expect(screen.getAllByRole('link', { name: 'Activity' })[0]).toHaveAttribute('href', '/activity')
+    expect(screen.getAllByRole('link', { name: 'Settings' })[0]).toHaveAttribute('href', '/settings')
+    expect(screen.queryByRole('link', { name: /restore/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /groups/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /tags/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /maintenance/i })).not.toBeInTheDocument()
   })
 
-  it('shows error state and allows retry', async () => {
-    server.use(
-      http.get('/api/v1/backups/from-disk', () => {
-        return new HttpResponse('Server error', { status: 500 })
-      })
-    )
-    
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    await screen.findByText(/Error loading backups/i)
-    const retryBtn = await screen.findByText('Retry')
-    expect(retryBtn).toBeDefined()
-  })
-
-  it('opens restore dialog when Restore button is clicked', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Find Restore buttons in the table (not in dialog)
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButton = restoreButtons.find(btn => {
-      const parent = btn.closest('tr')
-      return parent !== null
-    })
-    expect(tableRestoreButton).toBeDefined()
-    fireEvent.click(tableRestoreButton!)
-    
-    await screen.findByText('Restore Backup')
-    
-    // Check that artifact path appears in dialog (may appear multiple times)
-    const artifactPaths = screen.getAllByText('/backups/pihole/2025-01-15/pihole-backup-20250115T120000.zip')
-    expect(artifactPaths.length).toBeGreaterThan(0)
-  })
-
-  it('filters targets by plugin when plugin is known', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Click Restore for pihole backup (known plugin)
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButton = restoreButtons.find(btn => {
-      const parent = btn.closest('tr')
-      return parent !== null
-    })
-    expect(tableRestoreButton).toBeDefined()
-    fireEvent.click(tableRestoreButton!)
-    
-    await screen.findByText('Restore Backup')
-    
-    // Wait for targets to load - find select by finding the label text, then the select element
-    await waitFor(() => {
-      const label = screen.getByText('Select Destination Target')
-      const select = label.parentElement?.querySelector('select')
-      expect(select).toBeDefined()
-    })
-    
-    const label = screen.getByText('Select Destination Target')
-    const targetSelect = label.parentElement?.querySelector('select') as HTMLSelectElement
-    expect(targetSelect).toBeDefined()
-    
-    const options = Array.from(targetSelect.querySelectorAll('option')).map(opt => opt.textContent)
-    
-    // Should only show pihole targets
-    expect(options).toContain('Primary Pihole (pihole)')
-    expect(options).toContain('Secondary Pihole (pihole)')
-    expect(options).not.toContain('PostgreSQL DB (postgresql)')
-  })
-
-  it('shows plugin selector when plugin is unknown', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Click Restore for unknown backup (third backup)
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButtons = restoreButtons.filter(btn => {
-      const parent = btn.closest('tr')
-      return parent !== null
-    })
-    expect(tableRestoreButtons.length).toBeGreaterThanOrEqual(3)
-    fireEvent.click(tableRestoreButtons[2])
-    
-    await screen.findByText('Restore Backup')
-    
-    // Should show plugin selector
-    await screen.findByText('Select Plugin')
-    await screen.findByText(/Plugin could not be determined from filename/i)
-    
-    // Select a plugin - find select by finding the label text, then the select element
-    const pluginLabel = screen.getByText('Select Plugin')
-    const pluginSelect = pluginLabel.parentElement?.querySelector('select') as HTMLSelectElement
-    expect(pluginSelect).toBeDefined()
-    fireEvent.change(pluginSelect, { target: { value: 'pihole' } })
-    
-    // Wait a bit for state update and query to complete
-    await new Promise(resolve => setTimeout(resolve, 200))
-    
-    // Now target selector should appear - check if it exists
-    await waitFor(() => {
-      const targetLabel = screen.queryByText('Select Destination Target')
-      expect(targetLabel).toBeDefined()
-      if (targetLabel) {
-        const targetSelect = targetLabel.parentElement?.querySelector('select') as HTMLSelectElement
-        expect(targetSelect).toBeDefined()
-        // Should have at least the placeholder + pihole targets
-        expect(targetSelect.options.length).toBeGreaterThan(1)
-        return true
-      }
-      return false
-    }, { timeout: 3000 })
-  })
-
-  it('successfully triggers restore and closes dialog', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButton = restoreButtons.filter(btn => btn.closest('tr'))[1]
-    expect(tableRestoreButton).toBeDefined()
-    fireEvent.click(tableRestoreButton!)
-    
-    await screen.findByText('Restore Backup')
-    
-    // Wait for target select to appear and select target
-    await waitFor(() => {
-      const targetLabel = screen.queryByText('Select Destination Target')
-      if (targetLabel) {
-        const targetSelect = targetLabel.parentElement?.querySelector('select') as HTMLSelectElement
-        if (targetSelect) {
-          fireEvent.change(targetSelect, { target: { value: '3' } })
-          
-          const confirmBtn = screen.getByRole('button', { name: 'Confirm Restore' })
-          fireEvent.click(confirmBtn)
-          return true
-        }
-      }
-      return false
-    }, { timeout: 3000 })
-    
-    // Wait for success message (dialog should close on success)
-    await waitFor(() => {
-      // After successful restore, the dialog should close
-      expect(screen.queryByText('Restore Backup')).toBeNull()
-    }, { timeout: 3000 })
-  })
-
-  it('handles restore errors gracefully', async () => {
-    // Override restore endpoint to return an error
-    server.use(
-      http.post('/api/v1/restores/', () => {
-        return HttpResponse.json({ error: 'Restore failed: file not found' }, { status: 400 })
-      })
-    )
-    
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButton = restoreButtons.filter(btn => btn.closest('tr'))[1]
-    expect(tableRestoreButton).toBeDefined()
-    fireEvent.click(tableRestoreButton!)
-    
-    await screen.findByText('Restore Backup')
-    
-    // Wait for target select to appear and select a target
-    await waitFor(() => {
-      const targetLabel = screen.queryByText('Select Destination Target')
-      if (targetLabel) {
-        const targetSelect = targetLabel.parentElement?.querySelector('select') as HTMLSelectElement
-        if (targetSelect) {
-          fireEvent.change(targetSelect, { target: { value: '3' } })
-          const confirmBtn = screen.getByRole('button', { name: 'Confirm Restore' })
-          fireEvent.click(confirmBtn)
-          return true
-        }
-      }
-      return false
-    }, { timeout: 3000 })
-    
-    // Should show error message
-    await waitFor(() => {
-      const errorMsg = screen.queryByText(/Restore failed/i)
-      expect(errorMsg).not.toBeNull()
-    }, { timeout: 3000 })
-    
-    // Dialog should remain open
-    expect(screen.getByText('Restore Backup')).toBeDefined()
-  })
-
-  it('allows refreshing the backups list', async () => {
-    render(wrapper(<RestorePage />))
-    
-    // Wait for loading to complete and table to appear
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Find and click refresh button using getAllByRole
-    const buttons = screen.getAllByRole('button')
-    const refreshBtn = buttons.find(btn => btn.textContent?.includes('Refresh'))
-    expect(refreshBtn).toBeDefined()
-    fireEvent.click(refreshBtn!)
-    
-    // Wait for any loading state to complete again
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    }, { timeout: 3000 })
-    
-    // Verify table is still present after refresh
-    const table = document.querySelector('table')
-    expect(table).toBeDefined()
-  })
-
-  it('disables confirm button when no target selected', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButton = restoreButtons.filter(btn => btn.closest('tr'))[1]
-    expect(tableRestoreButton).toBeDefined()
-    fireEvent.click(tableRestoreButton!)
-    
-    await screen.findByText('Restore Backup')
-    
-    const confirmBtn = screen.getByRole('button', { name: 'Confirm Restore' }) as HTMLButtonElement
-    expect(confirmBtn.disabled).toBe(true)
-  })
-
-  it('identifies manual-only plugins and prevents a false successful restore', async () => {
-    render(wrapper(<RestorePage />))
-    await waitFor(() => expect(screen.queryByText('Loading backups...')).toBeNull())
-
-    const restoreButtons = await screen.findAllByText('Restore')
-    fireEvent.click(restoreButtons.filter(btn => btn.closest('tr'))[0])
-
-    await screen.findByText(/manual restore workflow only/i)
-    const confirmBtn = screen.getByRole('button', { name: 'Confirm Restore' }) as HTMLButtonElement
-    expect(confirmBtn.disabled).toBe(true)
-  })
-
-  it('disables confirm button when plugin unknown and not selected', async () => {
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Click Restore for unknown backup
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButtons = restoreButtons.filter(btn => {
-      const parent = btn.closest('tr')
-      return parent !== null
-    })
-    expect(tableRestoreButtons.length).toBeGreaterThanOrEqual(3)
-    fireEvent.click(tableRestoreButtons[2])
-    
-    await screen.findAllByText('Restore Backup')
-    
-    // Wait for dialog to fully render
-    await waitFor(() => {
-      const confirmBtns = screen.getAllByRole('button', { name: 'Confirm Restore' })
-      return confirmBtns.length > 0
-    })
-    
-    const confirmBtns = screen.getAllByRole('button', { name: 'Confirm Restore' })
-    // Find the one in the dialog (not in the main page)
-    const confirmBtn = confirmBtns.find(btn => {
-      const dialog = btn.closest('[class*="bg-background"]')
-      return dialog !== null
-    }) as HTMLButtonElement
-    
-    expect(confirmBtn).toBeDefined()
-    expect(confirmBtn.disabled).toBe(true)
-  })
-
-  // This test uses server.use() to override handlers, so it runs last
-  // to avoid affecting other tests
-  it('shows warning when no targets match plugin', async () => {
-    // Override the targets handler to return only postgresql targets (no pihole)
-    // This tests that clicking restore on a pihole backup shows warning
-    const nowIso = new Date().toISOString()
-    server.use(
-      http.get('/api/v1/targets/', () => {
-        return HttpResponse.json([
-          { id: 3, name: 'PostgreSQL DB', slug: 'postgresql', plugin_name: 'postgresql', plugin_config_json: '{}', created_at: nowIso, updated_at: nowIso },
-        ])
-      })
-    )
-    
-    render(wrapper(<RestorePage />))
-    
-    await waitFor(() => {
-      expect(screen.queryByText('Loading backups...')).toBeNull()
-    })
-    
-    // Click Restore for first backup (pihole backup with known plugin)
-    const restoreButtons = await screen.findAllByText('Restore')
-    const tableRestoreButton = restoreButtons.find(btn => btn.closest('tr'))
-    expect(tableRestoreButton).toBeDefined()
-    fireEvent.click(tableRestoreButton!)
-    
-    // Wait for dialog to appear
-    await screen.findByText('Restore Backup')
-    
-    // Wait for targets to be fetched and processed, then check for warning
-    await screen.findByText(/No targets found using the/i)
+  it('has no restore submission method', () => {
+    expect(consoleApi).not.toHaveProperty('restore')
+    expect(consoleApi).not.toHaveProperty('restoreTargetRun')
   })
 })

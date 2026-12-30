@@ -1,4 +1,4 @@
-function parsePossiblyNaiveUtc(input: string | number | Date): Date {
+export function parsePossiblyNaiveUtc(input: string | number | Date): Date {
   if (input instanceof Date) return input
   if (typeof input === 'number') return new Date(input)
   let s = String(input).trim()

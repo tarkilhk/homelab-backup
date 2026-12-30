@@ -12,6 +12,7 @@
       "pattern": "^https?://[^/?#]+$"
     },
     "token": {
+      "writeOnly": true,
       "type": "string",
       "title": "API Token",
       "minLength": 1
