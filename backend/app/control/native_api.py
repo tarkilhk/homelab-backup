@@ -96,7 +96,7 @@ def _check_sqlite_integrity(db_path: Path) -> None:
         raise RuntimeError(f"SQLite integrity check failed for {db_path.name}") from exc
 
 
-def _copy_stable_file(src: Path, dst: Path, *, attempts: int = 5, delay: float = 0.3) -> None:
+def _copy_stable_file(src: Path, dst: Path, *, attempts: int = 60, delay: float = 0.5) -> None:
     """Copy a regular non-symlink file once size & mtime stabilize across two observations."""
     for _ in range(attempts):
         if src.is_symlink() or not src.is_file():
@@ -113,6 +113,23 @@ def _copy_stable_file(src: Path, dst: Path, *, attempts: int = 5, delay: float =
             if st2.st_size == st3.st_size and st2.st_mtime_ns == st3.st_mtime_ns:
                 return
     raise RuntimeError(f"Backup file did not stabilize: {src.name}")
+
+
+def _try_copy_local_backup(local_candidate: Path | None, dest_file: Path) -> bool:
+    """Attempt to copy a local backup archive; return False if absent or unreadable (PermissionError)."""
+    if local_candidate is None:
+        return False
+    try:
+        if not local_candidate.exists():
+            return False
+        _copy_stable_file(local_candidate, dest_file)
+        return True
+    except PermissionError:
+        logger.info(
+            "Local backup file %s is not readable (PermissionError); falling back to HTTP API download",
+            local_candidate.name,
+        )
+        return False
 
 
 def _validate_zip_archive(
@@ -302,9 +319,7 @@ def export_servarr_to_file(cfg: dict[str, Any], dest_file: Path) -> None:
                 raise RuntimeError("Servarr returned an invalid backup filename")
 
             local_candidate = (backup_dir / backup_name) if backup_dir is not None else None
-            if local_candidate is not None and local_candidate.exists():
-                _copy_stable_file(local_candidate, dest_file)
-            else:
+            if not _try_copy_local_backup(local_candidate, dest_file):
                 if not backup_path_rel.startswith("/"):
                     raise RuntimeError("Servarr backup item missing download path")
                 with client.stream(
@@ -430,27 +445,44 @@ def export_bazarr_to_file(cfg: dict[str, Any], dest_file: Path) -> None:
                 raise RuntimeError("Bazarr returned an invalid backup filename")
 
             local_candidate = (backup_dir / new_name) if backup_dir is not None else None
-            if local_candidate is not None and local_candidate.exists():
-                _copy_stable_file(local_candidate, dest_file)
+            if not _try_copy_local_backup(local_candidate, dest_file):
+                # Bazarr writes large backup ZIPs asynchronously; retry briefly if download catches an in-flight write.
+                last_err: Exception | None = None
+                for attempt in range(5):
+                    try:
+                        with client.stream(
+                            "GET",
+                            f"{base_url}/system/backup/download/{new_name}",
+                            headers=headers,
+                            timeout=timeout,
+                        ) as dl:
+                            dl.raise_for_status()
+                            with dest_file.open("wb") as out_f:
+                                for chunk in dl.iter_bytes(chunk_size=1024 * 1024):
+                                    out_f.write(chunk)
+                        _validate_zip_archive(
+                            dest_file,
+                            label="Bazarr",
+                            required_members=("config.yaml", "bazarr.db"),
+                            require_sqlite=True,
+                            scratch_parent=dest_file.parent,
+                        )
+                        last_err = None
+                        break
+                    except RuntimeError as exc:
+                        last_err = exc
+                        if attempt < 4:
+                            time.sleep(2.0)
+                if last_err is not None:
+                    raise last_err
             else:
-                with client.stream(
-                    "GET",
-                    f"{base_url}/system/backup/download/{new_name}",
-                    headers=headers,
-                    timeout=timeout,
-                ) as dl:
-                    dl.raise_for_status()
-                    with dest_file.open("wb") as out_f:
-                        for chunk in dl.iter_bytes(chunk_size=1024 * 1024):
-                            out_f.write(chunk)
-
-            _validate_zip_archive(
-                dest_file,
-                label="Bazarr",
-                required_members=("config.yaml", "bazarr.db"),
-                require_sqlite=True,
-                scratch_parent=dest_file.parent,
-            )
+                _validate_zip_archive(
+                    dest_file,
+                    label="Bazarr",
+                    required_members=("config.yaml", "bazarr.db"),
+                    require_sqlite=True,
+                    scratch_parent=dest_file.parent,
+                )
 
             if cleanup_manual:
                 try:
@@ -554,16 +586,44 @@ def export_jellyfin_to_file(cfg: dict[str, Any], dest_file: Path) -> None:
         dest_file,
         label="Jellyfin",
         required_members=("manifest.json",),
-        require_sqlite=True,
+        require_sqlite=False,  # Validates database/*.db via PRAGMA integrity_check when present (10.11/11.x)
         sqlite_prefix="database/",
         scratch_parent=dest_file.parent,
     )
-    # Also verify manifest.json contains ServerVersion.
+    # Verify manifest.json (ServerVersion) AND require either database/*.db (10.11/11.x)
+    # or valid non-empty JSON table dumps under database/*.json (Jellyfin 12.x).
     with zipfile.ZipFile(dest_file, "r") as zf:
-        m_name = next(n for n in zf.namelist() if n.lstrip("/").lower() == "manifest.json")
-        m_data = json.loads(zf.read(m_name))
+        normalized = {
+            info.filename.lstrip("/").lower(): info for info in zf.infolist() if not info.is_dir()
+        }
+        m_info = normalized["manifest.json"]
+        m_data = json.loads(zf.read(m_info))
         if not isinstance(m_data, dict) or not m_data.get("ServerVersion"):
             raise RuntimeError("Jellyfin backup manifest.json is missing ServerVersion")
+
+        has_db = any(
+            name.startswith("database/") and name.endswith((".db", ".sqlite", ".sqlite3"))
+            for name in normalized
+        )
+        if not has_db:
+            json_tables = [
+                (name, info)
+                for name, info in normalized.items()
+                if name.startswith("database/") and name.endswith(".json") and info.file_size > 0
+            ]
+            if not json_tables:
+                raise RuntimeError("Jellyfin backup is missing database content")
+            # Validate users.json when present, otherwise the smallest non-empty JSON table dump.
+            preferred = [(n, i) for n, i in json_tables if n == "database/users.json"] or sorted(
+                json_tables, key=lambda pair: pair[1].file_size
+            )
+            sample_name, sample_info = preferred[0]
+            if sample_info.file_size > 16 * 1024 * 1024:
+                raise RuntimeError(f"Jellyfin sample table {sample_name} exceeds validation limit")
+            try:
+                json.loads(zf.read(sample_info))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise RuntimeError(f"Jellyfin backup JSON table {sample_name} is invalid") from exc
 
     if cleanup_after_copy:
         try:

@@ -882,3 +882,188 @@ def test_sqlite_auto_excludes_live_db_and_supports_multi_db(tmp_path: Path) -> N
     assert (tmp_path / "restored_cfg" / "settings.json").is_file()
     assert not (tmp_path / "restored_cfg" / "main.db").exists()
     assert not (tmp_path / "restored_cfg" / "history.db").exists()
+
+
+# ---------------------------------------------------------------------------
+# 7. v0.5.5 live regressions: Jellyfin 12.x JSON tables & PermissionError HTTP fallback
+# ---------------------------------------------------------------------------
+def test_jellyfin_12_json_table_backup_format(tmp_path: Path) -> None:
+    api_key = "jellyfin12-secret-key"
+    key_file = tmp_path / "jf12.key"
+    key_file.write_text(api_key + "\n", encoding="utf-8")
+    backup_dir = tmp_path / "jf12_backups"
+    backup_dir.mkdir()
+    state = {"bad_json": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            if self.path == "/Backup/Create":
+                fname = "jellyfin_backup_12.4.zip"
+                users_payload = b"{not-json" if state["bad_json"] else b'[{"Name":"tarkil"}]'
+                _make_zip(
+                    backup_dir / fname,
+                    {
+                        "manifest.json": json.dumps({"ServerVersion": "12.4.0"}).encode(),
+                        "Database/Users.json": users_payload,
+                        "Database/BaseItems.json": b"[]",
+                    },
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"Path": f"/config/data/backups/{fname}"}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        profiles_json = tmp_path / "jf12.json"
+        profiles_json.write_text(
+            json.dumps(
+                [
+                    {
+                        "profile_id": "jellyfin_12",
+                        "service_id": str(uuid4()),
+                        "source_id": str(uuid4()),
+                        "plugin_name": "jellyfin",
+                        "display_name": "Jellyfin 12",
+                        "tier": "other",
+                        "version": "12.4.0",
+                        "scope_summary": "Jellyfin 12.4 JSON backup",
+                        "jellyfin": {
+                            "base_url": f"http://127.0.0.1:{srv.server_port}",
+                            "api_key_file": str(key_file),
+                            "backup_dir": str(backup_dir),
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        prof = load_worker_profiles(profiles_json, worker_id="docker")[0]
+        assert isinstance(prof, LocalExportProfile) and prof.export_to_file is not None
+        out = tmp_path / "jf12_out.zip"
+        prof.export_to_file(out)
+        assert out.is_file()
+
+        state["bad_json"] = True
+        with pytest.raises(RuntimeError, match="JSON table"):
+            prof.export_to_file(tmp_path / "jf12_bad.zip")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_servarr_permission_error_falls_back_to_http_download(tmp_path: Path) -> None:
+    api_key = "servarr-perm-key"
+    key_file = tmp_path / "radarr.key"
+    key_file.write_text(api_key + "\n", encoding="utf-8")
+
+    # Simulate a root-only 0000 manual backup file inside backup_dir.
+    backup_dir = tmp_path / "Backups" / "manual"
+    backup_dir.mkdir(parents=True)
+    unreadable = backup_dir / "radarr_backup_locked.zip"
+    unreadable.write_bytes(b"locked")
+    os.chmod(unreadable, 0o000)
+
+    sample_db = tmp_path / "radarr_http.db"
+    _make_sqlite_db(sample_db, "Movies", ["Interstellar"])
+    http_zip = tmp_path / "http.zip"
+    _make_zip(http_zip, {"config.xml": b"<Config/>", "radarr.db": sample_db.read_bytes()})
+    http_zip_bytes = http_zip.read_bytes()
+
+    state: dict[str, Any] = {"backups": [], "http_downloads": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/api/v3/system/backup":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(state["backups"]).encode())
+            elif self.path == "/api/v3/command/9":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": 9, "status": "completed"}).encode())
+            elif self.path == "/backup/manual/radarr_backup_locked.zip":
+                state["http_downloads"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.end_headers()
+                self.wfile.write(http_zip_bytes)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            if self.path == "/api/v3/command":
+                state["backups"].append(
+                    {
+                        "id": 99,
+                        "name": "radarr_backup_locked.zip",
+                        "path": "/backup/manual/radarr_backup_locked.zip",
+                        "type": "manual",
+                        "time": "2026-12-30T14:00:00Z",
+                    }
+                )
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": 9}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        profiles_json = tmp_path / "sv_perm.json"
+        profiles_json.write_text(
+            json.dumps(
+                [
+                    {
+                        "profile_id": "radarr_perm",
+                        "service_id": str(uuid4()),
+                        "source_id": str(uuid4()),
+                        "plugin_name": "radarr",
+                        "display_name": "Radarr",
+                        "tier": "other",
+                        "version": "6.3.1",
+                        "scope_summary": "Radarr native backup",
+                        "servarr": {
+                            "base_url": f"http://127.0.0.1:{srv.server_port}",
+                            "api_prefix": "/api/v3",
+                            "api_key_file": str(key_file),
+                            "backup_dir": str(backup_dir),
+                            "poll_interval_seconds": 0.05,
+                        },
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        prof = load_worker_profiles(profiles_json, worker_id="docker")[0]
+        assert isinstance(prof, LocalExportProfile) and prof.export_to_file is not None
+        out = tmp_path / "sv_out.zip"
+        prof.export_to_file(out)
+        assert state["http_downloads"] == 1
+        assert out.is_file()
+    finally:
+        os.chmod(unreadable, 0o600)
+        srv.shutdown()
+        srv.server_close()

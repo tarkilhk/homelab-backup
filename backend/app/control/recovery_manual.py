@@ -199,7 +199,7 @@ def render_recovery_manual(
             [
                 f"Archive file: {archive_member} (official Jellyfin 10.11+ native ZIP backup; copy as {zip_name})",
                 "  - manifest.json       Jellyfin backup metadata and ServerVersion",
-                "  - database/*          Consistent Jellyfin SQLite databases (integrity-verified)",
+                "  - database/*          Consistent Jellyfin database export (SQLite or JSON tables, verified)",
             ]
         )
     elif spec.capture_kind == "pihole":

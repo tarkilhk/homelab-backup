@@ -5,6 +5,14 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-30
+
+### Fixed
+
+- Support Jellyfin 12.x `/Backup/Create` portable JSON table exports (`Database/*.json`) alongside Jellyfin 10.11/11.x `database/*.db` SQLite exports in `native_api.py` (validating `manifest.json`, `testzip()`, and JSON parsing of `Database/Users.json` / table dumps).
+- Raise `_copy_stable_file` stabilization window to 30s (`60 × 0.5s`) and add brief HTTP download retries for Bazarr's asynchronous large ZIP writes.
+- Fall back cleanly from local `backup_dir` reads to authenticated HTTP API downloads on `PermissionError` (e.g. `0600` Servarr/Bazarr manual backup zips).
+
 ## [0.5.4] - 2026-12-30
 
 ### Added
@@ -285,7 +293,8 @@ All notable changes to Homelab Backup are recorded here. This project follows
 - Repaired Pi-hole v6 authentication and current database, Servarr, Jellyfin,
   Invoice Ninja, Vaultwarden, and WordPress backup behavior.
 
-[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.1...v0.5.2
