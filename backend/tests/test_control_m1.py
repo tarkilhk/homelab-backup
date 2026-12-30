@@ -12,8 +12,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from billing_fixture import Source
 from fastapi.testclient import TestClient
-from test_primary import Source
 
 from app.control.catalog import ReceiptMismatchError, ServerCatalog
 from app.control.cli import main as cli_main

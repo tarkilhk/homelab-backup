@@ -216,4 +216,44 @@ describe('Service-first console (Milestone 1)', () => {
       })
     })
   })
+
+  it('renders Activity with archived service history and Settings with worker health and external retention', async () => {
+    vi.spyOn(consoleApi, 'getSession').mockResolvedValue({ actor: 'alice', role: 'operator' })
+    vi.spyOn(consoleApi, 'listServices').mockResolvedValue(sampleOverview)
+    vi.spyOn(consoleApi, 'listActivity').mockResolvedValue({
+      server_time: '2026-06-01T02:00:00Z',
+      display_timezone: 'Asia/Singapore',
+      items: [
+        {
+          ...sampleOverview.services[0].last_verified_attempt!,
+          service_name: 'Legacy Vaultwarden 1.37.1',
+          worker_name: 'TarkilNAS',
+          service_archived: true,
+        },
+      ],
+    })
+    vi.spyOn(consoleApi, 'getSettings').mockResolvedValue({
+      server_time: '2026-06-01T02:00:00Z',
+      display_timezone: 'Asia/Singapore',
+      retention_note: 'Retention managed by homelab-infra',
+      retention_policy_url: 'https://gitea.example.test/retention',
+      monitoring_url: 'https://grafana.example.test/d/backups',
+      email_notifications_configured: true,
+      archived_services_count: 1,
+      workers: sampleOverview.workers,
+    })
+
+    renderConsole('/activity')
+    expect(await screen.findByRole('heading', { name: 'Activity' })).toBeInTheDocument()
+    expect(await screen.findByText('Legacy Vaultwarden 1.37.1')).toBeInTheDocument()
+    expect(screen.getByText('Archived')).toBeInTheDocument()
+
+    cleanup()
+    renderConsole('/settings')
+    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+    expect(await screen.findByText('Retention managed by homelab-infra')).toBeInTheDocument()
+    expect(screen.getByText('Failure email configured')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /Retention policy/ })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /NAS & storage monitoring/ })).toBeInTheDocument()
+  })
 })

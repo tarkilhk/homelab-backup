@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
+  Archive,
   ArrowLeft,
   BriefcaseBusiness,
   CalendarClock,
@@ -81,7 +82,22 @@ function ScheduleEditor({
   const [enabled, setEnabled] = useState(service.enabled)
   const [labels, setLabels] = useState<string[]>(service.labels)
   const [newLabel, setNewLabel] = useState('')
+  const [confirmArchive, setConfirmArchive] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const archiveMutation = useMutation({
+    mutationFn: () => consoleApi.archiveService(service.service_id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['console', 'service', service.service_id] })
+      void queryClient.invalidateQueries({ queryKey: ['console', 'services'] })
+      void queryClient.invalidateQueries({ queryKey: ['console', 'activity'] })
+      toast.success(`Archived ${service.name}. Recovery history remains preserved.`)
+      onClose()
+    },
+    onError: (err: Error) => {
+      setError(err.message)
+    },
+  })
 
   const saveMutation = useMutation({
     mutationFn: () =>
@@ -232,20 +248,54 @@ function ScheduleEditor({
         </p>
       )}
 
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        <button type="submit" className="hb-btn hb-btn-primary" disabled={saveMutation.isPending}>
-          {saveMutation.isPending ? (
-            <>
-              <Loader2 size={15} className="hb-spin" aria-hidden />
-              Saving…
-            </>
-          ) : (
-            'Save changes'
-          )}
-        </button>
-        <button type="button" className="hb-btn" onClick={onClose}>
-          Cancel
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="submit" className="hb-btn hb-btn-primary" disabled={saveMutation.isPending}>
+            {saveMutation.isPending ? (
+              <>
+                <Loader2 size={15} className="hb-spin" aria-hidden />
+                Saving…
+              </>
+            ) : (
+              'Save changes'
+            )}
+          </button>
+          <button type="button" className="hb-btn" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+
+        {!confirmArchive ? (
+          <button
+            type="button"
+            className="hb-btn hb-btn-ghost"
+            onClick={() => setConfirmArchive(true)}
+          >
+            <Archive size={15} aria-hidden />
+            <span>Archive service</span>
+          </button>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-[var(--hb-danger)]">
+              Stop future runs and keep history read-only?
+            </span>
+            <button
+              type="button"
+              className="hb-btn text-[var(--hb-danger)]"
+              disabled={archiveMutation.isPending}
+              onClick={() => archiveMutation.mutate()}
+            >
+              {archiveMutation.isPending ? 'Archiving…' : 'Confirm archive'}
+            </button>
+            <button
+              type="button"
+              className="hb-btn hb-btn-ghost"
+              onClick={() => setConfirmArchive(false)}
+            >
+              Keep active
+            </button>
+          </div>
+        )}
       </div>
     </form>
   )
@@ -357,7 +407,8 @@ export default function ServiceDetailPage() {
   const probeInFlight = attempts.some(
     (a) => a.kind === 'probe' && (a.status === 'queued' || a.status === 'running'),
   )
-  const workerReady = service.worker_status === 'online' && !service.profile_missing
+  const archived = Boolean(service.archived_at)
+  const workerReady = !archived && service.worker_status === 'online' && !service.profile_missing
 
   return (
     <div className="space-y-6">
@@ -404,6 +455,12 @@ export default function ServiceDetailPage() {
                     ? 'Never reported'
                     : 'Offline'}
             </span>
+            {archived && (
+              <span className="hb-pill hb-pill-neutral">
+                <Archive size={12} aria-hidden />
+                Archived
+              </span>
+            )}
             {service.sync_pending && (
               <span className="hb-pill hb-pill-warn">Pending worker sync</span>
             )}
@@ -423,7 +480,7 @@ export default function ServiceDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isOperator ? (
+          {isOperator && !archived ? (
             <>
               <button
                 type="button"
@@ -475,7 +532,9 @@ export default function ServiceDetailPage() {
               </button>
             </>
           ) : (
-            <span className="hb-pill hb-pill-neutral">Read-only viewer</span>
+            <span className="hb-pill hb-pill-neutral">
+              {archived ? 'Archived · Read-only' : 'Read-only viewer'}
+            </span>
           )}
 
           <button

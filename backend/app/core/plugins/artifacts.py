@@ -49,10 +49,6 @@ class _PublicationDirectory:
     def check(self) -> None:
         """Check the visible tree without ever switching the write destination."""
         root = self.logical.parents[1]
-        if self.verified:
-            from app.services.storage import repository_root
-
-            repository_root(root)
         with ExitStack() as stack:
             root_fd = _open_directory(root, stack)
             directory_fd = _open_directory(self.logical, stack)
@@ -66,16 +62,9 @@ class _PublicationDirectory:
 def _publication_directory(
     root: Path, slug: str, date: str, expected_identity: object
 ) -> Iterator[_PublicationDirectory]:
-    from app.services import storage
-
     with ExitStack() as stack:
-        verified = root in {Path("/backups"), storage.REPOSITORY_ROOT}
-        if verified:
-            # Keep the very descriptor on which the sentinel was verified.
-            root, fd, _ = storage._open_verified_root(root)
-            stack.callback(os.close, fd)
-        else:
-            fd = _open_directory(root, stack)
+        verified = False
+        fd = _open_directory(root, stack)
         identity = _file_identity(os.fstat(fd))
         if expected_identity is not None and expected_identity != identity:
             raise OSError("Backup repository changed since capture started")

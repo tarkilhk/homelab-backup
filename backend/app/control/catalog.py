@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -11,8 +13,12 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
+from app.core.notifier import send_failure_email
+
 from .schemas import (
     DISPLAY_TIMEZONE,
+    ActivityItemView,
+    ActivityResponse,
     AttemptView,
     ReportedProfile,
     RestoreReceipt,
@@ -22,6 +28,7 @@ from .schemas import (
     ServiceStatusCode,
     ServiceSummaryView,
     ServiceUpdateRequest,
+    SettingsOverviewResponse,
     UnscheduledProfileView,
     WorkerPendingRequest,
     WorkerScheduleDirective,
@@ -112,6 +119,7 @@ CREATE TABLE IF NOT EXISTS services (
     retention_note TEXT NOT NULL DEFAULT 'Retention managed by homelab-infra',
     retention_policy_url TEXT,
     monitoring_url TEXT,
+    archived_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (worker_id, profile_id)
@@ -139,7 +147,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     restore_tested_at TEXT,
     restore_drill_id TEXT,
     error_code TEXT,
-    message TEXT
+    message TEXT,
+    notified_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_attempts_service_time
@@ -179,14 +188,27 @@ class ServerCatalog:
         *,
         worker_offline_seconds: int = 90,
         clock: Callable[[], datetime] = utc_now,
+        failure_notifier: Callable[[str, str], None] = send_failure_email,
     ) -> None:
         self.db_path = db_path
         self.worker_offline_seconds = worker_offline_seconds
         self._clock = clock
-        self._init_db()
+        self._failure_notifier = failure_notifier
+        self._init_lock = threading.Lock()
+        self._initialized = False
+
+    def _ensure_init(self) -> None:
+        if self._initialized:
+            return
+        with self._init_lock:
+            if not self._initialized:
+                self._init_db()
+                self._initialized = True
 
     @contextmanager
-    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, write: bool = False, _init: bool = False) -> Iterator[sqlite3.Connection]:
+        if not _init:
+            self._ensure_init()
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=BUSY_TIMEOUT_MS / 1000.0,
@@ -210,7 +232,7 @@ class ServerCatalog:
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect(write=True) as conn:
+        with self._connect(write=True, _init=True) as conn:
             conn.executescript(_SCHEMA_SQL)
             # executescript commits implicitly; ensure meta row exists atomically.
             conn.execute("BEGIN IMMEDIATE")
@@ -361,6 +383,9 @@ class ServerCatalog:
 
             # Process reported attempts idempotently. Reject reports for services owned elsewhere.
             acked: list[str] = []
+            notifications_to_send: list[tuple[str, str]] = []
+            service_names = {str(r["service_id"]): str(r["name"]) for r in service_rows}
+            worker_display = str(worker_row["display_name"]) if worker_row else worker_id
             for report in req.results:
                 sid = str(report.service_id)
                 if sid not in owned_service_ids:
@@ -371,11 +396,12 @@ class ServerCatalog:
                 existing = conn.execute(
                     """
                     SELECT attempt_id, service_id, worker_id, kind, status,
-                           repository_id, snapshot_id, manifest_digest
+                           repository_id, snapshot_id, manifest_digest, notified_at
                     FROM attempts WHERE attempt_id = ?
                     """,
                     (aid,),
                 ).fetchone()
+                should_notify = False
                 if existing is not None:
                     if (
                         str(existing["service_id"]) != sid
@@ -399,6 +425,11 @@ class ServerCatalog:
                             raise CatalogConflict("Conflicting terminal attempt report")
                         acked.append(aid)
                         continue
+                    should_notify = (
+                        report.kind == "backup"
+                        and report.status == "failed"
+                        and existing["notified_at"] is None
+                    )
                     conn.execute(
                         """
                         UPDATE attempts
@@ -414,7 +445,8 @@ class ServerCatalog:
                             capture_id = COALESCE(?, capture_id),
                             bytes_total = COALESCE(?, bytes_total),
                             error_code = ?,
-                            message = ?
+                            message = ?,
+                            notified_at = CASE WHEN ? THEN ? ELSE notified_at END
                         WHERE attempt_id = ?
                         """,
                         (
@@ -431,18 +463,21 @@ class ServerCatalog:
                             report.bytes_total,
                             report.error_code,
                             safe_msg,
+                            1 if should_notify else 0,
+                            now_iso,
                             aid,
                         ),
                     )
                 else:
+                    should_notify = report.kind == "backup" and report.status == "failed"
                     conn.execute(
                         """
                         INSERT INTO attempts (
                             attempt_id, service_id, worker_id, kind, trigger, status,
                             requested_at, started_at, cut_time, finished_at, verified_at,
                             source_version, repository_id, snapshot_id, manifest_digest,
-                            capture_id, bytes_total, error_code, message
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            capture_id, bytes_total, error_code, message, notified_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             aid,
@@ -464,7 +499,16 @@ class ServerCatalog:
                             report.bytes_total,
                             report.error_code,
                             safe_msg,
+                            now_iso if should_notify else None,
                         ),
+                    )
+                if should_notify:
+                    svc_name = service_names.get(sid, sid)
+                    notifications_to_send.append(
+                        (
+                            f"[Homelab Backup] Backup failed: {svc_name}",
+                            f"Service: {svc_name}\nHost: {worker_display}\nAttempt: {aid}\nDetail: {safe_msg}\n",
+                        )
                     )
                 # Only acknowledge terminal reports so a delayed running ACK can never drop final state.
                 if is_terminal:
@@ -507,7 +551,7 @@ class ServerCatalog:
                 for r in pending_rows
             ]
 
-            return WorkerSyncResponse(
+            response = WorkerSyncResponse(
                 catalog_id=server_catalog_id,
                 catalog_status="ok",
                 revision=server_revision,
@@ -516,6 +560,14 @@ class ServerCatalog:
                 requests=pending,
                 acked_attempt_ids=acked,
             )
+
+        # Send failure emails outside the SQLite write transaction (at most once per failed attempt).
+        for subject, body in notifications_to_send:
+            try:
+                self._failure_notifier(subject, body)
+            except Exception:
+                pass
+        return response
 
     def create_service(self, req: ServiceCreateRequest) -> ServiceSummaryView:
         now = self._clock()
@@ -601,6 +653,8 @@ class ServerCatalog:
             ).fetchone()
             if row is None:
                 raise CatalogNotFound("Service not found")
+            if row["archived_at"] is not None:
+                raise CatalogConflict("Archived services are read-only and cannot be edited.")
             worker = conn.execute(
                 "SELECT * FROM workers WHERE worker_id = ?", (row["worker_id"],)
             ).fetchone()
@@ -650,6 +704,34 @@ class ServerCatalog:
             )
             return self._build_service_summary(conn, service_id, now)
 
+    def archive_service(self, service_id: str) -> ServiceSummaryView:
+        """Archive a service: disable future runs while preserving all historical evidence."""
+        now = self._clock()
+        now_iso = format_utc(now)
+        assert now_iso is not None
+
+        with self._connect(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM services WHERE service_id = ?", (service_id,)
+            ).fetchone()
+            if row is None:
+                raise CatalogNotFound("Service not found")
+            if row["archived_at"] is not None:
+                return self._build_service_summary(conn, service_id, now)
+            new_rev = self._bump_revision(conn)
+            conn.execute(
+                """
+                UPDATE services
+                SET enabled = 0,
+                    archived_at = ?,
+                    desired_revision = ?,
+                    updated_at = ?
+                WHERE service_id = ?
+                """,
+                (now_iso, new_rev, now_iso, service_id),
+            )
+            return self._build_service_summary(conn, service_id, now)
+
     def enqueue_request(self, service_id: str, kind: str) -> AttemptView:
         now = self._clock()
         now_iso = format_utc(now)
@@ -662,6 +744,8 @@ class ServerCatalog:
             ).fetchone()
             if row is None:
                 raise CatalogNotFound("Service not found")
+            if row["archived_at"] is not None:
+                raise CatalogConflict("Cannot run actions on an archived service.")
             worker = conn.execute(
                 "SELECT * FROM workers WHERE worker_id = ?", (row["worker_id"],)
             ).fetchone()
@@ -792,23 +876,30 @@ class ServerCatalog:
 
             service_ids = [
                 str(r["service_id"])
-                for r in conn.execute("SELECT service_id FROM services").fetchall()
+                for r in conn.execute(
+                    "SELECT service_id FROM services WHERE archived_at IS NULL"
+                ).fetchall()
             ]
             services = [self._build_service_summary(conn, sid, now) for sid in service_ids]
             services.sort(key=self._service_sort_key)
 
             bound_pairs = {
                 (str(r["worker_id"]), str(r["profile_id"]))
-                for r in conn.execute("SELECT worker_id, profile_id FROM services").fetchall()
+                for r in conn.execute(
+                    "SELECT worker_id, profile_id FROM services WHERE archived_at IS NULL"
+                ).fetchall()
             }
-            bound_ids = set(service_ids)
+            all_service_ids = {
+                str(r["service_id"])
+                for r in conn.execute("SELECT service_id FROM services").fetchall()
+            }
             unscheduled: list[UnscheduledProfileView] = []
             for w in worker_rows:
                 for raw_p in json.loads(w["reported_profiles_json"] or "[]"):
                     p = ReportedProfile.model_validate(raw_p)
                     if (str(w["worker_id"]), p.profile_id) in bound_pairs or str(
                         p.service_id
-                    ) in bound_ids:
+                    ) in all_service_ids:
                         continue
                     unscheduled.append(
                         UnscheduledProfileView(
@@ -865,6 +956,105 @@ class ServerCatalog:
                 recovery_points=recovery_points,
                 attempts=attempts,
             )
+
+    def list_activity(
+        self,
+        *,
+        service_id: str | None = None,
+        worker_id: str | None = None,
+        status: str | None = None,
+        kind: str | None = None,
+        include_archived: bool = True,
+        limit: int = 100,
+    ) -> ActivityResponse:
+        now = self._clock()
+        now_iso = format_utc(now)
+        assert now_iso is not None
+        bounded_limit = max(1, min(limit, 500))
+
+        with self._connect(write=True) as conn:
+            self._expire_queued(conn, now_iso)
+            clauses: list[str] = []
+            params: list[object] = []
+            if service_id:
+                clauses.append("a.service_id = ?")
+                params.append(service_id)
+            if worker_id:
+                clauses.append("a.worker_id = ?")
+                params.append(worker_id)
+            if status:
+                clauses.append("a.status = ?")
+                params.append(status)
+            if kind:
+                clauses.append("a.kind = ?")
+                params.append(kind)
+            if not include_archived:
+                clauses.append("s.archived_at IS NULL")
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                f"""
+                SELECT a.*, s.name AS service_name, s.archived_at AS service_archived_at,
+                       w.display_name AS worker_name
+                FROM attempts a
+                JOIN services s ON s.service_id = a.service_id
+                JOIN workers w ON w.worker_id = a.worker_id
+                {where_sql}
+                ORDER BY a.requested_at DESC, a.rowid DESC
+                LIMIT ?
+                """,
+                (*params, bounded_limit),
+            ).fetchall()
+            items = [
+                ActivityItemView(
+                    **self._row_to_attempt(r).model_dump(),
+                    service_name=str(r["service_name"]),
+                    worker_name=str(r["worker_name"]),
+                    service_archived=r["service_archived_at"] is not None,
+                )
+                for r in rows
+            ]
+            return ActivityResponse(
+                server_time=now_iso,
+                display_timezone=DISPLAY_TIMEZONE,
+                items=items,
+            )
+
+    def get_settings_overview(self) -> SettingsOverviewResponse:
+        now = self._clock()
+        now_iso = format_utc(now)
+        assert now_iso is not None
+        with self._connect() as conn:
+            worker_rows = conn.execute("SELECT * FROM workers ORDER BY worker_id").fetchall()
+            workers = [
+                WorkerView(
+                    worker_id=str(w["worker_id"]),
+                    display_name=str(w["display_name"]),
+                    expected=bool(w["expected"]),
+                    status=self._worker_status(w, now),
+                    last_seen_at=w["last_seen_at"],
+                    applied_revision=int(w["applied_revision"]),
+                    catalog_mismatch=bool(w["catalog_mismatch"]),
+                )
+                for w in worker_rows
+            ]
+            archived_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM services WHERE archived_at IS NOT NULL"
+                ).fetchone()[0]
+            )
+        email_configured = bool(
+            os.getenv("SMTP_HOST") and os.getenv("SMTP_FROM") and os.getenv("SMTP_TO")
+        )
+        return SettingsOverviewResponse(
+            server_time=now_iso,
+            display_timezone=DISPLAY_TIMEZONE,
+            retention_note=RETENTION_NOTE,
+            retention_policy_url=os.getenv("HB_RETENTION_POLICY_URL") or None,
+            monitoring_url=os.getenv("HB_MONITORING_URL") or None,
+            email_notifications_configured=email_configured,
+            archived_services_count=archived_count,
+            workers=workers,
+        )
 
     def _bump_revision(self, conn: sqlite3.Connection) -> int:
         conn.execute("UPDATE catalog_meta SET revision = revision + 1 WHERE id = 1")
@@ -980,8 +1170,11 @@ class ServerCatalog:
             last_restore_tested_attempt=last_restore,
             latest_verified_is_restore_tested=latest_is_tested,
             retention_note=str(row["retention_note"]),
-            retention_policy_url=row["retention_policy_url"],
-            monitoring_url=row["monitoring_url"],
+            retention_policy_url=row["retention_policy_url"]
+            or os.getenv("HB_RETENTION_POLICY_URL")
+            or None,
+            monitoring_url=row["monitoring_url"] or os.getenv("HB_MONITORING_URL") or None,
+            archived_at=row["archived_at"],
         )
 
     def _derive_status(
@@ -995,6 +1188,13 @@ class ServerCatalog:
         latest_is_tested: bool,
         now: datetime,
     ) -> tuple[ServiceStatusCode, str, str, int | None]:
+        if row["archived_at"] is not None:
+            return (
+                "archived",
+                "Archived",
+                "Automatic backups are stopped. Historical recovery points and restore tests remain preserved.",
+                None,
+            )
         if worker_status == "never_reported":
             return (
                 "worker_never_reported",

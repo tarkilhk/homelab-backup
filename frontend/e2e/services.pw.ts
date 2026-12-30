@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-test('Milestone 1: manage Invoice Ninja on Services and Service Detail', async ({ page }, info) => {
+test('Plan 026 console: Services, Service Detail, Activity, and Settings', async ({ page }, info) => {
   const phone = info.project.name === 'phone'
   const failures: string[] = []
   page.on('pageerror', (error) => failures.push(`pageerror: ${error.message}`))
@@ -28,7 +28,17 @@ test('Milestone 1: manage Invoice Ninja on Services and Service Detail', async (
     })
   }
 
-  // 1. Open Services home and verify bootstrapped Invoice Ninja service + initial receipt.
+  async function openNav(label: 'Services' | 'Activity' | 'Settings') {
+    if (phone) {
+      await page.getByRole('button', { name: 'Toggle navigation' }).click()
+      await page.getByRole('dialog', { name: 'Navigation' }).getByRole('link', { name: label, exact: true }).click()
+    } else {
+      await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: label, exact: true }).click()
+    }
+    await expect(page.getByRole('main').getByRole('heading', { name: label, exact: true })).toBeVisible()
+  }
+
+  // 1. Open Services home and verify bootstrapped Invoice Ninja service + missing expected host.
   await page.goto('/')
   const main = page.getByRole('main')
   await expect(main.getByRole('heading', { name: 'Services', exact: true })).toBeVisible()
@@ -62,11 +72,9 @@ test('Milestone 1: manage Invoice Ninja on Services and Service Detail', async (
   const newLabel = phone ? 'Mobile-Check' : 'Finance'
   await main.getByLabel('Filter labels').fill(newLabel)
   await main.getByRole('button', { name: 'Add', exact: true }).click()
-  await captureCheck('service-detail-edit')
   await main.getByRole('button', { name: 'Save changes' }).click()
   await expect(cronInput).toBeHidden()
   await expect(main.getByText(newCron, { exact: true })).toBeVisible()
-  // Worker sync clears Pending worker sync automatically!
   await expect(main.getByText('Pending worker sync')).toBeHidden({ timeout: 10_000 })
 
   // 5. Trigger a manual backup and follow it to verified readback on the same page!
@@ -74,16 +82,29 @@ test('Milestone 1: manage Invoice Ninja on Services and Service Detail', async (
   await expect(main.getByText('Verified by worker readback.', { exact: true })).toBeVisible({
     timeout: 25_000,
   })
-  // Recovery points count increased by 1, and the earlier restore-tested copy remains visible!
   await expect(
     main.getByRole('tab', { name: new RegExp(`Recovery points ${initialCount + 1}`) }),
   ).toBeVisible({ timeout: 10_000 })
   await expect(main.getByText(/Isolated drill verified an earlier copy/)).toBeVisible()
   await captureCheck('service-detail')
 
-  // 6. Return to Services and filter by the newly added label.
-  await main.getByRole('link', { name: 'Services', exact: true }).first().click()
-  await expect(main.getByRole('heading', { name: 'Services', exact: true })).toBeVisible()
+  // 6. Open Activity and verify active + preserved archived Vaultwarden history.
+  await openNav('Activity')
+  await expect(main.getByText('Legacy Vaultwarden 1.37.1')).toBeVisible()
+  await expect(main.getByText('Archived', { exact: true })).toBeVisible()
+  await captureCheck('activity')
+
+  // 7. Open Settings and verify worker health, external retention & monitoring links.
+  await openNav('Settings')
+  await expect(main.getByText('Retention managed by homelab-infra')).toBeVisible()
+  await expect(main.getByRole('link', { name: /Retention policy/ })).toBeVisible()
+  await expect(main.getByRole('link', { name: /NAS & storage monitoring/ })).toBeVisible()
+  await expect(main.getByText('Docker VM')).toBeVisible()
+  await expect(main.getByText('TarkilNAS')).toBeVisible()
+  await captureCheck('settings')
+
+  // 8. Return to Services and filter by the newly added label.
+  await openNav('Services')
   await main.getByRole('button', { name: newLabel, exact: true }).click()
   await expect(main.getByRole('link', { name: 'Invoice Ninja', exact: true })).toBeVisible()
 

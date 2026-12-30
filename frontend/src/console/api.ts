@@ -11,6 +11,7 @@ export type ServiceStatusCode =
   | 'failed'
   | 'running'
   | 'disabled'
+  | 'archived'
   | 'unscheduled'
   | 'worker_offline'
   | 'worker_never_reported'
@@ -102,6 +103,30 @@ export type ServiceSummaryView = {
   retention_note: string
   retention_policy_url: string | null
   monitoring_url: string | null
+  archived_at?: string | null
+}
+
+export type ActivityItemView = AttemptView & {
+  service_name: string
+  worker_name: string
+  service_archived: boolean
+}
+
+export type ActivityResponse = {
+  server_time: string
+  display_timezone: string
+  items: ActivityItemView[]
+}
+
+export type SettingsOverviewResponse = {
+  server_time: string
+  display_timezone: string
+  retention_note: string
+  retention_policy_url: string | null
+  monitoring_url: string | null
+  email_notifications_configured: boolean
+  archived_services_count: number
+  workers: WorkerView[]
 }
 
 export type ServicesOverviewResponse = {
@@ -204,6 +229,27 @@ export const consoleApi = {
     request<AttemptView>(`/services/${encodeURIComponent(serviceId)}/probe`, {
       method: 'POST',
     }),
+  archiveService: (serviceId: string) =>
+    request<ServiceSummaryView>(`/services/${encodeURIComponent(serviceId)}/archive`, {
+      method: 'POST',
+    }),
+  listActivity: (params?: {
+    status?: string
+    worker_id?: string
+    service_id?: string
+    include_archived?: boolean
+  }) => {
+    const search = new URLSearchParams()
+    if (params?.status) search.set('status', params.status)
+    if (params?.worker_id) search.set('worker_id', params.worker_id)
+    if (params?.service_id) search.set('service_id', params.service_id)
+    if (params?.include_archived !== undefined) {
+      search.set('include_archived', String(params.include_archived))
+    }
+    const q = search.toString()
+    return request<ActivityResponse>(`/activity${q ? `?${q}` : ''}`)
+  },
+  getSettings: () => request<SettingsOverviewResponse>('/settings'),
 }
 
 const SGT_SHORT = new Intl.DateTimeFormat('en-GB', {

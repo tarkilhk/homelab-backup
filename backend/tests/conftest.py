@@ -1,18 +1,14 @@
-"""Root conftest for tests directory."""
+"""Root conftest for isolated backend tests."""
 
 from __future__ import annotations
 
 import io
 import json
 import sqlite3
+import time
 import zipfile
 
 import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
-
-from app.core.db import Base
 
 
 @pytest.fixture()
@@ -35,25 +31,6 @@ def make_servarr_zip(tmp_path):
         return payload.getvalue()
 
     return build
-
-
-@pytest.fixture()
-def db_session(approved_profile) -> Session:
-    """Provide a test DB session."""
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    # Ensure models are imported
-    import app.models  # noqa: F401
-
-    Base.metadata.create_all(bind=engine)
-    try:
-        yield TestingSessionLocal()
-    finally:
-        Base.metadata.drop_all(bind=engine)
 
 
 @pytest.fixture
@@ -81,8 +58,6 @@ def approved_profile(monkeypatch, tmp_path_factory):
 
 @pytest.fixture
 def proxy_headers(tmp_path_factory, monkeypatch):
-    import time
-
     token = tmp_path_factory.mktemp("auth") / "proxy-token"
     token.write_text("test-channel")
     monkeypatch.setenv("HB_PROXY_TOKEN_FILE", str(token))
@@ -96,13 +71,3 @@ def proxy_headers(tmp_path_factory, monkeypatch):
         "X-HB-Session-CSRF": "session-marker",
         "X-HB-CSRF": "session-marker",
     }
-
-
-@pytest.fixture
-def inline_capture(monkeypatch, tmp_path):
-    """Keep synthetic plugin doubles in this test interpreter and under tmp_path."""
-    from app.core import capture, scheduler
-
-    monkeypatch.setattr(capture, "_repository", lambda: tmp_path)
-    monkeypatch.setattr("app.services.storage.repository_root", lambda: tmp_path)
-    monkeypatch.setattr(scheduler, "run_capture", capture._capture)

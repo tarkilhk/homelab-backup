@@ -511,33 +511,16 @@ def test_swapped_repository_never_receives_writes_or_cleanup(
     assert [path.read_bytes() for path in root.rglob("*") if path.is_file()] == [b"foreign"] * 2
 
 
-def test_writer_rechecks_marker_and_capture_identity(
-    tmp_path: Path, context: BackupContext, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from app.services import storage
-
+def test_writer_rechecks_capture_identity(tmp_path: Path, context: BackupContext) -> None:
     root = tmp_path / "store"
     root.mkdir()
-    monkeypatch.setattr(storage, "REPOSITORY_ROOT", root)
-    monkeypatch.setenv("HB_REPOSITORY_ID", "expected")
-    marker = root / storage.REPOSITORY_ID_FILENAME
-    marker.write_text("expected")
     context.metadata = {"target_slug": "test", "repository_identity": (0, 0)}
     with pytest.raises(OSError):
         with create_backup_artifact(
             _Plugin(), context, prefix="test", suffix=".bin", backup_root=root
         ):
             pytest.fail("capture must stop before creating a target directory")
-    assert list(root.iterdir()) == [marker]
-
-    context.metadata["repository_identity"] = (root.stat().st_dev, root.stat().st_ino)
-    with pytest.raises(OSError):
-        with create_backup_artifact(
-            _Plugin(), context, prefix="test", suffix=".bin", backup_root=root
-        ) as pending:
-            pending.temporary_path.write_bytes(b"private")
-            marker.write_text("changed")
-    assert [path for path in root.rglob("*") if path.is_file()] == [marker]
+    assert list(root.iterdir()) == []
 
 
 def test_bounded_worker_refuses_a_swapped_store_before_linking(

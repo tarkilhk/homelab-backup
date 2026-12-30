@@ -29,6 +29,7 @@ ServiceStatusCode = Literal[
     "failed",
     "running",
     "disabled",
+    "archived",
     "unscheduled",
     "worker_offline",
     "worker_never_reported",
@@ -347,6 +348,30 @@ class ServiceSummaryView(BaseModel):
     retention_note: str
     retention_policy_url: str | None
     monitoring_url: str | None
+    archived_at: str | None = None
+
+
+class ActivityItemView(AttemptView):
+    service_name: str
+    worker_name: str
+    service_archived: bool
+
+
+class ActivityResponse(BaseModel):
+    server_time: str
+    display_timezone: str
+    items: list[ActivityItemView]
+
+
+class SettingsOverviewResponse(BaseModel):
+    server_time: str
+    display_timezone: str
+    retention_note: str
+    retention_policy_url: str | None
+    monitoring_url: str | None
+    email_notifications_configured: bool
+    archived_services_count: int
+    workers: list[WorkerView]
 
 
 class ServicesOverviewResponse(BaseModel):

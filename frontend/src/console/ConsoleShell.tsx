@@ -1,6 +1,6 @@
 import { useRef, useState, type PropsWithChildren } from 'react'
 import { Link, NavLink, Outlet } from 'react-router-dom'
-import { DatabaseBackup, Menu, Moon, Server, Sun, X } from 'lucide-react'
+import { DatabaseBackup, History, Menu, Moon, Server, Settings, Sun, X } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { Toaster } from 'sonner'
 import { consoleApi } from './api'
@@ -38,10 +38,18 @@ function WorkerSummary({ onNavigate }: { onNavigate?: () => void }) {
           <DatabaseBackup size={22} aria-hidden className="text-teal-300 shrink-0" />
           <span>Homelab Backup</span>
         </Link>
-        <nav aria-label="Primary">
+        <nav aria-label="Primary" className="space-y-1 pt-2">
           <NavLink to="/" end className="hb-nav-link" onClick={onNavigate}>
             <Server size={17} aria-hidden />
             <span>Services</span>
+          </NavLink>
+          <NavLink to="/activity" className="hb-nav-link" onClick={onNavigate}>
+            <History size={17} aria-hidden />
+            <span>Activity</span>
+          </NavLink>
+          <NavLink to="/settings" className="hb-nav-link" onClick={onNavigate}>
+            <Settings size={17} aria-hidden />
+            <span>Settings</span>
           </NavLink>
         </nav>
       </div>

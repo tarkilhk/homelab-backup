@@ -7,12 +7,15 @@ Never opens source data, holds repository keys, runs backup timers, or restores.
 from __future__ import annotations
 
 from datetime import datetime
+from importlib.metadata import version as installed_package_version
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+from app.core.notifier import send_failure_email
 
 from .access import ControlAccessMiddleware
 from .catalog import (
@@ -22,12 +25,14 @@ from .catalog import (
     ServerCatalog,
 )
 from .schemas import (
+    ActivityResponse,
     AttemptView,
     ServiceCreateRequest,
     ServiceDetailResponse,
     ServicesOverviewResponse,
     ServiceSummaryView,
     ServiceUpdateRequest,
+    SettingsOverviewResponse,
     WorkerSyncRequest,
     WorkerSyncResponse,
     utc_now,
@@ -39,15 +44,18 @@ def create_server_app(
     *,
     worker_offline_seconds: int = 90,
     clock: Callable[[], datetime] = utc_now,
+    failure_notifier: Callable[[str, str], None] = send_failure_email,
 ) -> FastAPI:
     catalog = ServerCatalog(
         db_path,
         worker_offline_seconds=worker_offline_seconds,
         clock=clock,
+        failure_notifier=failure_notifier,
     )
 
     app = FastAPI(
         title="Homelab Backup Control Server",
+        version=installed_package_version("homelab-backup"),
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -100,6 +108,32 @@ def create_server_app(
     @app.post("/api/v1/services/{service_id}/probe", response_model=AttemptView, status_code=202)
     async def request_probe(service_id: str) -> AttemptView:
         return catalog.enqueue_request(service_id, "probe")
+
+    @app.post("/api/v1/services/{service_id}/archive", response_model=ServiceSummaryView)
+    async def archive_service(service_id: str) -> ServiceSummaryView:
+        return catalog.archive_service(service_id)
+
+    @app.get("/api/v1/activity", response_model=ActivityResponse)
+    async def list_activity(
+        service_id: str | None = None,
+        worker_id: str | None = None,
+        status: str | None = None,
+        kind: str | None = None,
+        include_archived: bool = True,
+        limit: int = 100,
+    ) -> ActivityResponse:
+        return catalog.list_activity(
+            service_id=service_id,
+            worker_id=worker_id,
+            status=status,
+            kind=kind,
+            include_archived=include_archived,
+            limit=limit,
+        )
+
+    @app.get("/api/v1/settings", response_model=SettingsOverviewResponse)
+    async def get_settings() -> SettingsOverviewResponse:
+        return catalog.get_settings_overview()
 
     @app.exception_handler(CatalogConflict)
     async def handle_conflict(_request: Request, exc: CatalogConflict) -> JSONResponse:

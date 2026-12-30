@@ -10,7 +10,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +36,14 @@ from app.primary.exporter import Source as ExportSource
 from app.primary.manifest import MAX_BYTES, Manifest, find_capture
 from app.primary.reader import inspect_snapshot, read_export, verify_members
 from app.primary.restic import StorageRefusedError, Store
-from app.primary.worker import BillingSource
+
+
+class BillingSource(Protocol):
+    def drain(self) -> AbstractContextManager[None]: ...
+    def check(self) -> bool: ...
+    def dump(self) -> bytes: ...
+    def files(self) -> tuple[Path, Path]: ...
+
 
 from .schemas import (
     DISPLAY_TIMEZONE,

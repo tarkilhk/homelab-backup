@@ -1,4 +1,4 @@
-"""Loopback-only Milestone 1 browser fixture (real central server + real autonomous worker + restic)."""
+"""Loopback-only Plan 026 browser fixture (central server + autonomous worker + pinned restic)."""
 
 from __future__ import annotations
 
@@ -12,15 +12,20 @@ from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 import uvicorn
+from billing_fixture import Source
+from fastapi.testclient import TestClient
 from test_control_m1 import BILLING_SERVICE_ID, BILLING_SOURCE_ID, MemoryStore
-from test_primary import Source
 
 from app.control.cli import import_receipt_file
 from app.control.schemas import ReportedProfile, ServiceCreateRequest, utc_now
 from app.control.server import create_server_app, get_catalog
-from app.control.worker import LocalBillingProfile, LocalWorker
+from app.control.worker import LocalBillingProfile, LocalExportProfile, LocalWorker
+from app.primary.exporter import Source as ExportSource
 from app.primary.reader import restore
 from app.primary.restic import Store
+
+ARCHIVED_VW_SERVICE_ID = UUID("00000000-0000-4000-8000-000000001003")
+ARCHIVED_VW_SOURCE_ID = UUID("00000000-0000-4000-8000-000000002003")
 
 
 def serve(root: Path) -> None:
@@ -39,6 +44,8 @@ def serve(root: Path) -> None:
     os.environ["HB_PROXY_TOKEN_FILE"] = str(proxy_file)
     os.environ["HB_WORKER_TOKENS_FILE"] = str(workers_file)
     os.environ["HB_PUBLIC_ORIGIN"] = "http://127.0.0.1:15174"
+    os.environ["HB_RETENTION_POLICY_URL"] = "https://gitea.example.test/homelab-infra/retention"
+    os.environ["HB_MONITORING_URL"] = "https://grafana.example.test/d/homelab-backups"
 
     db_path = root / "control.db"
     app = create_server_app(db_path, worker_offline_seconds=90)
@@ -52,7 +59,7 @@ def serve(root: Path) -> None:
     (src.private / "invoice-2026-001.pdf").write_bytes(b"PDF-MILESTONE-1")
     (src.public / "logo.png").write_bytes(b"PNG-LOGO-M1")
 
-    profile = LocalBillingProfile(
+    billing_profile = LocalBillingProfile(
         profile=ReportedProfile(
             profile_id="invoiceninja_billing",
             service_id=BILLING_SERVICE_ID,
@@ -68,6 +75,23 @@ def serve(root: Path) -> None:
         app_key=b"synthetic-m1-key",
     )
 
+    legacy_vw_profile = LocalExportProfile(
+        profile=ReportedProfile(
+            profile_id="legacy_vaultwarden",
+            service_id=ARCHIVED_VW_SERVICE_ID,
+            source_id=ARCHIVED_VW_SOURCE_ID,
+            plugin_name="calcom",
+            display_name="Legacy Vaultwarden 1.37.1",
+            tier="work",
+            scope_summary="Preserved historical vault and attachment evidence.",
+            exclusions_summary="Archived service — no active captures.",
+            recovery_note="Historical 1.37.1 recovery record retained read-only.",
+        ),
+        source=ExportSource(source_id=ARCHIVED_VW_SOURCE_ID, service="calcom", version="1.37.1"),
+        export_bytes=lambda: b"LEGACY-VAULTWARDEN-EVIDENCE",
+        check=lambda: True,
+    )
+
     if restic_bin and Path(restic_bin).is_file():
         pw_file = root / "repo.pw"
         pw_file.write_text("milestone1-fixture-password\n", encoding="utf-8")
@@ -81,13 +105,12 @@ def serve(root: Path) -> None:
         scratch_dir=root / "scratch",
         scratch_marker=uuid4(),
         store=store,
-        profiles=[profile],
+        profiles=[billing_profile, legacy_vw_profile],
         server_url="http://127.0.0.1:18766",
         token=worker_token,
         allow_insecure_loopback=True,
     )
 
-    # Inject verified browser proxy headers on non-worker routes to mirror nginx auth_request.
     async def lab_proxy(scope, receive, send):
         if scope["type"] == "http" and scope["path"] != "/api/v1/worker/sync":
             scope["headers"] = list(scope["headers"]) + [
@@ -98,10 +121,6 @@ def serve(root: Path) -> None:
                 (b"x-hb-session-csrf", b"m1-test-session"),
             ]
         await app(scope, receive, send)
-
-    # Bootstrap initial sync, verified restic backup, and drill receipt BEFORE opening port 18766
-    # so the browser fixture starts in a deterministic ready state with zero startup race.
-    from fastapi.testclient import TestClient
 
     bootstrap_client = TestClient(app, base_url="http://127.0.0.1:18766")
     worker._http_client = bootstrap_client
@@ -115,20 +134,35 @@ def serve(root: Path) -> None:
             labels=["Billing"],
         )
     )
+    catalog.create_service(
+        ServiceCreateRequest(
+            worker_id="docker",
+            profile_id="legacy_vaultwarden",
+            schedule_cron="0 3 * * *",
+            enabled=True,
+            labels=["Vault"],
+        )
+    )
     assert worker.sync_once() is not None
     assert worker.sync_once() is not None
     initial = worker.run_backup(str(BILLING_SERVICE_ID), trigger="scheduled")
     assert initial["status"] == "verified", initial
+    vw_initial = worker.run_backup(str(ARCHIVED_VW_SERVICE_ID), trigger="scheduled")
+    assert vw_initial["status"] == "verified", vw_initial
     assert worker.sync_once() is not None
 
-    # Extract and verify the initial snapshot offline before recording the fixture drill receipt.
-    # Note: this loopback browser fixture exercises offline extraction without a Docker container restart.
+    # Archive Legacy Vaultwarden so Activity preserves historical evidence cleanly.
+    catalog.archive_service(str(ARCHIVED_VW_SERVICE_ID))
+    assert worker.sync_once() is not None
+    assert worker.sync_once() is not None
+
+    # Extract and verify the initial Invoice Ninja snapshot offline before recording the fixture receipt.
     extracted = root / "verified_restore"
     restore(
         store,  # type: ignore[arg-type]
         str(initial["snapshot_id"]),
         str(initial["manifest_digest"]),
-        profile.app_key,
+        billing_profile.app_key,
         extracted,
     )
     assert (extracted / "assets/private/invoice-2026-001.pdf").read_bytes() == b"PDF-MILESTONE-1"
@@ -152,7 +186,6 @@ def serve(root: Path) -> None:
     )
     import_receipt_file(db_path, receipt_path)
 
-    # Switch worker back to real HTTP client for live outbound sync against uvicorn.
     worker._http_client = None
 
     config = uvicorn.Config(
