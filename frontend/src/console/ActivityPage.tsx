@@ -56,8 +56,14 @@ export default function ActivityPage() {
   const [includeArchived, setIncludeArchived] = useState(true)
 
   const activityQuery = useQuery({
-    queryKey: ['console', 'activity', { includeArchived }],
-    queryFn: () => consoleApi.listActivity({ include_archived: includeArchived }),
+    queryKey: ['console', 'activity', { includeArchived, statusFilter, workerFilter }],
+    queryFn: () =>
+      consoleApi.listActivity({
+        include_archived: includeArchived,
+        status:
+          statusFilter === 'All' || statusFilter === 'running' ? undefined : statusFilter,
+        worker_id: workerFilter === 'all' ? undefined : workerFilter,
+      }),
     refetchInterval: 15_000,
   })
 

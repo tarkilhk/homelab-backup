@@ -16,6 +16,7 @@ _TZ = ZoneInfo(DISPLAY_TIMEZONE)
 _ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")
 _PLUGIN_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,39}$")
+_DISPLAY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,119}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 ServiceTier = Literal["work", "other"]
@@ -138,7 +139,7 @@ class ReportedProfile(StrictModel):
     service_id: UUID
     source_id: UUID
     plugin_name: str = Field(pattern=_PLUGIN_RE.pattern)
-    display_name: str = Field(min_length=1, max_length=120)
+    display_name: str = Field(pattern=_DISPLAY_NAME_RE.pattern)
     tier: ServiceTier = "work"
     scope_summary: str = Field(min_length=1, max_length=300)
     exclusions_summary: str = Field(default="", max_length=300)
@@ -232,7 +233,7 @@ class WorkerSyncResponse(BaseModel):
 class ServiceCreateRequest(StrictModel):
     worker_id: str = Field(pattern=_ID_RE.pattern)
     profile_id: str = Field(pattern=_ID_RE.pattern)
-    name: str | None = Field(default=None, min_length=1, max_length=120)
+    name: str | None = Field(default=None, pattern=_DISPLAY_NAME_RE.pattern)
     tier: ServiceTier | None = None
     schedule_cron: str
     enabled: bool = True
@@ -252,7 +253,7 @@ class ServiceCreateRequest(StrictModel):
 
 
 class ServiceUpdateRequest(StrictModel):
-    name: str | None = Field(default=None, min_length=1, max_length=120)
+    name: str | None = Field(default=None, pattern=_DISPLAY_NAME_RE.pattern)
     tier: ServiceTier | None = None
     schedule_cron: str | None = None
     enabled: bool | None = None

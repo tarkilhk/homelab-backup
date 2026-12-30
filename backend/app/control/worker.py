@@ -680,7 +680,12 @@ class LocalWorker:
             return {"started": False, "status": "skipped"}
         if expected_cron is not None and entry["schedule_cron"] != expected_cron:
             return {"started": False, "status": "skipped"}
-        return self.run_backup(service_id, trigger="scheduled")
+        return self.run_backup(
+            service_id,
+            trigger="scheduled",
+            expected_cron=expected_cron,
+            require_enabled_schedule=True,
+        )
 
     def run_probe(self, service_id: str, *, attempt_id: str | None = None) -> dict[str, object]:
         local_profile = self._profiles_by_service.get(service_id)
@@ -754,6 +759,8 @@ class LocalWorker:
         *,
         trigger: str = "manual",
         attempt_id: str | None = None,
+        expected_cron: str | None = None,
+        require_enabled_schedule: bool = False,
     ) -> dict[str, object]:
         """Serialised capture -> local restic commit with `service=<uuid>` tag -> verified readback."""
         local_profile = self._profiles_by_service.get(service_id)
@@ -764,6 +771,14 @@ class LocalWorker:
             return {"started": False, "status": "busy"}
         try:
             with self._scratch_lock:
+                if require_enabled_schedule:
+                    # Recheck persisted schedule AFTER acquiring scratch lock so an archive/disable
+                    # acknowledged while waiting never executes a stale capture.
+                    entry = self.local_schedules().get(service_id)
+                    if entry is None or not entry["enabled"]:
+                        return {"started": False, "status": "skipped"}
+                    if expected_cron is not None and entry["schedule_cron"] != expected_cron:
+                        return {"started": False, "status": "skipped"}
                 return self._run_backup_locked(
                     local_profile, service_id, trigger=trigger, attempt_id=attempt_id
                 )

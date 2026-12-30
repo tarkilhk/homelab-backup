@@ -233,6 +233,17 @@ class ServerCatalog:
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect(write=True, _init=True) as conn:
+            existing_tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            allowed = {"catalog_meta", "workers", "services", "attempts"}
+            if existing_tables and not existing_tables.issubset(allowed):
+                raise RuntimeError(
+                    "Refusing to initialize control catalog in an unrelated database"
+                )
             conn.executescript(_SCHEMA_SQL)
             # executescript commits implicitly; ensure meta row exists atomically.
             conn.execute("BEGIN IMMEDIATE")
@@ -288,6 +299,17 @@ class ServerCatalog:
         )
 
     def worker_sync(self, worker_id: str, req: WorkerSyncRequest) -> WorkerSyncResponse:
+        response, notifications = self.worker_sync_with_notifications(worker_id, req)
+        for subject, body in notifications:
+            try:
+                self._failure_notifier(subject, body)
+            except Exception:
+                pass
+        return response
+
+    def worker_sync_with_notifications(
+        self, worker_id: str, req: WorkerSyncRequest
+    ) -> tuple[WorkerSyncResponse, list[tuple[str, str]]]:
         now = self._clock()
         now_iso = format_utc(now)
         assert now_iso is not None
@@ -336,14 +358,17 @@ class ServerCatalog:
                         worker_id,
                     ),
                 )
-                return WorkerSyncResponse(
-                    catalog_id=server_catalog_id,
-                    catalog_status="mismatch",
-                    revision=server_revision,
-                    server_time=now_iso,
-                    schedules=[],
-                    requests=[],
-                    acked_attempt_ids=[],
+                return (
+                    WorkerSyncResponse(
+                        catalog_id=server_catalog_id,
+                        catalog_status="mismatch",
+                        revision=server_revision,
+                        server_time=now_iso,
+                        schedules=[],
+                        requests=[],
+                        acked_attempt_ids=[],
+                    ),
+                    [],
                 )
 
             conn.execute(
@@ -514,6 +539,7 @@ class ServerCatalog:
                 if is_terminal:
                     acked.append(aid)
 
+            # Stop resending archived services once their disable directive is acknowledged.
             directives = [
                 WorkerScheduleDirective(
                     service_id=srow["service_id"],
@@ -523,8 +549,13 @@ class ServerCatalog:
                     revision=int(srow["desired_revision"]),
                 )
                 for srow in conn.execute(
-                    "SELECT service_id, profile_id, schedule_cron, enabled, desired_revision "
-                    "FROM services WHERE worker_id = ? ORDER BY service_id",
+                    """
+                    SELECT service_id, profile_id, schedule_cron, enabled, desired_revision
+                    FROM services
+                    WHERE worker_id = ?
+                      AND (archived_at IS NULL OR applied_revision < desired_revision)
+                    ORDER BY service_id
+                    """,
                     (worker_id,),
                 ).fetchall()
             ]
@@ -534,7 +565,7 @@ class ServerCatalog:
                 SELECT a.attempt_id, a.service_id, s.profile_id, a.kind, a.requested_at, a.expires_at
                 FROM attempts a
                 JOIN services s ON s.service_id = a.service_id
-                WHERE a.worker_id = ? AND a.status = 'queued'
+                WHERE a.worker_id = ? AND a.status = 'queued' AND s.archived_at IS NULL
                 ORDER BY a.requested_at ASC
                 """,
                 (worker_id,),
@@ -561,13 +592,7 @@ class ServerCatalog:
                 acked_attempt_ids=acked,
             )
 
-        # Send failure emails outside the SQLite write transaction (at most once per failed attempt).
-        for subject, body in notifications_to_send:
-            try:
-                self._failure_notifier(subject, body)
-            except Exception:
-                pass
-        return response
+        return response, notifications_to_send
 
     def create_service(self, req: ServiceCreateRequest) -> ServiceSummaryView:
         now = self._clock()
@@ -729,6 +754,18 @@ class ServerCatalog:
                 WHERE service_id = ?
                 """,
                 (now_iso, new_rev, now_iso, service_id),
+            )
+            # Cancel any undelivered queued requests atomically so archived services never run them.
+            conn.execute(
+                """
+                UPDATE attempts
+                SET status = 'expired',
+                    finished_at = ?,
+                    error_code = 'request_expired',
+                    message = 'Cancelled when service was archived.'
+                WHERE service_id = ? AND status = 'queued'
+                """,
+                (now_iso, service_id),
             )
             return self._build_service_summary(conn, service_id, now)
 
@@ -1189,6 +1226,13 @@ class ServerCatalog:
         now: datetime,
     ) -> tuple[ServiceStatusCode, str, str, int | None]:
         if row["archived_at"] is not None:
+            if int(row["desired_revision"]) > int(row["applied_revision"]):
+                return (
+                    "archived",
+                    "Archive pending — backups may continue",
+                    f"Waiting for {worker_name} to acknowledge stopping this archived service. Historical evidence remains preserved.",
+                    None,
+                )
             return (
                 "archived",
                 "Archived",

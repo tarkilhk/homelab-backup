@@ -10,7 +10,8 @@ from app.core.logging import setup_logging
 
 setup_logging()
 
-_DEFAULT_DB_PATH = Path(os.getenv("HB_CONTROL_DB_PATH", "/app/db/homelab_backup.db"))
+# Distinct control-catalog filename preserves any existing legacy homelab_backup.db untouched.
+_DEFAULT_DB_PATH = Path(os.getenv("HB_CONTROL_DB_PATH", "/app/db/homelab_backup_control.db"))
 app = create_server_app(_DEFAULT_DB_PATH)
 
 

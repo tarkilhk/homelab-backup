@@ -11,7 +11,7 @@ from importlib.metadata import version as installed_package_version
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -81,9 +81,17 @@ def create_server_app(
         }
 
     @app.post("/api/v1/worker/sync", response_model=WorkerSyncResponse)
-    async def worker_sync(payload: WorkerSyncRequest, request: Request) -> WorkerSyncResponse:
+    async def worker_sync(
+        payload: WorkerSyncRequest,
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> WorkerSyncResponse:
         worker_id = str(request.state.worker_id)
-        return catalog.worker_sync(worker_id, payload)
+        response, notifications = catalog.worker_sync_with_notifications(worker_id, payload)
+        # Dispatch SMTP failure emails off the request path so slow SMTP never stalls the event loop.
+        for subject, body in notifications:
+            background_tasks.add_task(failure_notifier, subject, body)
+        return response
 
     @app.get("/api/v1/services", response_model=ServicesOverviewResponse)
     async def list_services() -> ServicesOverviewResponse:

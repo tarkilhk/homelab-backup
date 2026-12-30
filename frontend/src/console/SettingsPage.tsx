@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -264,8 +265,11 @@ export default function SettingsPage() {
               {data.archived_services_count > 0 && (
                 <p className="text-xs hb-muted pt-1">
                   {data.archived_services_count} archived{' '}
-                  {data.archived_services_count === 1 ? 'service' : 'services'} preserved in
-                  Activity history.
+                  {data.archived_services_count === 1 ? 'service' : 'services'} preserved in{' '}
+                  <Link to="/activity" className="text-[var(--hb-action)] hb-link">
+                    Activity history
+                  </Link>
+                  .
                 </p>
               )}
             </div>

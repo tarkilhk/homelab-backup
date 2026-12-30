@@ -447,3 +447,169 @@ def test_milestone3_all_eight_work_services_dmz_outage_archive_and_email(
                     read_export(stores[host], wrong_source, snap_id, digest)
     finally:
         rest.stop()
+
+
+def test_milestone3_astra_review_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify every P1/P2 finding fixed from Astra's Milestone 3 review."""
+    import sqlite3
+    import threading
+
+    from test_control_m1 import MemoryStore
+
+    from app.control.catalog import ServerCatalog
+
+    tokens = _setup_m3_env(tmp_path, monkeypatch)
+    clock = MutableClock()
+
+    # 1. ServerCatalog refuses to initialize into an existing unrelated/legacy SQLite database!
+    legacy_db = tmp_path / "homelab_backup.db"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute("CREATE TABLE targets (id INTEGER PRIMARY KEY, name TEXT)")
+    bad_cat = ServerCatalog(legacy_db)
+    with pytest.raises(RuntimeError, match="unrelated database"):
+        bad_cat.catalog_id()
+
+    # 2. Display names with path separators / control chars are rejected by schema validation.
+    with pytest.raises(ValueError):
+        ReportedProfile(
+            profile_id="cal_bad",
+            service_id=WORK_SPECS[3]["service_id"],
+            source_id=WORK_SPECS[3]["source_id"],
+            plugin_name="calcom",
+            display_name="/etc/passwd leaked",
+            scope_summary="Bookings",
+        )
+
+    # 3. Queued backup is atomically cancelled on archive; pending archive warns until ACKed;
+    #    and removing an archived profile after ACK never stalls future schedule acknowledgements!
+    app = create_server_app(tmp_path / "m3_reg.db", clock=clock)
+    client = TestClient(app)
+    op = _browser_headers(tokens["proxy"], role="operator")
+    store = MemoryStore()
+
+    p1 = LocalExportProfile(
+        profile=ReportedProfile(
+            profile_id="cal_one",
+            service_id=WORK_SPECS[3]["service_id"],
+            source_id=WORK_SPECS[3]["source_id"],
+            plugin_name="calcom",
+            display_name="Cal One",
+            scope_summary="Bookings 1",
+        ),
+        source=ExportSource(
+            source_id=WORK_SPECS[3]["source_id"], service="calcom", version="6.2.0"
+        ),
+        export_bytes=lambda: b"CAL1",
+        check=lambda: True,
+    )
+    p2_sid = UUID("00000000-0000-4000-8000-000000009002")
+    p2_src = UUID("00000000-0000-4000-8000-000000009102")
+    p2 = LocalExportProfile(
+        profile=ReportedProfile(
+            profile_id="cal_two",
+            service_id=p2_sid,
+            source_id=p2_src,
+            plugin_name="calcom",
+            display_name="Cal Two",
+            scope_summary="Bookings 2",
+        ),
+        source=ExportSource(source_id=p2_src, service="calcom", version="6.2.0"),
+        export_bytes=lambda: b"CAL2",
+        check=lambda: True,
+    )
+    marker = uuid4()
+    w_state = tmp_path / "w_m3"
+    w_scratch = tmp_path / "sc_m3"
+    worker = LocalWorker(
+        worker_id="dmz",
+        state_dir=w_state,
+        scratch_dir=w_scratch,
+        scratch_marker=marker,
+        store=store,
+        profiles=[p1, p2],
+        server_url="https://control.test",
+        token=tokens["dmz"],
+        http_client=_asgi_client(app),
+        clock=clock,
+    )
+    assert worker.sync_once() is not None
+    sid1 = str(WORK_SPECS[3]["service_id"])
+    sid2 = str(p2_sid)
+    assert (
+        client.post(
+            "/api/v1/services",
+            json={"worker_id": "dmz", "profile_id": "cal_one", "schedule_cron": "0 2 * * *"},
+            headers=op,
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/services",
+            json={"worker_id": "dmz", "profile_id": "cal_two", "schedule_cron": "0 3 * * *"},
+            headers=op,
+        ).status_code
+        == 201
+    )
+    assert worker.sync_once() is not None
+    assert worker.sync_once() is not None
+
+    # Queue manual backup on sid1, THEN archive sid1 before worker syncs!
+    assert client.post(f"/api/v1/services/{sid1}/backup", headers=op).status_code == 202
+    archived_resp = client.post(f"/api/v1/services/{sid1}/archive", headers=op)
+    assert archived_resp.status_code == 200
+    assert archived_resp.json()["sync_pending"] is True
+    assert archived_resp.json()["status_label"] == "Archive pending — backups may continue"
+
+    # Worker syncs: must NOT execute the cancelled queued backup!
+    assert worker.sync_once() is not None
+    assert worker.sync_once() is not None
+    assert len(store.points) == 0
+    assert (
+        client.get(f"/api/v1/services/{sid1}", headers=op).json()["service"]["status_label"]
+        == "Archived"
+    )
+
+    # Restart worker WITHOUT archived profile p1, edit p2 schedule -> revision MUST acknowledge cleanly!
+    worker_without_p1 = LocalWorker(
+        worker_id="dmz",
+        state_dir=w_state,
+        scratch_dir=w_scratch,
+        scratch_marker=marker,
+        store=store,
+        profiles=[p2],
+        server_url="https://control.test",
+        token=tokens["dmz"],
+        http_client=_asgi_client(app),
+        clock=clock,
+    )
+    assert (
+        client.patch(
+            f"/api/v1/services/{sid2}", json={"schedule_cron": "0 5 * * *"}, headers=op
+        ).status_code
+        == 200
+    )
+    assert worker_without_p1.sync_once() is not None
+    assert worker_without_p1.sync_once() is not None
+    assert (
+        client.get(f"/api/v1/services/{sid2}", headers=op).json()["service"]["sync_pending"]
+        is False
+    )
+
+    # 4. Scheduled capture waiting on _scratch_lock rechecks enabled state after acquiring lock!
+    with worker_without_p1._scratch_lock:
+        result_box: dict[str, object] = {}
+
+        def run_waiting() -> None:
+            result_box.update(worker_without_p1.run_scheduled_backup(sid2))
+
+        t = threading.Thread(target=run_waiting)
+        t.start()
+        # Disable sid2 in local_schedules while run_waiting is blocked on _scratch_lock!
+        with worker_without_p1._connect(write=True) as conn:
+            conn.execute("UPDATE local_schedules SET enabled = 0 WHERE service_id = ?", (sid2,))
+    t.join(timeout=5.0)
+    assert result_box.get("started") is False
+    assert len(store.points) == 0

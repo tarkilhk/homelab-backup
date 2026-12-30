@@ -1,7 +1,7 @@
 # 026 · Local workers and a service-first console
 
-**Milestone 1 complete (isolated).** [Plan 025](025-homelab-backup.md) records
-isolated results. This builds Milestone 1 on a separate branch
+**All three milestones complete (isolated).** [Plan 025](025-homelab-backup.md)
+records isolated results. This implements Plan 026 on a separate branch
 (`feat/026-workers-services`) against disposable state. It changes no running
 job, permission, network route or data. Keep both installations and Proxmox.
 
@@ -20,14 +20,14 @@ independently. The DMZ has a separate access decision below.
 [Plan 024](024-v2/pilot-and-product.md#m33--user-journeys) proposed a direct
 service schedule and filtered activity. In [025](025-homelab-backup.md#milestone-3--operator-console)
 we protected existing controls by retaining the old screens. The dashboard
-improved, but [the browser exercise](../frontend/e2e/console.pw.ts) still
-requires moving between Jobs, Runs, Groups and Tags. [Job.tag_id](../backend/app/models/jobs.py)
-is mandatory and [dispatch](../backend/app/services/jobs.py) expands group and
+improved, but the old browser exercise (`frontend/e2e/console.pw.ts`, retired in Milestone 3) still
+requires moving between Jobs, Runs, Groups and Tags. `Job.tag_id` (`backend/app/models/jobs.py`, retired)
+is mandatory and dispatch (`backend/app/services/jobs.py`, retired) expands group and
 target membership at execution time. Renaming those pages would preserve
 the problem.
 
 025 also centralised scheduling to avoid synchronising independent schedulers.
-The [SSH lab](../backend/app/primary/pull.py) exercised fixed commands on
+The SSH lab (`backend/app/primary/pull.py`, retired in Milestone 3) exercised fixed commands on
 loopback. A Docker outage stopped all new pulls. We now choose **one owner
 per service instance**, with its own local schedule. No backup SSH, remote
 shells, shared SQLite, broker, dynamic placement, automatic failover or
@@ -85,7 +85,7 @@ cron and sanitised diagnostics in details. No secrets or paths in the UI.
 | Dashboard, Targets, Jobs | **Services** and service detail. Choose an approved instance, test connectivity on its worker, edit or disable its schedule, back up now and follow that attempt. Show exclusions and recovery instructions. |
 | Groups, Tags | Retire both editors. Optional labels filter Services only. No bulk editor or automatic inheritance. Account for dynamic membership, shared schedules, multiple calendars and policy differences before handover. |
 | Runs | **Activity** and the same history filtered on service detail. Preserve links to failed, partial and archived attempts within the new catalog. |
-| Options, Maintenance Jobs | **Settings** for theme, worker health and links to NAS monitoring. Retire the retention editor, file scans, cleanup scheduler and maintenance routes. [Cleanup is the only maintenance job type](../backend/app/domain/enums.py). |
+| Options, Maintenance Jobs | **Settings** for theme, worker health and links to NAS monitoring. Retire the retention editor, file scans, cleanup scheduler and maintenance routes. Cleanup was the only maintenance job type (`backend/app/domain/enums.py`, retired). |
 
 Service detail shows “Retention managed by homelab-infra” and links to
 the policy and monitoring where available. A past verification or restore
@@ -105,7 +105,7 @@ The web app cannot restore.
   issues maintenance instructions.
 - **Worker on Docker, NAS and DMZ** runs the same backend image in worker
   mode, once per host with local data. No extra worker per application.
-  Reuse APScheduler, the [pilot lock and reconciliation](../backend/app/primary/worker.py),
+  Reuse APScheduler, the pilot lock and reconciliation (`backend/app/primary/worker.py`, consolidated into [worker.py](../backend/app/control/worker.py)),
   source-specific capture code, restic readback and offline recovery.
   Local approved profiles grant only the needed files and service access.
   No general Docker socket. A real writer pause requires bounded local
@@ -350,6 +350,116 @@ bugs that were all fixed and covered by regression tests in
 
 - Uses disposable SQLite catalogs, synthetic Invoice Ninja fixture data, and a
   local pinned `restic 0.16.4` repository.
-- Multi-host Docker + NAS workers, HTTPS `rest-server` append-only storage,
-  quotas, and native restic retention/pruning are deferred to Milestone 2.
 - No live services, schedules, or Proxmox jobs were modified.
+
+## Milestone 2 results (Docker and NAS · isolated)
+
+### What was built
+
+- **Verified HTTPS `rest:` backend** ([restic.py](../backend/app/primary/restic.py)):
+  - Supports both `local:` and `rest:https://` with mandatory `--cacert` CA
+    verification, credentials injected exclusively via scrubbed subprocess
+    environment (`RESTIC_REPOSITORY`), zero credentials on CLI argv,
+    `verify_on_init=False` for worker startup during storage outages, and
+    `StorageRefusedError` classification.
+- **Export capture & worker CLI mode** ([worker.py](../backend/app/control/worker.py), [cli.py](../backend/app/control/cli.py)):
+  - Added `LocalExportProfile` reusing `app.primary.exporter`, `writer_barrier`,
+    and `read_export`, plus `homelab-backup worker --profiles-file ...` so the
+    same backend image runs in both `server` and `worker` modes.
+  - Serialised host scratch leases across concurrent services, persisted source
+    version before upload for upgrade-safe reconciliation, and emitted per-service
+    expected intervals in `worker_heartbeat.prom`.
+- **External Prometheus alert rules** ([workers.rules.yml](../deploy/monitoring/workers.rules.yml), [workers.test.yml](../deploy/monitoring/workers.test.yml)):
+  - Validated with real `promtool` (v3.17.0) covering Docker host disappearance,
+    stale heartbeats, per-service overdue verified cuts, never-verified enabled
+    services, catalog mismatch, and writer resume alarms.
+
+### Astra review #2 disposition (`546dbfc..629cacd`)
+
+Zero P0 findings. Fixed all verifiable P1/P2 findings with regression tests in
+`backend/tests/test_control_m2.py`:
+
+- Loaded `--profiles-file` in `homelab-backup worker` CLI and deferred remote
+  identity checks (`verify_on_init=False`) so storage outages never block boot.
+- Terminated interrupted `running` attempts atomically on reconciliation so
+  manual backups cannot be permanently blocked with `409`.
+- Validated profile-to-source UUID and service bindings at registration.
+- Serialised host scratch access across concurrent services via `_scratch_lock`.
+- Persisted `capture_id` + `source_version` prior to staging for restart cleanup
+  and upgrade-safe reconciliation; updated alert rules to evaluate each enabled
+  service against its actual scheduled interval + verification grace.
+- **Scoped judgement:** Milestone 2 used a disposable in-process TLS 1.3 REST v2
+  server ([rest_server_lab.py](../backend/tests/rest_server_lab.py)) mirroring
+  `restic/rest-server --private-repos --append-only` and quotas; live stock
+  `rest-server` container deployment remains a pre-handover infrastructure check.
+
+## Milestone 3 results (Work coverage, unified console & retirement · isolated)
+
+### What was built
+
+- **All 8 work services exercised through `LocalWorker` + verified HTTPS append-only storage**
+  ([test_control_m3_work.py](../backend/tests/test_control_m3_work.py)):
+  - Tier 1: **Docker Gitea**, **NAS Gitea**, **Vaultwarden (NAS)**, **Cal.com (DMZ)**, **Speakr (DMZ)**.
+  - Tier 2: **Standard Notes (Docker)**, **Paperless-ngx (Docker)**, **Monica (Docker)**.
+  - Verified stable `service=<uuid>` snapshot tags, cooperative writer resumption,
+    DMZ worker autonomy through a Docker VM outage, historical Vaultwarden archive
+    preservation, deduplicated redacted failure email via FastAPI `BackgroundTasks`,
+    and catalog-less offline extraction (`read_export`) + wrong-source rejection.
+- **Complete three-screen service-first console** (`frontend/src/console/`):
+  - **Services** (`/`), **Service Detail** (`/services/:serviceId`), **Activity** (`/activity`),
+    and **Settings** (`/settings`), with zero legacy editors, zero retention cleanup UI,
+    and `/api/v1/worker/sync` explicitly blocked (`404`) at browser ingress (`frontend/nginx.conf`).
+- **Retired superseded paths & shipped one interface**:
+  - Switched `backend/app/main.py` to `create_server_app` using a distinct default
+    catalog filename (`/app/db/homelab_backup_control.db`) that refuses to initialize
+    inside any unrelated/legacy database.
+  - Removed legacy web routers (`backend/app/api/*`), tag-dispatch scheduler/models/services
+    (`backend/app/models/*`, `backend/app/services/*`, `backend/app/core/{db,scheduler,capture,target_locks}.py`),
+    SSH pull execution (`backend/app/primary/pull.py`), Plan 025 billing-only pilot
+    (`backend/app/primary/worker.py`), and all legacy frontend pages (`Dashboard`,
+    `Targets`, `Jobs`, `Groups`, `Tags`, `Runs`, `MaintenanceJobs`, `Options`).
+  - Preserved all **21 backup plugin modules** under `backend/app/plugins/` and
+    verified their discovery, JSON schemas, secret `writeOnly` privacy, and
+    `restore_capability` declarations in [test_plugins_inventory.py](../backend/tests/test_plugins_inventory.py).
+
+### Reconciliation of 21 plugins and legacy operator controls
+
+| Legacy control / plugin group | Disposition in Plan 026 | Remaining gap before live handover |
+| --- | --- | --- |
+| Dashboard, Targets, Jobs | Replaced by **Services** and **Service Detail** (direct per-service schedule, probe, manual backup, recovery points). | Real host profile bindings via `homelab-infra`. |
+| Groups, Tags | Retired editors; replaced by optional UI-only filter labels (never affect schedules or restic tags). | Confirm no live job depends on dynamic tag/group expansion. |
+| Runs | Replaced by **Activity** (server-side status/host/archived filters) + Service Detail history. | Preserve legacy run DB on original installations. |
+| Options, Maintenance Jobs | Replaced by **Settings** (theme, worker health, external retention & monitoring links, failure email status). Retention/pruning moved to stock restic on NAS via `homelab-infra`. | Deploy NAS `rest-server` + IaC `forget`/`prune` timers. |
+| SSH pull (`app/primary/pull.py`) | Retired; replaced by outbound-only HTTPS `LocalWorker` per host. | Provision per-host worker tokens and TLS CA. |
+| Work services (Invoice Ninja, Docker/NAS Gitea, Vaultwarden, Cal.com, Speakr, Standard Notes, Paperless, Monica) | Exercised through `LocalWorker` + HTTPS append-only restic + `writer_barrier`/`online_dump` + offline extraction; Plan 025 container drills (14/14 + 2 billing) recorded on `feat/025-backup`. | Repeat real container-restart application assertions against live versions & volumes before replacing existing jobs; DMZ key-exposure decision still required before live DMZ cutover. |
+| Preserved 21 plugins (`audiobookshelf`, `bazarr`, `calcom`, `gitea`, `hindsight`, `homelab_backup`, `invoiceninja`, `jellyfin`, `lidarr`, `mysql`, `pihole`, `postgresql`, `profilarr`, `prowlarr`, `radarr`, `readarr`, `sftpgo`, `sonarr`, `termix`, `vaultwarden`, `wordpress`) | All 21 plugin modules preserved under `backend/app/plugins/`; schema/discovery/privacy verified in `test_plugins_inventory.py` and `test_plugin_schema_privacy.py`. Historical Vaultwarden & Audiobookshelf evidence protected via service archiving. | Port non-work services individually to approved `LocalWorker` profiles when qualified; keep `wordpress` retired. |
+
+### Astra review #3 disposition (`f90136e..d41fd2d`)
+
+Zero P0 findings. Fixed all verifiable P1/P2 defects with regression tests in
+`backend/tests/test_control_m3_work.py`:
+
+- Cancelled undelivered queued requests atomically during `archive_service` and
+  excluded archived services from dispatch.
+- Rechecked persisted local schedule after acquiring `_scratch_lock` so an
+  archive/disable acknowledged while waiting cannot launch a stale capture.
+- Dispatched SMTP failure notifications via FastAPI `BackgroundTasks` after DB
+  commit so slow SMTP never blocks the event loop.
+- Stopped resending already-acknowledged archived directives so removing an
+  archived profile never stalls future schedule revisions.
+- Surfaced `Archive pending — backups may continue` until worker acknowledgement.
+- Applied Activity status/host filters server-side and linked archived services
+  from Settings to Activity.
+- Constrained service display names to safe characters (no path/control chars)
+  and switched the default control DB filename to `homelab_backup_control.db`
+  with refusal on unrelated existing SQLite schemas.
+- **Honest scope note (P1 #4):** Synthetic JSON payloads in `test_control_m3_work.py`
+  prove worker/storage/barrier/outage/extraction plumbing, not live container
+  restarts; full container-level application recovery drills remain required
+  before any production handover.
+
+### Final verification evidence (all milestones)
+
+- **Backend static gates:** `black --check`, `isort --check`, `mypy app` (`Success: no issues found in 77 source files`).
+- **Backend test suite:** `HB_RESTIC_BINARY=/tmp/hb-tools/usr/bin/restic .venv/bin/pytest -q` — **229 passed in 313.37s** (M1, M2, M3, 128 MiB restic reconciliation, `promtool` v3.17.0 worker rules, 21-plugin inventory & schema privacy, core artifacts/barriers/offline-kit/versioning/hygiene).
+- **Frontend gates:** `npm test -- --run` (**10/10 passed**), `npm run lint` (0 errors/warnings), `npm run build` (`431.33 kB` JS / `128.80 kB` gzip, `29.88 kB` CSS / `6.90 kB` gzip), and Playwright `npm run test:browser` (**2/2 passed** across **Services**, **Service Detail**, **Activity**, and **Settings** on both desktop 1440×960 light and phone 390×844 dark with visually inspected screenshots).
