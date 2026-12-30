@@ -9,6 +9,7 @@ This repository is agent-ready. Use this document as your entry point for rules,
 - Frontend readme: `frontend/README.md`
 - Approved profiles and authenticated request path in `docs/ACCESS.md`
 - SQLite upgrades and isolated drills in `docs/RECOVERY.md`
+- Live snapshot restore drills: `.agents/skills/restore-drill/SKILL.md`
 
 If you are asked to add a new backup plugin, follow `ADDING_PLUGINS.md` exactly. It defines the authoritative interfaces, discovery contract, schema expectations, and required tests.
 

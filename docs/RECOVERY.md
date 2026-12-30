@@ -15,6 +15,11 @@ before interpreting a historical drill.
 See [PLUGIN_COMPATIBILITY.md](PLUGIN_COMPATIBILITY.md) for the exact homelab image
 mapping, isolated drill evidence, and current deployment prerequisites.
 
+For isolated container restore-drill and multi-service BCP templates (intended to
+be copied and customized in a private infrastructure or survival-kit repo), see
+[`.agents/skills/restore-drill/SKILL.md`](../.agents/skills/restore-drill/SKILL.md)
+and [`.agents/skills/bcp-exercise/SKILL.md`](../.agents/skills/bcp-exercise/SKILL.md).
+
 ## Artifact contract
 
 Finalized artifacts use this layout:
