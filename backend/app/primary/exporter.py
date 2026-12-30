@@ -19,21 +19,17 @@ from .sidecar import Sidecar
 
 HEADER_LIMIT = 4096
 MEMBER = "data/export"
+EXPORT_MAX_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB streamed export limit
+_BARRIER_DEFAULT_SERVICES = frozenset(
+    {"speakr", "vaultwarden", "gitea", "monica", "standard_notes", "paperless"}
+)
 
 
 class Source(Contract):
     source_id: UUID
-    service: Literal[
-        "calcom",
-        "speakr",
-        "vaultwarden",
-        "gitea",
-        "monica",
-        "standard_notes",
-        "paperless",
-        "invoiceninja_composite",
-    ]
+    service: str = Field(pattern=r"^[a-z][a-z0-9_-]{1,63}$")
     version: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,80}$")
+    consistency: ConsistencyMethod | None = None
 
     @classmethod
     def binding(cls, service: str | None, config: str | None) -> Source | None:
@@ -45,11 +41,9 @@ class Source(Contract):
 
     @property
     def method(self) -> ConsistencyMethod:
-        return (
-            "online_dump"
-            if self.service in {"calcom", "invoiceninja_composite"}
-            else "writer_barrier"
-        )
+        if self.consistency is not None:
+            return self.consistency
+        return "writer_barrier" if self.service in _BARRIER_DEFAULT_SERVICES else "online_dump"
 
 
 class ExportReceipt(Contract):
@@ -65,7 +59,7 @@ class Export(Contract):
     capture_id: UUID
     cut_time: datetime
     consistency: ConsistencyMethod
-    size_bytes: int = Field(gt=0, le=MAX_BYTES)
+    size_bytes: int = Field(gt=0, le=EXPORT_MAX_BYTES)
     sha256: Digest
 
     @classmethod
@@ -77,6 +71,26 @@ class Export(Contract):
             consistency=source.method,
             size_bytes=len(data),
             sha256=hashlib.sha256(data).hexdigest(),
+        )
+        return header.encode()
+
+    @classmethod
+    def header_from_stats(
+        cls,
+        source: Source,
+        capture: UUID,
+        cut: datetime,
+        *,
+        size_bytes: int,
+        sha256: str,
+    ) -> bytes:
+        header = cls(
+            source=source,
+            capture_id=capture,
+            cut_time=cut,
+            consistency=source.method,
+            size_bytes=size_bytes,
+            sha256=sha256,
         )
         return header.encode()
 

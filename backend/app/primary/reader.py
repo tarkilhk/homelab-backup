@@ -31,6 +31,27 @@ def read_export(store: Store, source: Source, sid: str, digest: str) -> bytes:
     return data
 
 
+def verify_export_stream(store: Store, source: Source, sid: str, digest: str) -> None:
+    """Stream-verify an export snapshot without buffering multi-hundred-MiB payloads in RAM."""
+    if not hasattr(store, "verify_member_stream"):
+        read_export(store, source, sid, digest)
+        return
+    store.check_identity()
+    manifest = Export.decode(store.read(sid, "manifest.json", HEADER_LIMIT), source)
+    if manifest.digest != digest:
+        raise ValueError("Selected backup does not match")
+    sidecar = manifest.sidecar()
+    if store.read(sid, sidecar.metadata_path, HEADER_LIMIT) != sidecar.model_dump_json().encode():
+        raise ValueError("Unexpected export metadata")
+    store.verify_member_stream(
+        sid,
+        MEMBER,
+        expected_size=manifest.size_bytes,
+        expected_sha256=manifest.sha256,
+    )
+    store.check_identity()
+
+
 def inspect_snapshot(plan: Plan, read: Read) -> Manifest:
     manifest = Manifest.decode(read("manifest.json", 1024 * 1024), plan)
     return manifest

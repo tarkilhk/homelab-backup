@@ -5,6 +5,17 @@ All notable changes to Homelab Backup are recorded here. This project follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-30
+
+### Added
+
+- **Self-documenting `RECOVERY.txt` restore manual inside every snapshot** (`app/control/recovery_manual.py`):
+  - Automatically embeds a plain-English restore guide inside every backup listing exact archive contents, DB engine/name, host directory destinations, exclusions, extra keys needed, and copy-pasteable restore commands.
+  - Verified on every backup readback (exact match, required sections, member documentation, and zero leaked secrets) plus executable end-to-end verification in `tests/test_recovery_manual.py`.
+- **Human-readable snapshot tags** (`<profile_id>` alongside stable `service=<uuid>`), enabling `restic restore latest --tag <profile_id>` without needing the control server or UUID lookup while preserving native `restic forget --tag service=<uuid> --group-by tags`.
+- **All 4 streaming worker capture primitives in `cli.py`** (`mysql`, `postgres` SQL/custom, `sqlite` online `backup()`, and `directories` with optional `host_path` & `excludes` globs), streaming directly through scratch disk (`write_backup_file` + `verify_member_stream`, up to 10 GiB without RAM buffering).
+- **Generic validated service slugs** in `app/primary/exporter.py` so onboarding additional services requires only `homelab-infra` configuration with zero application releases.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
@@ -240,7 +251,8 @@ All notable changes to Homelab Backup are recorded here. This project follows
 - Repaired Pi-hole v6 authentication and current database, Servarr, Jellyfin,
   Invoice Ninja, Vaultwarden, and WordPress backup behavior.
 
-[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/tarkilhk/homelab-backup/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/tarkilhk/homelab-backup/compare/v0.4.0...v0.4.4
 [0.4.0]: https://github.com/tarkilhk/homelab-backup/compare/v0.3.3...v0.4.0

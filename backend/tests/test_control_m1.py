@@ -453,7 +453,7 @@ def test_server_outage_worker_restart_empty_catalog_and_lost_ack(tmp_path: Path,
     result = restarted_worker.run_scheduled_backup(sid, expected_cron="0 2 * * *")
     assert result["status"] == "verified"
     snap_id = str(result["snapshot_id"])
-    assert store.tags_by_snapshot[snap_id] == (f"service={sid}",)
+    assert store.tags_by_snapshot[snap_id] == (f"service={sid}", "invoiceninja_billing")
 
     # Local Prometheus heartbeat textfile records heartbeat + verified cut time.
     prom_text = (state_dir / "worker_heartbeat.prom").read_text(encoding="utf-8")
@@ -569,7 +569,7 @@ def test_real_pinned_restic_tags_label_invariance_and_receipt_import(
     digest1 = first_verified["manifest_digest"]
 
     # Verify exact restic tag on the real repository snapshot!
-    assert store.snapshot_tags(snap1) == [f"service={sid}"]
+    assert set(store.snapshot_tags(snap1)) == {f"service={sid}", "invoiceninja_billing"}
 
     # Offline restore from real restic snapshot succeeds (and wrong key fails).
     extracted = tmp_path / "restored1"
@@ -636,7 +636,7 @@ def test_real_pinned_restic_tags_label_invariance_and_receipt_import(
     svc2 = detail2["service"]
     snap2 = svc2["last_verified_attempt"]["snapshot_id"]
     assert snap2 != snap1
-    assert store.snapshot_tags(snap2) == [f"service={sid}"]
+    assert set(store.snapshot_tags(snap2)) == {f"service={sid}", "invoiceninja_billing"}
     assert svc2["last_restore_tested_attempt"]["snapshot_id"] == snap1
     assert svc2["latest_verified_is_restore_tested"] is False
 
@@ -972,7 +972,7 @@ def test_real_apscheduler_runs_due_backup_while_server_offline(tmp_path: Path, e
             time.sleep(0.1)
         assert len(store.points) == 1
         snap_id = next(iter(store.points))
-        assert store.tags_by_snapshot[snap_id] == (f"service={sid}",)
+        assert store.tags_by_snapshot[snap_id] == (f"service={sid}", "invoiceninja_billing")
     finally:
         restarted.stop_scheduler()
 

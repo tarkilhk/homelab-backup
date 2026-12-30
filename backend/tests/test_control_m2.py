@@ -358,7 +358,10 @@ def test_milestone2_docker_and_nas_https_append_only_outage_and_retention(
             docker_detail = client.get(f"/api/v1/services/{b_sid}", headers=op).json()
             docker_snap = docker_detail["service"]["last_verified_attempt"]["snapshot_id"]
             docker_digest = docker_detail["service"]["last_verified_attempt"]["manifest_digest"]
-            assert docker_store.snapshot_tags(docker_snap) == [f"service={b_sid}"]
+            assert set(docker_store.snapshot_tags(docker_snap)) == {
+                f"service={b_sid}",
+                "invoiceninja_billing",
+            }
 
             # Prove worker credentials CANNOT delete snapshots directly or via restic forget!
             assert (
@@ -950,13 +953,17 @@ def test_cli_loads_direct_mysql_and_dirs_profile(
         captured_calls.append((cmd, str(pwd)))
         if cmd[0] == "mysql":
             return subprocess.CompletedProcess(cmd, 0, stdout=b"1\n", stderr=b"")
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout=b"-- MySQL dump\nCREATE TABLE invoices (id INT);\n", stderr=b""
-        )
+        out_f = kwargs.get("stdout")
+        if hasattr(out_f, "write"):
+            out_f.write(b"-- MySQL dump\nCREATE TABLE invoices (id INT);\n")  # type: ignore[union-attr]
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert prof.check() is True
-    payload = prof.export_bytes()
+    assert prof.export_to_file is not None
+    out_archive = tmp_path / "out.tar.gz"
+    prof.export_to_file(out_archive)
+    payload = out_archive.read_bytes()
     assert len(captured_calls) == 2
     assert captured_calls[0][1] == "super-secret-db-pass"
     assert "super-secret-db-pass" not in " ".join(captured_calls[0][0])

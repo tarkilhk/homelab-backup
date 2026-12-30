@@ -28,14 +28,23 @@ from app.primary.artifacts import (
     staging,
     validate_backup_artifact,
     write_backup_bytes,
+    write_backup_file,
 )
 from app.primary.barrier import writer_barrier
 from app.primary.billing import IMAGES, capture, lab_plan
-from app.primary.exporter import HEADER_LIMIT, MEMBER, Export
+from app.primary.exporter import EXPORT_MAX_BYTES, HEADER_LIMIT, MEMBER, Export
 from app.primary.exporter import Source as ExportSource
 from app.primary.manifest import MAX_BYTES, Manifest, find_capture
-from app.primary.reader import inspect_snapshot, read_export, verify_members
+from app.primary.reader import inspect_snapshot, read_export, verify_export_stream, verify_members
 from app.primary.restic import StorageRefusedError, Store
+
+from .recovery_manual import (
+    RECOVERY_MANUAL_LIMIT,
+    RECOVERY_MANUAL_MEMBER,
+    RecoverySpec,
+    render_recovery_manual,
+    verify_recovery_manual,
+)
 
 
 class BillingSource(Protocol):
@@ -141,11 +150,13 @@ class LocalExportProfile:
 
     profile: ReportedProfile
     source: ExportSource
-    export_bytes: Callable[[], bytes]
-    check: Callable[[], bool]
+    export_bytes: Callable[[], bytes] | None = None
+    check: Callable[[], bool] = lambda: True
     barrier_dir: Path | None = None
     barrier_pause_seconds: float = 5.0
     barrier_ready_seconds: float = 2.0
+    export_to_file: Callable[[Path], None] | None = None
+    recovery_spec: RecoverySpec | None = None
 
 
 LocalProfile = LocalBillingProfile | LocalExportProfile
@@ -1043,6 +1054,26 @@ class LocalWorker:
             capture_uuid = uuid4()
             # Record capture_id BEFORE staging so any interrupted staging directory is reclaimed on restart.
             record_generation(str(capture_uuid), None, None)
+            billing_spec = RecoverySpec(
+                capture_kind="billing",
+                service_id=str(local_profile.profile.service_id),
+                profile_id=local_profile.profile.profile_id,
+                display_name=local_profile.profile.display_name,
+                worker_id=self.worker_id,
+                version=f"billing-v1:{IMAGES[0][:12]}",
+                scope_summary=local_profile.profile.scope_summary,
+                exclusions_summary=local_profile.profile.exclusions_summary,
+                recovery_note=local_profile.profile.recovery_note,
+            )
+            rendered_manual: list[bytes] = []
+
+            def _build_billing_manual(cut_ts: datetime) -> bytes:
+                raw_manual = render_recovery_manual(
+                    billing_spec, cut_time=cut_ts, archive_member="data/database.sql"
+                )
+                rendered_manual.append(raw_manual)
+                return raw_manual
+
             with capture(
                 plan,
                 self.scratch_dir,
@@ -1055,18 +1086,27 @@ class LocalWorker:
                 local_profile.source.dump,
                 local_profile.source.files,
                 local_profile.source.check,
+                recovery_manual=_build_billing_manual,
             ) as (stage_root, manifest):
                 record_generation(str(manifest.capture_id), manifest.digest, None)
                 self.store.check_identity()
                 snapshot_id = self.store.commit(
                     stage_root,
                     lease_fd=lease_fd,
-                    tags=(stable_tag,),
+                    tags=(stable_tag, local_profile.profile.profile_id),
                 )
                 read = lambda name, limit: self.store.read(snapshot_id, name, limit)
                 if inspect_snapshot(plan, read) != manifest:
                     raise ValueError("Readback manifest mismatch")
                 verify_members(manifest, read)
+                assert rendered_manual, "Billing recovery manual was not generated"
+                manual_readback = read(RECOVERY_MANUAL_MEMBER, RECOVERY_MANUAL_LIMIT)
+                verify_recovery_manual(
+                    manual_readback,
+                    expected=rendered_manual[0],
+                    spec=billing_spec,
+                    forbidden_secrets=(self._token,),
+                )
             message = "Verified by worker readback."
 
         bytes_total = sum(m.size_bytes for m in manifest.members)
@@ -1118,50 +1158,135 @@ class LocalWorker:
                 if local_profile.barrier_dir is not None
                 else nullcontext()
             )
-            with barrier_ctx:
-                cut = datetime.now(timezone.utc)
-                data = local_profile.export_bytes()
-            header = Export.header(local_profile.source, capture_uuid, cut, data)
-            export_manifest = Export.decode(header, local_profile.source)
-            export_manifest.verify(data)
+            spec = local_profile.recovery_spec or RecoverySpec(
+                capture_kind="export_path",
+                service_id=str(local_profile.profile.service_id),
+                profile_id=local_profile.profile.profile_id,
+                display_name=local_profile.profile.display_name,
+                worker_id=self.worker_id,
+                version=local_profile.source.version,
+                scope_summary=local_profile.profile.scope_summary,
+                exclusions_summary=local_profile.profile.exclusions_summary,
+                recovery_note=local_profile.profile.recovery_note,
+            )
             # Record capture_id + original source version BEFORE staging so crash cleanup & upgrade reconciliation work.
             record_generation(str(capture_uuid), None, local_profile.source.version)
-            with staging(
-                self.scratch_dir,
-                scratch_id=self.scratch_marker,
-                capture_id=capture_uuid,
-                source_id=local_profile.source.source_id,
-                quota_bytes=MAX_BYTES + 2 * HEADER_LIMIT,
-                deadline=time.monotonic() + 300,
-            ) as stage:
-                result = write_backup_bytes(
-                    stage,
-                    MEMBER,
-                    data,
-                    cut_time=export_manifest.cut_time,
-                    consistency_method=export_manifest.consistency,
-                )
-                if result.sidecar != export_manifest.sidecar():
-                    raise ValueError("Export sidecar mismatch")
-                validate_backup_artifact(stage.root, result.sidecar)
-                stage.write_manifest(header)
-                stage.check()
-                record_generation(
-                    str(capture_uuid), export_manifest.digest, local_profile.source.version
-                )
-                self.store.check_identity()
-                snapshot_id = self.store.commit(
-                    stage.root,
-                    lease_fd=lease_fd,
-                    tags=(stable_tag,),
-                )
-                stage.check()
-            # Verify full encrypted readback from repository before reporting success.
-            read_export(
+
+            stream_tmp: Path | None = None
+            try:
+                if local_profile.export_to_file is not None:
+                    stream_tmp = self.scratch_dir / f".stream-{capture_uuid}.tmp"
+                    with barrier_ctx:
+                        cut = datetime.now(timezone.utc)
+                        local_profile.export_to_file(stream_tmp)
+                    manual_bytes = render_recovery_manual(spec, cut_time=cut, archive_member=MEMBER)
+                    with staging(
+                        self.scratch_dir,
+                        scratch_id=self.scratch_marker,
+                        capture_id=capture_uuid,
+                        source_id=local_profile.source.source_id,
+                        quota_bytes=EXPORT_MAX_BYTES + 2 * HEADER_LIMIT + RECOVERY_MANUAL_LIMIT,
+                        deadline=time.monotonic() + 600,
+                    ) as stage:
+                        result = write_backup_file(
+                            stage,
+                            MEMBER,
+                            stream_tmp,
+                            cut_time=cut,
+                            consistency_method=local_profile.source.method,
+                        )
+                        header = Export.header_from_stats(
+                            local_profile.source,
+                            capture_uuid,
+                            cut,
+                            size_bytes=result.sidecar.size_bytes,
+                            sha256=result.sidecar.sha256,
+                        )
+                        export_manifest = Export.decode(header, local_profile.source)
+                        if result.sidecar != export_manifest.sidecar():
+                            raise ValueError("Export sidecar mismatch")
+                        validate_backup_artifact(stage.root, result.sidecar)
+                        stage.write_manifest(header)
+                        stage.write_recovery_manual(manual_bytes)
+                        stage.check()
+                        record_generation(
+                            str(capture_uuid),
+                            export_manifest.digest,
+                            local_profile.source.version,
+                        )
+                        self.store.check_identity()
+                        snapshot_id = self.store.commit(
+                            stage.root,
+                            lease_fd=lease_fd,
+                            tags=(stable_tag, local_profile.profile.profile_id),
+                        )
+                        stage.check()
+                else:
+                    if local_profile.export_bytes is None:
+                        raise ValueError("Profile has neither export_to_file nor export_bytes")
+                    with barrier_ctx:
+                        cut = datetime.now(timezone.utc)
+                        data = local_profile.export_bytes()
+                    header = Export.header(local_profile.source, capture_uuid, cut, data)
+                    export_manifest = Export.decode(header, local_profile.source)
+                    export_manifest.verify(data)
+                    manual_bytes = render_recovery_manual(
+                        spec, cut_time=export_manifest.cut_time, archive_member=MEMBER
+                    )
+                    with staging(
+                        self.scratch_dir,
+                        scratch_id=self.scratch_marker,
+                        capture_id=capture_uuid,
+                        source_id=local_profile.source.source_id,
+                        quota_bytes=EXPORT_MAX_BYTES + 2 * HEADER_LIMIT + RECOVERY_MANUAL_LIMIT,
+                        deadline=time.monotonic() + 300,
+                    ) as stage:
+                        result = write_backup_bytes(
+                            stage,
+                            MEMBER,
+                            data,
+                            cut_time=export_manifest.cut_time,
+                            consistency_method=export_manifest.consistency,
+                        )
+                        if result.sidecar != export_manifest.sidecar():
+                            raise ValueError("Export sidecar mismatch")
+                        validate_backup_artifact(stage.root, result.sidecar)
+                        stage.write_manifest(header)
+                        stage.write_recovery_manual(manual_bytes)
+                        stage.check()
+                        record_generation(
+                            str(capture_uuid),
+                            export_manifest.digest,
+                            local_profile.source.version,
+                        )
+                        self.store.check_identity()
+                        snapshot_id = self.store.commit(
+                            stage.root,
+                            lease_fd=lease_fd,
+                            tags=(stable_tag, local_profile.profile.profile_id),
+                        )
+                        stage.check()
+            finally:
+                if stream_tmp is not None and stream_tmp.exists():
+                    try:
+                        stream_tmp.unlink()
+                    except OSError:
+                        pass
+            # Verify full encrypted readback + RECOVERY.txt manual before reporting success.
+            verify_export_stream(
                 self.store,  # type: ignore[arg-type]
                 local_profile.source,
                 snapshot_id,
                 export_manifest.digest,
+            )
+            manual_readback = self.store.read(
+                snapshot_id, RECOVERY_MANUAL_MEMBER, RECOVERY_MANUAL_LIMIT
+            )
+            verify_recovery_manual(
+                manual_readback,
+                expected=manual_bytes,
+                spec=spec,
+                forbidden_secrets=(self._token,),
             )
             message = "Verified by worker readback."
 
