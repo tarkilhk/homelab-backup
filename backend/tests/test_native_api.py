@@ -888,7 +888,7 @@ def test_sqlite_auto_excludes_live_db_and_supports_multi_db(tmp_path: Path) -> N
 # 7. v0.5.5 live regressions: Jellyfin 12.x JSON tables & PermissionError HTTP fallback
 # ---------------------------------------------------------------------------
 def test_jellyfin_12_json_table_backup_format(tmp_path: Path) -> None:
-    api_key = "jellyfin12-secret-key"
+    api_key = secrets.token_hex(8)
     key_file = tmp_path / "jf12.key"
     key_file.write_text(api_key + "\n", encoding="utf-8")
     backup_dir = tmp_path / "jf12_backups"
@@ -961,7 +961,7 @@ def test_jellyfin_12_json_table_backup_format(tmp_path: Path) -> None:
 
 
 def test_servarr_permission_error_falls_back_to_http_download(tmp_path: Path) -> None:
-    api_key = "servarr-perm-key"
+    api_key = secrets.token_hex(8)
     key_file = tmp_path / "radarr.key"
     key_file.write_text(api_key + "\n", encoding="utf-8")
 
