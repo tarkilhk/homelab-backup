@@ -1,5 +1,9 @@
 # 025 · One console, local backup execution
 
+**Historical pilot.** [Plan 026](026-workers-and-services.md) proposes
+replacing central SSH pulls and tag-based scheduling with local workers
+and direct service schedules. The results below describe the pilot only.
+
 **All five milestones complete in isolation · 30 December 2026.** [Audit and measurements](025-audit.md)
 select `078d970` for development and restic for the isolated billing pilot.
 [The isolated billing pilot](#milestone-2--isolated-billing-evidence) passed.
