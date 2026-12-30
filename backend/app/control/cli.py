@@ -3,17 +3,61 @@
 from __future__ import annotations
 
 import argparse
+import json
 import signal
 import time
 from pathlib import Path
 from uuid import UUID
 
+from app.primary.exporter import Source as ExportSource
 from app.primary.restic import Store
 
 from .catalog import ReceiptMismatchError, ServerCatalog
-from .schemas import RestoreReceipt
+from .schemas import ReportedProfile, RestoreReceipt
 from .server import create_server_app
-from .worker import LocalWorker
+from .worker import LocalExportProfile, LocalProfile, LocalWorker
+
+
+def load_worker_profiles(profiles_file: Path) -> list[LocalProfile]:
+    """Load approved host-local export profiles from a JSON file (no arbitrary commands)."""
+    raw = json.loads(profiles_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("Worker profiles file must contain a JSON array")
+    loaded: list[LocalProfile] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Invalid worker profile entry")
+        profile = ReportedProfile.model_validate(
+            {
+                "profile_id": item["profile_id"],
+                "service_id": item["service_id"],
+                "source_id": item["source_id"],
+                "plugin_name": item["plugin_name"],
+                "display_name": item["display_name"],
+                "tier": item.get("tier", "work"),
+                "scope_summary": item["scope_summary"],
+                "exclusions_summary": item.get("exclusions_summary", ""),
+                "recovery_note": item.get("recovery_note", ""),
+            }
+        )
+        export_path = Path(item["export_path"]).resolve()
+        barrier_raw = item.get("barrier_dir")
+        barrier_dir = Path(barrier_raw).resolve() if barrier_raw else None
+        source = ExportSource(
+            source_id=profile.source_id,
+            service=item["plugin_name"],
+            version=str(item["version"]),
+        )
+        loaded.append(
+            LocalExportProfile(
+                profile=profile,
+                source=source,
+                export_bytes=lambda p=export_path: p.read_bytes(),  # type: ignore[misc]
+                check=lambda p=export_path: p.is_file(),  # type: ignore[misc]
+                barrier_dir=barrier_dir,
+            )
+        )
+    return loaded
 
 
 def import_receipt_file(db_path: Path, receipt_path: Path) -> str:
@@ -45,6 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     worker_cmd.add_argument("--state-dir", type=Path, required=True, help="Local worker state dir")
     worker_cmd.add_argument("--scratch-dir", type=Path, required=True, help="Private scratch dir")
     worker_cmd.add_argument("--scratch-marker", type=UUID, required=True)
+    worker_cmd.add_argument(
+        "--profiles-file", type=Path, required=True, help="Approved local profiles JSON"
+    )
     worker_cmd.add_argument("--repository", required=True, help="Local path or rest:https:// URL")
     worker_cmd.add_argument("--repository-id", required=True, help="Expected 64-hex repository ID")
     worker_cmd.add_argument("--password-file", type=Path, required=True)
@@ -72,9 +119,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "worker":
         token = args.token_file.read_text(encoding="ascii").strip()
+        profiles = load_worker_profiles(args.profiles_file)
         repo: Path | str = (
             args.repository if args.repository.startswith("rest:") else Path(args.repository)
         )
+        # Defer remote identity check to per-attempt execution so a temporary storage outage
+        # never prevents worker startup or local schedule loading.
         store = Store(
             repo,
             args.password_file,
@@ -82,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
             args.restic_binary,
             cacert=args.cacert,
             credentials_file=args.storage_credentials_file,
+            verify_on_init=False,
         )
         worker = LocalWorker(
             worker_id=args.worker_id,
@@ -89,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
             scratch_dir=args.scratch_dir,
             scratch_marker=args.scratch_marker,
             store=store,
-            profiles=[],
+            profiles=profiles,
             server_url=args.server_url,
             token=token,
             ca_bundle=args.cacert,

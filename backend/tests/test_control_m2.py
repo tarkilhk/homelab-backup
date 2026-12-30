@@ -544,3 +544,237 @@ def test_milestone2_docker_and_nas_https_append_only_outage_and_retention(
         assert vault_bytes == b"NAS-VAULTWARDEN-CUT-V2"
     finally:
         rest.stop()
+
+
+def test_milestone2_astra_review_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify every P1/P2 finding fixed from Astra's Milestone 2 review."""
+    import concurrent.futures
+
+    from test_control_m1 import MemoryStore
+
+    from app.control.cli import load_worker_profiles
+    from app.control.cli import main as cli_main
+
+    tokens = _setup_tokens(tmp_path, monkeypatch)
+    clock = MutableClock()
+    app = create_server_app(tmp_path / "m2_reg.db", clock=clock)
+    client = TestClient(app)
+    op = _browser_headers(tokens["proxy"], role="operator")
+    store = MemoryStore()
+
+    # 1. Wrong-source export profile is rejected at worker registration.
+    bad_export_profile = LocalExportProfile(
+        profile=ReportedProfile(
+            profile_id="calcom_bad",
+            service_id=NAS_GITEA_SERVICE_ID,
+            source_id=NAS_GITEA_SOURCE_ID,
+            plugin_name="calcom",
+            display_name="Cal.com",
+            tier="work",
+            scope_summary="Bookings",
+        ),
+        source=ExportSource(
+            source_id=NAS_VAULT_SOURCE_ID,  # Mismatched source UUID!
+            service="calcom",
+            version="6.2.0",
+        ),
+        export_bytes=lambda: b"dump",
+        check=lambda: True,
+    )
+    with pytest.raises(ValueError, match="binding mismatch"):
+        LocalWorker(
+            worker_id="nas",
+            state_dir=tmp_path / "bad_s",
+            scratch_dir=tmp_path / "bad_sc",
+            scratch_marker=uuid4(),
+            store=store,
+            profiles=[bad_export_profile],
+            server_url="https://control.test",
+            token=tokens["nas"],
+        )
+
+    # 2. Concurrent backups for two distinct services serialize cleanly without BlockingIOError.
+    svc_a = UUID("00000000-0000-4000-8000-000000000301")
+    src_a = UUID("00000000-0000-4000-8000-000000000401")
+    svc_b = UUID("00000000-0000-4000-8000-000000000302")
+    src_b = UUID("00000000-0000-4000-8000-000000000402")
+    p_a = LocalExportProfile(
+        profile=ReportedProfile(
+            profile_id="cal_a",
+            service_id=svc_a,
+            source_id=src_a,
+            plugin_name="calcom",
+            display_name="Cal A",
+            scope_summary="Bookings A",
+        ),
+        source=ExportSource(source_id=src_a, service="calcom", version="6.2.0"),
+        export_bytes=lambda: (time.sleep(0.15) or b"CAL-A-DUMP"),
+        check=lambda: True,
+    )
+    p_b = LocalExportProfile(
+        profile=ReportedProfile(
+            profile_id="cal_b",
+            service_id=svc_b,
+            source_id=src_b,
+            plugin_name="calcom",
+            display_name="Cal B",
+            scope_summary="Bookings B",
+        ),
+        source=ExportSource(source_id=src_b, service="calcom", version="6.2.0"),
+        export_bytes=lambda: (time.sleep(0.15) or b"CAL-B-DUMP"),
+        check=lambda: True,
+    )
+    marker = uuid4()
+    w_state = tmp_path / "w_conc"
+    w_scratch = tmp_path / "sc_conc"
+    worker = LocalWorker(
+        worker_id="nas",
+        state_dir=w_state,
+        scratch_dir=w_scratch,
+        scratch_marker=marker,
+        store=store,
+        profiles=[p_a, p_b],
+        server_url="https://control.test",
+        token=tokens["nas"],
+        http_client=_asgi_client(app),
+        clock=clock,
+    )
+    assert worker.sync_once() is not None
+    for pid in ("cal_a", "cal_b"):
+        assert (
+            client.post(
+                "/api/v1/services",
+                json={"worker_id": "nas", "profile_id": pid, "schedule_cron": "0 * * * *"},
+                headers=op,
+            ).status_code
+            == 201
+        )
+    assert worker.sync_once() is not None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(worker.run_scheduled_backup, str(svc_a))
+        f2 = pool.submit(worker.run_scheduled_backup, str(svc_b))
+        assert f1.result()["status"] == "verified"
+        assert f2.result()["status"] == "verified"
+
+    # 3. Interrupted running publication reconciles cleanly EVEN after source upgrade,
+    #    finalizing the prior running attempt so manual backups are never blocked with 409!
+    store.failure = "after"
+    interrupted_id = str(uuid4())
+    # Simulate a crash right after commit (leaving row in status='running' with capture_id + digest).
+    res_fail = worker.run_backup(str(svc_a), trigger="manual", attempt_id=interrupted_id)
+    assert res_fail["status"] == "failed"
+    with worker._connect(write=True) as conn:
+        conn.execute(
+            "UPDATE local_attempts SET status = 'running', finished_at = NULL, acked = 0 WHERE attempt_id = ?",
+            (interrupted_id,),
+        )
+    assert worker.sync_once() is not None  # Server sees interrupted_id as running.
+    store.failure = None
+
+    # Upgrade source version from 6.2.0 -> 6.3.0 before restarting worker!
+    p_a_upgraded = LocalExportProfile(
+        profile=p_a.profile,
+        source=ExportSource(source_id=src_a, service="calcom", version="6.3.0"),
+        export_bytes=lambda: b"CAL-A-V630",
+        check=lambda: True,
+    )
+    restarted = LocalWorker(
+        worker_id="nas",
+        state_dir=w_state,
+        scratch_dir=w_scratch,
+        scratch_marker=marker,
+        store=store,
+        profiles=[p_a_upgraded, p_b],
+        server_url="https://control.test",
+        token=tokens["nas"],
+        http_client=_asgi_client(app),
+        clock=clock,
+    )
+    rec = restarted.run_scheduled_backup(str(svc_a))
+    assert rec["status"] == "verified"
+    assert restarted.sync_once() is not None
+    # Server finalized interrupted_id, so a new manual backup returns 202 (NOT 409)!
+    assert client.post(f"/api/v1/services/{svc_a}/backup", headers=op).status_code == 202
+
+    # 4. Worker CLI loads --profiles-file cleanly AND boots even when remote HTTPS storage returns 503!
+    export_file = tmp_path / "cal.sql"
+    export_file.write_bytes(b"CAL-CLI-DUMP")
+    profiles_json = tmp_path / "profiles.json"
+    profiles_json.write_text(
+        json.dumps(
+            [
+                {
+                    "profile_id": "cal_cli",
+                    "service_id": str(svc_a),
+                    "source_id": str(src_a),
+                    "plugin_name": "calcom",
+                    "display_name": "Cal.com CLI",
+                    "scope_summary": "Bookings",
+                    "version": "6.2.0",
+                    "export_path": str(export_file),
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_worker_profiles(profiles_json)
+    assert len(loaded) == 1 and loaded[0].profile.profile_id == "cal_cli"
+
+    binary = os.getenv("HB_RESTIC_BINARY")
+    if binary:
+        rest = AppendOnlyRestServer(tmp_path / "s503", users={"nas": "secret"})
+        rest.start()
+        try:
+            pw = tmp_path / "s503.pw"
+            pw.write_text("pw\n", encoding="utf-8")
+            creds = tmp_path / "s503.creds"
+            creds.write_text("nas:secret\n", encoding="utf-8")
+            init_store = Store.initialize(
+                rest.repo_url("nas"),
+                pw,
+                Path(binary),
+                cacert=rest.ca_cert,
+                credentials_file=creds,
+            )
+            rest.available = False  # Storage is down (503) at worker CLI boot!
+            tok_file = tmp_path / "nas.tok"
+            tok_file.write_text(tokens["nas"], encoding="ascii")
+            rc = cli_main(
+                [
+                    "worker",
+                    "--worker-id",
+                    "nas",
+                    "--server-url",
+                    "https://127.0.0.1:1",
+                    "--token-file",
+                    str(tok_file),
+                    "--state-dir",
+                    str(tmp_path / "cli_state"),
+                    "--scratch-dir",
+                    str(tmp_path / "cli_scratch"),
+                    "--scratch-marker",
+                    str(uuid4()),
+                    "--profiles-file",
+                    str(profiles_json),
+                    "--repository",
+                    rest.repo_url("nas"),
+                    "--repository-id",
+                    init_store.repository_id,
+                    "--password-file",
+                    str(pw),
+                    "--restic-binary",
+                    binary,
+                    "--cacert",
+                    str(rest.ca_cert),
+                    "--storage-credentials-file",
+                    str(creds),
+                    "--once",
+                ]
+            )
+            assert rc == 0
+            assert (tmp_path / "cli_state" / "worker_heartbeat.prom").is_file()
+        finally:
+            rest.stop()

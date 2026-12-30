@@ -276,6 +276,7 @@ class Store:
         cacert: Path | None = None,
         credentials_file: Path | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        verify_on_init: bool = True,
     ) -> None:
         self._binary = _verify_binary(binary)
         self._password_file = _validate_password_file(password_file)
@@ -298,7 +299,8 @@ class Store:
             self._rest_netloc = ""
             self._rest_path = ""
         self.repository_id = _validate_hex64(repository_id, "repository_id")
-        self.check_identity()
+        if verify_on_init:
+            self.check_identity()
 
     def _repo_env(self) -> dict[str, str]:
         if self._path is not None:

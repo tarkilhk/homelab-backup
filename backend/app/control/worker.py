@@ -6,6 +6,7 @@ import fcntl
 import logging
 import os
 import sqlite3
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -45,6 +46,7 @@ from .schemas import (
     WorkerSyncRequest,
     WorkerSyncResponse,
     format_utc,
+    next_runs_utc,
     parse_utc,
     utc_now,
 )
@@ -175,9 +177,24 @@ class LocalWorker:
         self._clock = clock
         self._profiles_by_id = {p.profile.profile_id: p for p in profiles}
         self._profiles_by_service = {str(p.profile.service_id): p for p in profiles}
+        for p in profiles:
+            if isinstance(p, LocalBillingProfile):
+                if (
+                    p.profile.plugin_name != "invoiceninja_composite"
+                    or p.profile.source_id != UUID(int=12)
+                ):
+                    raise ValueError("Billing profile and source binding mismatch")
+            else:
+                if (
+                    p.profile.source_id != p.source.source_id
+                    or p.profile.plugin_name != p.source.service
+                ):
+                    raise ValueError("Export profile and source binding mismatch")
         self._service_locks: dict[str, threading.Lock] = {
             str(p.profile.service_id): threading.Lock() for p in profiles
         }
+        # Serialize host-local scratch leases across distinct services on the same worker.
+        self._scratch_lock = threading.Lock()
         self._db_path = self.state_dir / "worker_state.db"
         self._heartbeat_path = self.state_dir / "worker_heartbeat.prom"
         self._scheduler: BackgroundScheduler | None = None
@@ -225,8 +242,18 @@ class LocalWorker:
                     "INSERT INTO worker_meta (id, catalog_id, applied_revision, catalog_mismatch) "
                     "VALUES (1, NULL, 0, 0)"
                 )
-            # Mark any interrupted running attempts without a publication intent as failed.
+            # Mark any interrupted running attempts without a publication digest as failed,
+            # while cleaning abandoned staging directories on restart.
             now_iso = format_utc(self._clock())
+            abandoned_rows = conn.execute(
+                "SELECT capture_id FROM local_attempts WHERE status = 'running' AND capture_id IS NOT NULL AND manifest_digest IS NULL"
+            ).fetchall()
+            for ab in abandoned_rows:
+                cid = ab["capture_id"]
+                if cid and (self.scratch_dir / str(UUID(cid))).exists():
+                    cleanup_abandoned(
+                        self.scratch_dir, scratch_id=self.scratch_marker, capture_id=UUID(cid)
+                    )
             conn.execute(
                 """
                 UPDATE local_attempts
@@ -235,7 +262,7 @@ class LocalWorker:
                     error_code = 'worker_restarted',
                     message = 'Interrupted by worker restart.',
                     acked = 0
-                WHERE status = 'running' AND capture_id IS NULL
+                WHERE status = 'running' AND manifest_digest IS NULL
                 """,
                 (now_iso,),
             )
@@ -280,9 +307,12 @@ class LocalWorker:
             f'homelab_backup_worker_catalog_mismatch{{worker="{self.worker_id}"}} {1 if mismatch else 0}',
             "# HELP homelab_backup_service_verified_cut_timestamp_seconds Latest verified source cut time.",
             "# TYPE homelab_backup_service_verified_cut_timestamp_seconds gauge",
+            "# HELP homelab_backup_service_expected_interval_seconds Expected max seconds between verified cuts including verification grace.",
+            "# TYPE homelab_backup_service_expected_interval_seconds gauge",
         ]
+        now_dt = self._clock()
         with self._connect() as conn:
-            rows = conn.execute(
+            verified_rows = conn.execute(
                 """
                 SELECT service_id, MAX(cut_time) AS last_cut
                 FROM local_attempts
@@ -291,11 +321,40 @@ class LocalWorker:
                 ORDER BY service_id
                 """
             ).fetchall()
-            for row in rows:
-                dt = parse_utc(row["last_cut"])
-                if dt is not None:
+            verified_by_sid = {
+                str(r["service_id"]): parse_utc(r["last_cut"]) for r in verified_rows
+            }
+            sched_rows = conn.execute(
+                "SELECT service_id, schedule_cron, enabled FROM local_schedules ORDER BY service_id"
+            ).fetchall()
+            emitted_sids: set[str] = set()
+            for srow in sched_rows:
+                sid = str(srow["service_id"])
+                if not srow["enabled"] or not srow["schedule_cron"]:
+                    continue
+                emitted_sids.add(sid)
+                cut_dt = verified_by_sid.get(sid)
+                cut_val = cut_dt.timestamp() if cut_dt is not None else 0.0
+                lines.append(
+                    f'homelab_backup_service_verified_cut_timestamp_seconds{{worker="{self.worker_id}",service_id="{sid}"}} {cut_val:.3f}'
+                )
+                upcoming = next_runs_utc(
+                    str(srow["schedule_cron"]), enabled=True, now=now_dt, count=2
+                )
+                if len(upcoming) == 2:
+                    t1, t2 = parse_utc(upcoming[0]), parse_utc(upcoming[1])
+                    interval = (
+                        max(600.0, (t2 - t1).total_seconds() + 600.0) if t1 and t2 else 3600.0
+                    )
+                else:
+                    interval = 86400.0 + 600.0
+                lines.append(
+                    f'homelab_backup_service_expected_interval_seconds{{worker="{self.worker_id}",service_id="{sid}"}} {interval:.3f}'
+                )
+            for sid, cut_dt in sorted(verified_by_sid.items()):
+                if sid not in emitted_sids and cut_dt is not None:
                     lines.append(
-                        f'homelab_backup_service_verified_cut_timestamp_seconds{{worker="{self.worker_id}",service_id="{row["service_id"]}"}} {dt.timestamp():.3f}'
+                        f'homelab_backup_service_verified_cut_timestamp_seconds{{worker="{self.worker_id}",service_id="{sid}"}} {cut_dt.timestamp():.3f}'
                     )
         payload = ("\n".join(lines) + "\n").encode("utf-8")
         tmp = self.state_dir / f".{self._heartbeat_path.name}.tmp.{os.getpid()}"
@@ -423,7 +482,11 @@ class LocalWorker:
                     url, json=payload.model_dump(mode="json"), headers=headers
                 )
             else:
-                verify: bool | str = str(self._ca_bundle) if self._ca_bundle else True
+                verify: bool | ssl.SSLContext = (
+                    ssl.create_default_context(cafile=str(self._ca_bundle))
+                    if self._ca_bundle
+                    else True
+                )
                 with httpx.Client(timeout=15.0, verify=verify) as client:
                     response = client.post(
                         url, json=payload.model_dump(mode="json"), headers=headers
@@ -693,9 +756,10 @@ class LocalWorker:
         if not lock.acquire(blocking=False):
             return {"started": False, "status": "busy"}
         try:
-            return self._run_backup_locked(
-                local_profile, service_id, trigger=trigger, attempt_id=attempt_id
-            )
+            with self._scratch_lock:
+                return self._run_backup_locked(
+                    local_profile, service_id, trigger=trigger, attempt_id=attempt_id
+                )
         finally:
             lock.release()
 
@@ -746,6 +810,9 @@ class LocalWorker:
             stable_tag = f"service={service_id}"
             generation_id: str | None = None
 
+            def _record_for_aid(gid: str, dig: str | None, ver: str | None = None) -> None:
+                self._record_intent(aid, gid, dig, ver)
+
             try:
                 self.store.check_identity()
                 if isinstance(local_profile, LocalBillingProfile):
@@ -763,7 +830,7 @@ class LocalWorker:
                         pending_row=pending_row,
                         stable_tag=stable_tag,
                         lease_fd=lease_fh.fileno(),
-                        record_generation=lambda gid, dig: self._record_intent(aid, gid, dig),
+                        record_generation=_record_for_aid,
                     )
                     generation_id = capture_uuid_str
                 else:
@@ -781,7 +848,7 @@ class LocalWorker:
                         pending_row=pending_row,
                         stable_tag=stable_tag,
                         lease_fd=lease_fh.fileno(),
-                        record_generation=lambda gid, dig: self._record_intent(aid, gid, dig),
+                        record_generation=_record_for_aid,
                     )
                     generation_id = capture_uuid_str
 
@@ -890,29 +957,44 @@ class LocalWorker:
                     "error": msg,
                 }
 
-    def _record_intent(self, attempt_id: str, generation_id: str, digest: str) -> None:
+    def _record_intent(
+        self,
+        attempt_id: str,
+        generation_id: str,
+        digest: str | None,
+        source_version: str | None = None,
+    ) -> None:
         with self._connect(write=True) as conn:
             conn.execute(
                 """
                 UPDATE local_attempts
-                SET capture_id = ?, manifest_digest = ?, repository_id = ?, acked = 0
+                SET capture_id = ?,
+                    manifest_digest = COALESCE(?, manifest_digest),
+                    repository_id = ?,
+                    source_version = COALESCE(?, source_version),
+                    acked = 0
                 WHERE attempt_id = ?
                 """,
-                (generation_id, digest, self.store.repository_id, attempt_id),
+                (generation_id, digest, self.store.repository_id, source_version, attempt_id),
             )
 
     def _finalize_pending(self, pending_id: str, snapshot_id: str | None) -> None:
+        now_iso = format_utc(self._clock())
         with self._connect(write=True) as conn:
-            if snapshot_id is not None:
-                conn.execute(
-                    "UPDATE local_attempts SET reconciled = 1, snapshot_id = ? WHERE attempt_id = ?",
-                    (snapshot_id, pending_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE local_attempts SET reconciled = 1 WHERE attempt_id = ?",
-                    (pending_id,),
-                )
+            # Always terminate an interrupted running attempt so the server never stays stuck running.
+            conn.execute(
+                """
+                UPDATE local_attempts
+                SET reconciled = 1,
+                    snapshot_id = COALESCE(?, snapshot_id),
+                    status = CASE WHEN status = 'running' THEN 'failed' ELSE status END,
+                    finished_at = COALESCE(finished_at, ?),
+                    error_code = CASE WHEN status = 'running' THEN 'publication_uncertain' ELSE error_code END,
+                    acked = 0
+                WHERE attempt_id = ?
+                """,
+                (snapshot_id, now_iso, pending_id),
+            )
 
     def _execute_billing_backup(
         self,
@@ -922,7 +1004,7 @@ class LocalWorker:
         pending_row: sqlite3.Row | None,
         stable_tag: str,
         lease_fd: int,
-        record_generation: Callable[[str, str], None],
+        record_generation: Callable[[str, str | None, str | None], None],
     ) -> tuple[str, str, str, datetime, int, str, str]:
         plan = lab_plan(local_profile.app_key)
         recovered: tuple[str, Manifest] | None = None
@@ -937,6 +1019,8 @@ class LocalWorker:
             message = "Reconciled and verified prior backup snapshot."
         else:
             capture_uuid = uuid4()
+            # Record capture_id BEFORE staging so any interrupted staging directory is reclaimed on restart.
+            record_generation(str(capture_uuid), None, None)
             with capture(
                 plan,
                 self.scratch_dir,
@@ -950,7 +1034,7 @@ class LocalWorker:
                 local_profile.source.files,
                 local_profile.source.check,
             ) as (stage_root, manifest):
-                record_generation(str(manifest.capture_id), manifest.digest)
+                record_generation(str(manifest.capture_id), manifest.digest, None)
                 self.store.check_identity()
                 snapshot_id = self.store.commit(
                     stage_root,
@@ -983,7 +1067,7 @@ class LocalWorker:
         pending_row: sqlite3.Row | None,
         stable_tag: str,
         lease_fd: int,
-        record_generation: Callable[[str, str], None],
+        record_generation: Callable[[str, str | None, str | None], None],
     ) -> tuple[str, str, str, datetime, int, str, str]:
         recovered: tuple[str, Export] | None = None
         if pending_row is not None and pending_row["status"] != "verified":
@@ -1018,6 +1102,8 @@ class LocalWorker:
             header = Export.header(local_profile.source, capture_uuid, cut, data)
             export_manifest = Export.decode(header, local_profile.source)
             export_manifest.verify(data)
+            # Record capture_id + original source version BEFORE staging so crash cleanup & upgrade reconciliation work.
+            record_generation(str(capture_uuid), None, local_profile.source.version)
             with staging(
                 self.scratch_dir,
                 scratch_id=self.scratch_marker,
@@ -1038,7 +1124,9 @@ class LocalWorker:
                 validate_backup_artifact(stage.root, result.sidecar)
                 stage.write_manifest(header)
                 stage.check()
-                record_generation(str(capture_uuid), export_manifest.digest)
+                record_generation(
+                    str(capture_uuid), export_manifest.digest, local_profile.source.version
+                )
                 self.store.check_identity()
                 snapshot_id = self.store.commit(
                     stage.root,
@@ -1083,8 +1171,21 @@ class LocalWorker:
         if not found:
             return None
         sid, raw = found
-        export_manifest = Export.decode(raw, source)
-        read_export(self.store, source, sid, export_manifest.digest)  # type: ignore[arg-type]
+        # Reconcile against the original source version recorded before upload so upgrades do not stall recovery.
+        recorded_ver = pending_row["source_version"]
+        if isinstance(recorded_ver, str) and ":" in recorded_ver:
+            recorded_ver = recorded_ver.split(":", 1)[1]
+        reconcile_source = (
+            ExportSource(
+                source_id=source.source_id,
+                service=source.service,
+                version=recorded_ver,
+            )
+            if isinstance(recorded_ver, str) and recorded_ver
+            else source
+        )
+        export_manifest = Export.decode(raw, reconcile_source)
+        read_export(self.store, reconcile_source, sid, export_manifest.digest)  # type: ignore[arg-type]
         return sid, export_manifest
 
     def _reconcile_pending(
