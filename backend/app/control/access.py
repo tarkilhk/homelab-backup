@@ -86,7 +86,18 @@ async def _authorize(scope: Scope) -> int | None:
         scope.setdefault("state", {}).update(worker_id=worker_id, principal_type="worker")
         return None
 
-    # All other endpoints require a verified browser proxy session.
+    # Opt-in single-operator LAN mode (no external IdP / session verifier).
+    # Worker sync and /metrics above still strictly require their own bearer tokens.
+    auth_mode = os.getenv("HB_AUTH_MODE", "proxy").strip().lower()
+    if auth_mode == "lan":
+        if (not read or "origin" in headers) and not _same_origin(_single(headers, "origin")):
+            return 403
+        scope.setdefault("state", {}).update(
+            actor="operator", role="operator", principal_type="browser"
+        )
+        return None
+
+    # Default mode: all other endpoints require a verified browser proxy session.
     if not await run_in_threadpool(
         _file_matches, "HB_PROXY_TOKEN_FILE", _single(headers, "x-hb-proxy-token")
     ):

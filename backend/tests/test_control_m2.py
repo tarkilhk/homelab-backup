@@ -885,3 +885,89 @@ def test_cli_loads_invoiceninja_composite_pilot_profile(
         assert restored == export_payload
     finally:
         rest.stop()
+
+
+def test_cli_loads_direct_mysql_and_dirs_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify direct mysql + directories profiles run mysqldump and pack read-only files cleanly."""
+    import io
+    import subprocess
+    import tarfile
+
+    from app.control.cli import load_worker_profiles
+
+    env_secret = tmp_path / "invoiceninja.env"
+    env_secret.write_text("# comment\nMYSQL_PASSWORD='super-secret-db-pass'\n", encoding="utf-8")
+    pub_logo = tmp_path / "public_logo"
+    storage_app = tmp_path / "storage_app"
+    pub_logo.mkdir()
+    storage_app.mkdir()
+    (pub_logo / "logo.svg").write_text("<svg/>", encoding="utf-8")
+    (storage_app / "invoice.pdf").write_bytes(b"%PDF-1.7-test")
+
+    profiles_json = tmp_path / "profiles.json"
+    profiles_json.write_text(
+        json.dumps(
+            [
+                {
+                    "profile_id": "invoiceninja_billing",
+                    "service_id": "994c25c3-a5d9-4e82-b92a-b61e5dedab90",
+                    "source_id": "00000000-0000-0000-0000-00000000000c",
+                    "plugin_name": "invoiceninja_composite",
+                    "display_name": "Invoice Ninja",
+                    "tier": "work",
+                    "version": "5.14.1",
+                    "mysql": {
+                        "host": "invoiceninja-mysql",
+                        "port": 3306,
+                        "database": "ninja",
+                        "user": "ninja",
+                        "password_file": str(env_secret),
+                        "password_key": "MYSQL_PASSWORD",
+                    },
+                    "directories": {
+                        "public_logo": str(pub_logo),
+                        "storage_app": str(storage_app),
+                    },
+                    "scope_summary": "MySQL dump, documents, and logos.",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_worker_profiles(profiles_json)
+    assert len(loaded) == 1
+    prof = loaded[0]
+    assert isinstance(prof, LocalExportProfile)
+
+    captured_calls: list[tuple[list[str], str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        env = kwargs.get("env")
+        pwd = env.get("MYSQL_PWD", "") if isinstance(env, dict) else ""
+        captured_calls.append((cmd, str(pwd)))
+        if cmd[0] == "mysql":
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"1\n", stderr=b"")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=b"-- MySQL dump\nCREATE TABLE invoices (id INT);\n", stderr=b""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert prof.check() is True
+    payload = prof.export_bytes()
+    assert len(captured_calls) == 2
+    assert captured_calls[0][1] == "super-secret-db-pass"
+    assert "super-secret-db-pass" not in " ".join(captured_calls[0][0])
+    assert "super-secret-db-pass" not in " ".join(captured_calls[1][0])
+
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
+        names = sorted(tar.getnames())
+        assert names == [
+            "database.sql",
+            "files/public_logo/logo.svg",
+            "files/storage_app/invoice.pdf",
+        ]
+        sql_member = tar.extractfile("database.sql")
+        assert sql_member is not None and b"CREATE TABLE invoices" in sql_member.read()

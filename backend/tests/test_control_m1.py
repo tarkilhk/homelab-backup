@@ -975,3 +975,50 @@ def test_real_apscheduler_runs_due_backup_while_server_offline(tmp_path: Path, e
         assert store.tags_by_snapshot[snap_id] == (f"service={sid}",)
     finally:
         restarted.stop_scheduler()
+
+
+def test_opt_in_lan_auth_mode_keeps_csrf_and_worker_sync_strict(
+    tmp_path: Path, env_setup: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HB_AUTH_MODE=lan removes IdP session headers while preserving Origin CSRF & worker bearer auth."""
+    monkeypatch.setenv("HB_AUTH_MODE", "lan")
+    monkeypatch.delenv("HB_PROXY_TOKEN_FILE", raising=False)
+    app = create_server_app(tmp_path / "lan.db")
+    client = TestClient(app)
+
+    # Browser GET works without X-HB-* headers and reports operator session.
+    sess = client.get("/api/v1/session")
+    assert sess.status_code == 200
+    assert sess.json() == {"actor": "operator", "role": "operator"}
+    assert client.get("/api/v1/services").status_code == 200
+
+    # Cross-origin mutation is still blocked (CSRF protection).
+    bad_origin = client.post(
+        "/api/v1/services",
+        json={
+            "worker_id": "docker",
+            "profile_id": "invoiceninja_billing",
+            "schedule_cron": "0 2 * * *",
+            "enabled": True,
+        },
+        headers={"Origin": "https://evil.example"},
+    )
+    assert bad_origin.status_code == 403
+
+    # Worker sync and /metrics ALWAYS require their own bearer tokens even in LAN mode.
+    assert client.post("/api/v1/worker/sync", json={}).status_code == 401
+    assert client.get("/metrics").status_code == 401
+
+    # Valid worker bearer token still authenticates cleanly.
+    sync_resp = client.post(
+        "/api/v1/worker/sync",
+        headers={"Authorization": f"Bearer {env_setup['worker_tokens']['docker']}"},
+        json={
+            "applied_revision": 0,
+            "applied_service_ids": [],
+            "heartbeat_at": datetime.now(timezone.utc).isoformat(),
+            "profiles": [],
+            "results": [],
+        },
+    )
+    assert sync_resp.status_code == 200
