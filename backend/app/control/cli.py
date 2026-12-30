@@ -10,7 +10,6 @@ import os
 import re
 import shutil
 import signal
-import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -20,12 +19,30 @@ from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
+try:
+    import pysqlite3 as sqlite3  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover - fallback when pysqlite3-binary is absent
+    import sqlite3  # type: ignore[no-redef]
+
 from app.primary.base import ConsistencyMethod
 from app.primary.exporter import Source as ExportSource
 from app.primary.restic import Store
 
 from .catalog import ReceiptMismatchError, ServerCatalog
-from .recovery_manual import CaptureKind, DirectorySpec, RecoverySpec
+from .native_api import (
+    check_bazarr,
+    check_jellyfin,
+    check_pihole,
+    check_servarr,
+    check_termix,
+    export_bazarr_to_file,
+    export_jellyfin_to_file,
+    export_pihole_to_file,
+    export_servarr_to_file,
+    export_termix_to_file,
+    read_secret_value,
+)
+from .recovery_manual import CaptureKind, DirectorySpec, RecoverySpec, SqliteDatabaseSpec
 from .schemas import ReportedProfile, RestoreReceipt
 from .server import create_server_app
 from .worker import LocalExportProfile, LocalProfile, LocalWorker
@@ -49,25 +66,7 @@ def _sanitize_stderr(stderr: bytes | None, secret: str = "") -> str:
 
 def _read_secret_value(secret_file: Path, env_key: str | None = None) -> str:
     """Read a raw secret file or extract `KEY=VALUE` from an env file without logging it."""
-    raw = secret_file.read_text(encoding="utf-8")
-    if not env_key:
-        value = raw.strip()
-        if not value:
-            raise ValueError("Empty secret file")
-        return value
-    prefix = f"{env_key}="
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith(prefix):
-            val = stripped[len(prefix) :].strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
-                val = val[1:-1]
-            if not val:
-                raise ValueError(f"Empty {env_key} in secret file")
-            return val
-    raise ValueError(f"Missing {env_key} in secret file")
+    return read_secret_value(secret_file, env_key)
 
 
 def _parse_directories(raw_dirs: object) -> tuple[DirectorySpec, ...]:
@@ -108,7 +107,12 @@ def _is_excluded(rel_posix: str, excludes: tuple[str, ...]) -> bool:
     return False
 
 
-def _add_directories_to_tar(tar: tarfile.TarFile, directories: tuple[DirectorySpec, ...]) -> None:
+def _add_directories_to_tar(
+    tar: tarfile.TarFile,
+    directories: tuple[DirectorySpec, ...],
+    *,
+    skip_paths: frozenset[Path] = frozenset(),
+) -> None:
     for d in directories:
         root_dir = Path(d.container_path)
         if not root_dir.is_dir():
@@ -127,6 +131,8 @@ def _add_directories_to_tar(tar: tarfile.TarFile, directories: tuple[DirectorySp
             for fname in sorted(filenames):
                 file_path = current_path / fname
                 if file_path.is_symlink() or not file_path.is_file():
+                    continue
+                if skip_paths and file_path.resolve() in skip_paths:
                     continue
                 rel_file = (rel_dir / fname).as_posix().lstrip("./")
                 if _is_excluded(rel_file, d.excludes):
@@ -350,12 +356,47 @@ def _copy_readonly_wal_sqlite(db_path: Path, work_dir: Path) -> Path:
     raise RuntimeError("SQLite files changed continuously during read-only WAL copy")
 
 
-def _check_sqlite_and_dirs(
-    sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...]
-) -> bool:
-    if not _check_directories(directories):
-        return False
-    db_path = Path(str(sqlite_cfg["path"])).resolve()
+def _parse_sqlite_databases(sqlite_cfg: dict[str, Any]) -> tuple[SqliteDatabaseSpec, ...]:
+    """Parse either multi-DB `databases` map or single-DB `path` into normalized specs."""
+    raw_dbs = sqlite_cfg.get("databases")
+    if raw_dbs is not None:
+        if not isinstance(raw_dbs, dict) or not raw_dbs:
+            raise ValueError("sqlite.databases must be a non-empty object")
+        specs: list[SqliteDatabaseSpec] = []
+        for raw_label, entry in sorted(raw_dbs.items()):
+            label = str(raw_label)
+            if not label or "/" in label or ".." in label:
+                raise ValueError(f"Invalid sqlite database label: {label!r}")
+            if isinstance(entry, str):
+                specs.append(
+                    SqliteDatabaseSpec(label=label, container_path=str(Path(entry).resolve()))
+                )
+            elif isinstance(entry, dict):
+                specs.append(
+                    SqliteDatabaseSpec(
+                        label=label,
+                        container_path=str(Path(str(entry["path"])).resolve()),
+                        host_path=str(entry["host_path"]) if entry.get("host_path") else None,
+                    )
+                )
+            else:
+                raise ValueError(f"Invalid sqlite database entry for {label!r}")
+        return tuple(specs)
+    return ()
+
+
+def _sqlite_skip_paths(db_paths: tuple[Path, ...]) -> frozenset[Path]:
+    """Return resolved paths of live SQLite DBs and WAL/SHM/journal files to skip in dir tars."""
+    skips: set[Path] = set()
+    for p in db_paths:
+        resolved = p.resolve()
+        skips.add(resolved)
+        for suffix in ("-wal", "-shm", "-journal"):
+            skips.add(Path(f"{resolved}{suffix}"))
+    return frozenset(skips)
+
+
+def _check_one_sqlite(db_path: Path) -> bool:
     if not db_path.is_file():
         return False
     uri = f"file:{quote(str(db_path))}?mode=ro"
@@ -377,47 +418,77 @@ def _check_sqlite_and_dirs(
         return False
 
 
-def _export_sqlite_and_dirs_to_file(
-    sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...], dest_file: Path
-) -> None:
-    db_path = Path(str(sqlite_cfg["path"])).resolve()
+def _backup_one_sqlite(db_path: Path, snap_path: Path, work_path: Path) -> None:
     if not db_path.is_file():
-        raise RuntimeError("SQLite database file missing")
+        raise RuntimeError(f"SQLite database file missing: {db_path.name}")
     uri = f"file:{quote(str(db_path))}?mode=ro"
-    with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".sqlite-") as work:
-        work_path = Path(work)
-        snap_path = work_path / "database.sqlite"
+    try:
+        src = sqlite3.connect(uri, uri=True, timeout=30.0)
         try:
-            src = sqlite3.connect(uri, uri=True, timeout=30.0)
+            dst = sqlite3.connect(str(snap_path))
             try:
-                dst = sqlite3.connect(str(snap_path))
-                try:
-                    src.backup(dst)
-                    row = dst.execute("PRAGMA integrity_check;").fetchone()
-                    if not row or row[0] != "ok":
-                        raise RuntimeError("SQLite snapshot failed integrity_check")
-                finally:
-                    dst.close()
-            finally:
-                src.close()
-        except sqlite3.OperationalError:
-            # Read-only bind mount with WAL: copy DB + WAL + SHM stably into scratch, then backup().
-            if snap_path.exists():
-                snap_path.unlink()
-            staged = _copy_readonly_wal_sqlite(db_path, work_path)
-            src2 = sqlite3.connect(str(staged), timeout=30.0)
-            dst2 = sqlite3.connect(str(snap_path))
-            try:
-                src2.backup(dst2)
-                row = dst2.execute("PRAGMA integrity_check;").fetchone()
+                src.backup(dst)
+                row = dst.execute("PRAGMA integrity_check;").fetchone()
                 if not row or row[0] != "ok":
                     raise RuntimeError("SQLite snapshot failed integrity_check")
             finally:
-                dst2.close()
-                src2.close()
-        with tarfile.open(dest_file, mode="w:gz") as tar:
-            tar.add(snap_path, arcname="database.sqlite", recursive=False)
-            _add_directories_to_tar(tar, directories)
+                dst.close()
+        finally:
+            src.close()
+    except sqlite3.OperationalError:
+        # Read-only bind mount with WAL: copy DB + WAL + SHM stably into scratch, then backup().
+        if snap_path.exists():
+            snap_path.unlink()
+        staged = _copy_readonly_wal_sqlite(db_path, work_path)
+        src2 = sqlite3.connect(str(staged), timeout=30.0)
+        dst2 = sqlite3.connect(str(snap_path))
+        try:
+            src2.backup(dst2)
+            row = dst2.execute("PRAGMA integrity_check;").fetchone()
+            if not row or row[0] != "ok":
+                raise RuntimeError("SQLite snapshot failed integrity_check")
+        finally:
+            dst2.close()
+            src2.close()
+
+
+def _check_sqlite_and_dirs(
+    sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...]
+) -> bool:
+    if not _check_directories(directories):
+        return False
+    multi = _parse_sqlite_databases(sqlite_cfg)
+    if multi:
+        return all(_check_one_sqlite(Path(db.container_path)) for db in multi)
+    return _check_one_sqlite(Path(str(sqlite_cfg["path"])).resolve())
+
+
+def _export_sqlite_and_dirs_to_file(
+    sqlite_cfg: dict[str, Any], directories: tuple[DirectorySpec, ...], dest_file: Path
+) -> None:
+    multi = _parse_sqlite_databases(sqlite_cfg)
+    with tempfile.TemporaryDirectory(dir=dest_file.parent, prefix=".sqlite-") as work:
+        work_path = Path(work)
+        if multi:
+            db_paths = tuple(Path(db.container_path) for db in multi)
+            snaps: list[tuple[str, Path]] = []
+            for idx, db in enumerate(multi):
+                db_work = work_path / f"db_{idx}"
+                db_work.mkdir()
+                snap = db_work / f"{db.label}.sqlite"
+                _backup_one_sqlite(Path(db.container_path), snap, db_work)
+                snaps.append((f"databases/{db.label}.sqlite", snap))
+            with tarfile.open(dest_file, mode="w:gz") as tar:
+                for arcname, snap in snaps:
+                    tar.add(snap, arcname=arcname, recursive=False)
+                _add_directories_to_tar(tar, directories, skip_paths=_sqlite_skip_paths(db_paths))
+        else:
+            db_path = Path(str(sqlite_cfg["path"])).resolve()
+            snap_path = work_path / "database.sqlite"
+            _backup_one_sqlite(db_path, snap_path, work_path)
+            with tarfile.open(dest_file, mode="w:gz") as tar:
+                tar.add(snap_path, arcname="database.sqlite", recursive=False)
+                _add_directories_to_tar(tar, directories, skip_paths=_sqlite_skip_paths((db_path,)))
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +613,7 @@ def load_worker_profiles(profiles_file: Path, *, worker_id: str = "local") -> li
             sq_cfg = item["sqlite"]
             if not isinstance(sq_cfg, dict):
                 raise ValueError("sqlite profile block must be an object")
+            multi_dbs = _parse_sqlite_databases(sq_cfg)
             spec = RecoverySpec(
                 capture_kind="sqlite",
                 service_id=str(profile.service_id),
@@ -553,8 +625,15 @@ def load_worker_profiles(profiles_file: Path, *, worker_id: str = "local") -> li
                 exclusions_summary=profile.exclusions_summary,
                 recovery_note=profile.recovery_note,
                 db_format="sqlite",
-                sqlite_container_path=str(Path(str(sq_cfg["path"])).resolve()),
-                sqlite_host_path=str(sq_cfg["host_path"]) if sq_cfg.get("host_path") else None,
+                sqlite_container_path=(
+                    None if multi_dbs else str(Path(str(sq_cfg["path"])).resolve())
+                ),
+                sqlite_host_path=(
+                    None
+                    if multi_dbs
+                    else (str(sq_cfg["host_path"]) if sq_cfg.get("host_path") else None)
+                ),
+                sqlite_databases=multi_dbs,
                 directories=directories,
             )
             loaded.append(
@@ -563,6 +642,167 @@ def load_worker_profiles(profiles_file: Path, *, worker_id: str = "local") -> li
                     source=source,
                     export_to_file=lambda dst, s=sq_cfg, d=directories: _export_sqlite_and_dirs_to_file(s, d, dst),  # type: ignore[misc]
                     check=lambda s=sq_cfg, d=directories: _check_sqlite_and_dirs(s, d),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "servarr" in item:
+            sv_cfg = item["servarr"]
+            if not isinstance(sv_cfg, dict):
+                raise ValueError("servarr profile block must be an object")
+            spec = RecoverySpec(
+                capture_kind="servarr",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                native_host_path=(
+                    str(sv_cfg["host_config_path"]) if sv_cfg.get("host_config_path") else None
+                ),
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, c=sv_cfg: export_servarr_to_file(c, dst),  # type: ignore[misc]
+                    check=lambda c=sv_cfg: check_servarr(c),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "bazarr" in item:
+            bz_cfg = item["bazarr"]
+            if not isinstance(bz_cfg, dict):
+                raise ValueError("bazarr profile block must be an object")
+            spec = RecoverySpec(
+                capture_kind="bazarr",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                native_host_path=(
+                    str(bz_cfg["host_config_path"]) if bz_cfg.get("host_config_path") else None
+                ),
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, c=bz_cfg: export_bazarr_to_file(c, dst),  # type: ignore[misc]
+                    check=lambda c=bz_cfg: check_bazarr(c),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "jellyfin" in item:
+            jf_cfg = item["jellyfin"]
+            if not isinstance(jf_cfg, dict):
+                raise ValueError("jellyfin profile block must be an object")
+            spec = RecoverySpec(
+                capture_kind="jellyfin",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                native_host_path=(
+                    str(jf_cfg["host_backup_path"]) if jf_cfg.get("host_backup_path") else None
+                ),
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, c=jf_cfg: export_jellyfin_to_file(c, dst),  # type: ignore[misc]
+                    check=lambda c=jf_cfg: check_jellyfin(c),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "pihole" in item:
+            ph_cfg = item["pihole"]
+            if not isinstance(ph_cfg, dict):
+                raise ValueError("pihole profile block must be an object")
+            spec = RecoverySpec(
+                capture_kind="pihole",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, c=ph_cfg: export_pihole_to_file(c, dst),  # type: ignore[misc]
+                    check=lambda c=ph_cfg: check_pihole(c),  # type: ignore[misc]
+                    barrier_dir=barrier_dir,
+                    recovery_spec=spec,
+                )
+            )
+            continue
+
+        if "termix" in item:
+            tx_cfg = item["termix"]
+            if not isinstance(tx_cfg, dict):
+                raise ValueError("termix profile block must be an object")
+            tx_dir = Path(str(tx_cfg["data_dir"])).resolve()
+            tx_skips = frozenset(
+                {
+                    (tx_dir / ".env").resolve(),
+                    (tx_dir / "db.sqlite.encrypted").resolve(),
+                    (tx_dir / ".opk" / "config.yml").resolve(),
+                }
+            )
+            spec = RecoverySpec(
+                capture_kind="termix",
+                service_id=str(profile.service_id),
+                profile_id=profile.profile_id,
+                display_name=profile.display_name,
+                worker_id=worker_id,
+                version=source.version,
+                scope_summary=profile.scope_summary,
+                exclusions_summary=profile.exclusions_summary,
+                recovery_note=profile.recovery_note,
+                native_host_path=(
+                    str(tx_cfg["host_data_path"]) if tx_cfg.get("host_data_path") else None
+                ),
+                directories=directories,
+            )
+            loaded.append(
+                LocalExportProfile(
+                    profile=profile,
+                    source=source,
+                    export_to_file=lambda dst, c=tx_cfg, d=directories, s=tx_skips: export_termix_to_file(  # type: ignore[misc]
+                        c,
+                        d,
+                        dst,
+                        lambda tar, dirs: _add_directories_to_tar(tar, dirs, skip_paths=s),
+                    ),
+                    check=lambda c=tx_cfg, d=directories: check_termix(c) and _check_directories(d),  # type: ignore[misc]
                     barrier_dir=barrier_dir,
                     recovery_spec=spec,
                 )

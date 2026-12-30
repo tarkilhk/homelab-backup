@@ -6,7 +6,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
-CaptureKind = Literal["mysql", "postgres", "sqlite", "directories", "export_path", "billing"]
+CaptureKind = Literal[
+    "mysql",
+    "postgres",
+    "sqlite",
+    "directories",
+    "export_path",
+    "billing",
+    "servarr",
+    "bazarr",
+    "jellyfin",
+    "pihole",
+    "termix",
+]
 
 RECOVERY_MANUAL_MEMBER = "RECOVERY.txt"
 RECOVERY_MANUAL_LIMIT = 65536
@@ -20,6 +32,15 @@ class DirectorySpec:
     container_path: str
     host_path: str | None = None
     excludes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SqliteDatabaseSpec:
+    """One SQLite database archived under `databases/<label>.sqlite` (multi-DB profiles)."""
+
+    label: str
+    container_path: str
+    host_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -43,7 +64,17 @@ class RecoverySpec:
     db_format: str = "sql"  # "sql" | "custom" | "sqlite"
     sqlite_container_path: str | None = None
     sqlite_host_path: str | None = None
+    sqlite_databases: tuple[SqliteDatabaseSpec, ...] = field(default_factory=tuple)
+    native_host_path: str | None = None
     directories: tuple[DirectorySpec, ...] = field(default_factory=tuple)
+
+
+def _native_zip_filename(spec: RecoverySpec) -> str:
+    if spec.capture_kind == "pihole":
+        return f"{spec.profile_id}-teleporter.zip"
+    if spec.capture_kind == "jellyfin":
+        return f"{spec.profile_id}-jellyfin-backup.zip"
+    return f"{spec.profile_id}-backup.zip"
 
 
 def expected_archive_entries(spec: RecoverySpec) -> tuple[str, ...]:
@@ -54,9 +85,17 @@ def expected_archive_entries(spec: RecoverySpec) -> tuple[str, ...]:
     elif spec.capture_kind == "postgres":
         entries.append("database.dump" if spec.db_format == "custom" else "database.sql")
     elif spec.capture_kind == "sqlite":
-        entries.append("database.sqlite")
+        if spec.sqlite_databases:
+            for db in spec.sqlite_databases:
+                entries.append(f"databases/{db.label}.sqlite")
+        else:
+            entries.append("database.sqlite")
     elif spec.capture_kind == "billing":
         entries.extend(("data/database.sql", "data/private.bin", "data/public.bin"))
+    elif spec.capture_kind in {"servarr", "bazarr", "jellyfin", "pihole"}:
+        entries.append(_native_zip_filename(spec))
+    elif spec.capture_kind == "termix":
+        entries.extend(("termix/.env", "termix/db.sqlite.encrypted"))
     for d in spec.directories:
         entries.append(f"files/{d.label}/")
     return tuple(entries)
@@ -82,9 +121,9 @@ def render_recovery_manual(
         "",
         "HOW TO EXTRACT FROM RESTIC (NO HOMELAB-BACKUP SERVER NEEDED)",
         "-" * 72,
-        f"1. List snapshots for this service:",
+        "1. List snapshots for this service:",
         f"     restic -r <repo-path> snapshots --tag {spec.profile_id}",
-        f"2. Restore the latest snapshot to an empty temporary folder:",
+        "2. Restore the latest snapshot to an empty temporary folder:",
         f"     restic -r <repo-path> restore latest --tag {spec.profile_id} --target ./recovered",
         "",
         "WHAT IS INSIDE THIS BACKUP",
@@ -92,7 +131,7 @@ def render_recovery_manual(
         f"Scope: {spec.scope_summary}",
     ]
 
-    if spec.capture_kind in {"mysql", "postgres", "sqlite", "directories"}:
+    if spec.capture_kind in {"mysql", "postgres", "sqlite", "directories", "termix"}:
         lines.append(f"Archive file: {archive_member} (standard gzip-compressed tar archive)")
         if spec.capture_kind == "mysql":
             lines.append(
@@ -111,14 +150,67 @@ def render_recovery_manual(
                     f"of `{spec.db_name}` (host {spec.db_host}:{spec.db_port or 5432}, user `{spec.db_user}`)"
                 )
         elif spec.capture_kind == "sqlite":
-            target_hint = spec.sqlite_host_path or spec.sqlite_container_path or "<app-db-path>"
-            lines.append(
-                f"  - database.sqlite     Consistent online SQLite snapshot (origin: {target_hint})"
+            if spec.sqlite_databases:
+                for db in spec.sqlite_databases:
+                    target_hint = db.host_path or db.container_path
+                    lines.append(
+                        f"  - databases/{db.label}.sqlite  Consistent online SQLite snapshot "
+                        f"(origin: {target_hint})"
+                    )
+            else:
+                target_hint = spec.sqlite_host_path or spec.sqlite_container_path or "<app-db-path>"
+                lines.append(
+                    f"  - database.sqlite     Consistent online SQLite snapshot (origin: {target_hint})"
+                )
+        elif spec.capture_kind == "termix":
+            target_hint = spec.native_host_path or "<termix-data-dir>"
+            lines.extend(
+                [
+                    f"  - termix/.env                 Termix environment & DATABASE_KEY (origin: {target_hint}/.env)",
+                    f"  - termix/db.sqlite.encrypted  AES-256-GCM authenticated & SQLite integrity-verified DB",
+                    "  - termix/.opk/config.yml      Optional OPKSSH config (when present)",
+                ]
             )
         for d in spec.directories:
             dest_hint = d.host_path or d.container_path
             excl = f" [excluded: {', '.join(d.excludes)}]" if d.excludes else ""
             lines.append(f"  - files/{d.label}/  Directory copy (origin: {dest_hint}){excl}")
+    elif spec.capture_kind == "servarr":
+        zip_name = _native_zip_filename(spec)
+        lines.extend(
+            [
+                f"Archive file: {archive_member} (official Servarr native ZIP backup; copy as {zip_name})",
+                "  - config.xml          Application configuration and API key",
+                "  - *.db                Consistent SQLite database snapshotted by the app (integrity-verified)",
+            ]
+        )
+    elif spec.capture_kind == "bazarr":
+        zip_name = _native_zip_filename(spec)
+        lines.extend(
+            [
+                f"Archive file: {archive_member} (official Bazarr native ZIP backup; copy as {zip_name})",
+                "  - config.yaml         Bazarr configuration",
+                "  - bazarr.db           Consistent SQLite database snapshotted by Bazarr (integrity-verified)",
+            ]
+        )
+    elif spec.capture_kind == "jellyfin":
+        zip_name = _native_zip_filename(spec)
+        lines.extend(
+            [
+                f"Archive file: {archive_member} (official Jellyfin 10.11+ native ZIP backup; copy as {zip_name})",
+                "  - manifest.json       Jellyfin backup metadata and ServerVersion",
+                "  - database/*          Consistent Jellyfin SQLite databases (integrity-verified)",
+            ]
+        )
+    elif spec.capture_kind == "pihole":
+        zip_name = _native_zip_filename(spec)
+        lines.extend(
+            [
+                f"Archive file: {archive_member} (official Pi-hole v6 Teleporter ZIP archive; copy as {zip_name})",
+                "  - etc/pihole/pihole.toml  Pi-hole v6 configuration",
+                "  - etc/pihole/gravity.db   Blocklists, adlists, domains, clients, and groups",
+            ]
+        )
     elif spec.capture_kind == "billing":
         lines.extend(
             [
@@ -153,7 +245,7 @@ def render_recovery_manual(
     )
 
     step = 1
-    if spec.capture_kind in {"mysql", "postgres", "sqlite", "directories"}:
+    if spec.capture_kind in {"mysql", "postgres", "sqlite", "directories", "termix"}:
         lines.extend(
             [
                 f"{step}. Unpack the archive from the restored snapshot directory:",
@@ -192,16 +284,93 @@ def render_recovery_manual(
             )
         step += 1
     elif spec.capture_kind == "sqlite":
-        target_db = spec.sqlite_host_path or spec.sqlite_container_path or "<target-sqlite-path>"
+        if spec.sqlite_databases:
+            lines.append(f"{step}. Verify SQLite database integrity before restoring:")
+            for db in spec.sqlite_databases:
+                lines.append(
+                    f"     sqlite3 ./unpacked/databases/{db.label}.sqlite 'PRAGMA integrity_check;'"
+                )
+            lines.append(
+                f"{step + 1}. Stop the application container, remove stale WAL/SHM files, and copy each DB back:"
+            )
+            for db in spec.sqlite_databases:
+                target_db = db.host_path or db.container_path
+                lines.append(
+                    f"     rm -f {target_db}-wal {target_db}-shm && cp ./unpacked/databases/{db.label}.sqlite {target_db}"
+                )
+            step += 2
+        else:
+            target_db = (
+                spec.sqlite_host_path or spec.sqlite_container_path or "<target-sqlite-path>"
+            )
+            lines.extend(
+                [
+                    f"{step}. Verify SQLite database integrity before restoring:",
+                    "     sqlite3 ./unpacked/database.sqlite 'PRAGMA integrity_check;'",
+                    f"{step + 1}. Stop the application container, remove stale WAL/SHM files, and copy the DB back:",
+                    f"     rm -f {target_db}-wal {target_db}-shm && cp ./unpacked/database.sqlite {target_db}",
+                ]
+            )
+            step += 2
+    elif spec.capture_kind == "servarr":
+        zip_name = _native_zip_filename(spec)
+        dest = spec.native_host_path or "<servarr-config-dir>"
         lines.extend(
             [
-                f"{step}. Verify SQLite database integrity before restoring:",
-                "     sqlite3 ./unpacked/database.sqlite 'PRAGMA integrity_check;'",
-                f"{step + 1}. Stop the application container, remove stale WAL/SHM files, and copy the DB back:",
-                f"     rm -f {target_db}-wal {target_db}-shm && cp ./unpacked/database.sqlite {target_db}",
+                f"{step}. Copy and verify the native ZIP archive:",
+                f"     cp {archive_member} ./{zip_name} && unzip -t ./{zip_name}",
+                f"{step + 1}. Preferred restore (via Web UI): open {spec.display_name} -> System -> Backup -> Restore Backup -> upload ./{zip_name}.",
+                f"{step + 2}. Offline fallback (stop container first, clear stale DB WAL/SHM, and unpack into config dir):",
+                f"     mkdir -p ./unpacked && unzip -q ./{zip_name} -d ./unpacked",
+                f"     rm -f {dest}/*.db-wal {dest}/*.db-shm && cp -a ./unpacked/. {dest}/",
+            ]
+        )
+        step += 3
+    elif spec.capture_kind == "bazarr":
+        zip_name = _native_zip_filename(spec)
+        dest = spec.native_host_path or "<bazarr-config-dir>"
+        lines.extend(
+            [
+                f"{step}. Copy and verify the native Bazarr ZIP archive:",
+                f"     cp {archive_member} ./{zip_name} && unzip -t ./{zip_name}",
+                f"{step + 1}. Preferred restore (via Web UI): copy ./{zip_name} into {dest}/backup/ and restore via Bazarr -> System -> Backups -> Restore.",
+                f"{step + 2}. Offline fallback (stop container first, unpack, and restore config + DB):",
+                f"     mkdir -p ./unpacked && unzip -q ./{zip_name} -d ./unpacked",
+                f"     rm -f {dest}/db/bazarr.db-wal {dest}/db/bazarr.db-shm && cp ./unpacked/bazarr.db {dest}/db/bazarr.db && cp ./unpacked/config.yaml {dest}/config/config.yaml",
+            ]
+        )
+        step += 3
+    elif spec.capture_kind == "jellyfin":
+        zip_name = _native_zip_filename(spec)
+        dest = spec.native_host_path or "<jellyfin-backups-dir>"
+        lines.extend(
+            [
+                f"{step}. Copy and verify the native Jellyfin ZIP archive:",
+                f"     cp {archive_member} ./{zip_name} && unzip -t ./{zip_name}",
+                f"{step + 1}. Copy ./{zip_name} into Jellyfin's backup directory and restore via Dashboard -> Backups -> Restore:",
+                f"     mkdir -p {dest} && cp ./{zip_name} {dest}/{zip_name}",
             ]
         )
         step += 2
+    elif spec.capture_kind == "pihole":
+        zip_name = _native_zip_filename(spec)
+        lines.extend(
+            [
+                f"{step}. Copy and verify the Pi-hole Teleporter ZIP archive:",
+                f"     cp {archive_member} ./{zip_name} && unzip -t ./{zip_name}",
+                f"{step + 1}. Import ./{zip_name} via Pi-hole Web UI -> Settings -> Teleporter -> Restore (or POST /api/teleporter).",
+            ]
+        )
+        step += 2
+    elif spec.capture_kind == "termix":
+        dest = spec.native_host_path or "<termix-data-dir>"
+        lines.extend(
+            [
+                f"{step}. Stop Termix and restore the verified encrypted database and .env key:",
+                f"     mkdir -p {dest} && cp -a ./unpacked/termix/. {dest}/",
+            ]
+        )
+        step += 1
     elif spec.capture_kind == "billing":
         lines.extend(
             [
