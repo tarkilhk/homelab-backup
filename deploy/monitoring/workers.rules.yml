@@ -39,3 +39,7 @@ groups:
       - alert: HomelabBackupWriterResumeUnconfirmed
         expr: time() > homelab_backup_resume_deadline_seconds
         labels: *worker_routing
+
+      - alert: HomelabBackupResticMaintenanceFailed
+        expr: homelab_backup_restic_maintenance_last_exit_code != 0
+        labels: *worker_routing

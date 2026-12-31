@@ -99,3 +99,24 @@ tests:
               team: homelab
               scope: backups
               severity: warning
+
+  - name: NAS restic maintenance non-zero exit code alerts and clears on recovery
+    interval: 1m
+    input_series:
+      - series: 'homelab_backup_restic_maintenance_last_exit_code{mode="forget"}'
+        values: '0x10 1x10 0x10'
+    alert_rule_test:
+      - alertname: HomelabBackupResticMaintenanceFailed
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: HomelabBackupResticMaintenanceFailed
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels:
+              mode: forget
+              team: homelab
+              scope: backups
+              severity: warning
+      - alertname: HomelabBackupResticMaintenanceFailed
+        eval_time: 25m
+        exp_alerts: []
